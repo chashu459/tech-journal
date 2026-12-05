@@ -72,5 +72,15 @@ export const api = {
     invoke<Attachment[]>("list_attachments", { entryId }),
 
   // --- seed (dev only; refuses unless the database is empty)
-  seedIcloud: () => invoke<SeedReport>("seed_icloud_scenario"),
+  // Gated on import.meta.env.DEV, which Vite replaces with `false`
+  // in production builds: the command-name string is then dead code
+  // and is eliminated from the release bundle, and calling it in a
+  // release build rejects instead of invoking a command the backend
+  // does not register. In dev builds this is the live invoke call.
+  seedIcloud: import.meta.env.DEV
+    ? () => invoke<SeedReport>("seed_icloud_scenario")
+    : () =>
+        Promise.reject(
+          new Error("seeding is only available in development builds"),
+        ),
 };

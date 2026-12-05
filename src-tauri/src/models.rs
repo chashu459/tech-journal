@@ -145,6 +145,12 @@ pub const ENTRY_TYPES: [&str; 6] = [
 
 pub const ENTRY_STATUSES: [&str; 3] = ["draft", "published", "archived"];
 
+/// Experiment session lifecycle statuses: in progress, or one of the
+/// three terminal results a closed session ends in (see
+/// docs/DECISIONS.md, "Experiment Session design decisions"). There is
+/// no separate "archived" session state.
+pub const SESSION_STATUSES: [&str; 4] = ["in_progress", "successful", "failed", "abandoned"];
+
 /// One related entry, as returned by the detail view: the other entry's
 /// id and title, the relationship type, and which direction it runs in
 /// relative to the entry being viewed.

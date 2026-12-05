@@ -371,6 +371,99 @@ Root causes, found by grepping every foreground colour in
    frontend-only verification: the real Tauri webview on macOS is
    still unverified.
 
+## Decisions made in the pre-session cleanup
+
+### Experiment Session design decisions
+
+Recorded here before the Sessions milestone so its implementation
+has an explicit reference. No code or migration was needed for these;
+they are constraints on future work.
+
+**Cross-device sessions.** A session may contain journal entries
+associated with different devices. The session's `device_id` is its
+*primary* device, not an exclusive restriction. Example:
+troubleshooting a NAS issue may involve entries associated with a
+MacBook, a Windows desktop, and the NAS itself. The session timeline
+must therefore display each entry's own device association, never
+assume every entry belongs to the session's primary device, and no
+database constraint or validation may require an entry's device to
+match its session's device. (Checked: no such check exists, and
+`journal_entries.session_id` is a plain nullable FK.)
+
+**Session lifecycle.** Closing a session must not change the status of
+any associated journal entries. The session's status is the overall
+result of the work; an entry's status is its editorial state
+(draft/published/archived), and the two are independent. Deleting a
+session must not delete its entries: the schema already gives
+`journal_entries.session_id` (and `change_records.session_id`)
+`ON DELETE SET NULL`, so deleting a session preserves the entries and
+only clears their session association. There is no separate session
+archiving state: closing a session uses one of the existing terminal
+statuses — `successful`, `failed`, or `abandoned`. (Checked: no
+session-delete operation exists yet; whoever implements it must rely
+on the FK's `SET NULL` and must not cascade to entries, and the
+future close/update operation must touch only the session row.)
+
+### Session validation in Rust, reusable for update
+
+`insert_session` previously inserted whatever it was given and let
+the SQLite CHECK constraint fail with a raw database error. It now
+validates first, following the journal-entry pattern
+(`validate_entry_title` / `validate_entry_type` /
+`validate_entry_status`): `validate_session_input(title, status)`
+rejects an empty or whitespace-only title and any status outside
+`in_progress` / `successful` / `failed` / `abandoned`, returning a
+human-readable `DbError::InvalidInput` before any database work, so
+no row is inserted on rejection. The validation is split into
+`validate_session_title` and `validate_session_status` plus the
+combined helper, so the future session-update operation can reuse the
+per-field validators on the fields its patch sets, without
+duplicating the rules. No update operation was implemented here.
+
+### Atomic entry + tag updates (bug fix)
+
+`Db::update_journal_entry_with_tags` updated the entry and then
+replaced its tags in a *separate* transaction, despite its docstring
+claiming one transaction — a tag failure could leave the entry update
+committed. It now runs both steps in a single `in_transaction`
+call: the entry update is applied by `Self::update_journal_entry_tx`
+on the caller-owned transaction, then the old tag links are deleted
+and `link_tags_tx` relinks, and the whole thing commits or rolls
+back together. The mutex is acquired once (by `in_transaction`);
+the helpers take the transaction/connection instead of calling
+other `Db` methods, so there are no nested transactions. The public
+API and the Tauri command are unchanged, and the frontend needed no
+changes. Tag behaviour is preserved exactly (case-insensitive
+uniqueness, wholesale replacement), with one new guard: `link_tags_tx`
+rejects tag names longer than 100 characters. There was previously
+no deterministic way for tag replacement to fail (empty names are
+skipped, duplicates are deduplicated), so without the guard the
+rollback behaviour could not be tested through the public API; the
+guard is also a sensible limit for UI chips, and it is documented in
+the code. The rollback is covered by tests that assert on database
+state, not just on the error (see `atomic_entry_tag_update.rs`).
+
+### Seed command restricted to dev builds
+
+Decided: the seed command is stripped from release builds (this
+resolves outstanding decision 8 below). The gate is compile-time,
+not UI-hiding: `seed_icloud_scenario` in `commands.rs` and the
+`seed` module in `lib.rs` are both `#[cfg(debug_assertions)]`, and
+the Tauri command list in `lib.rs::run` is written out twice — once
+per profile — because `generate_handler!` takes a literal list and
+cannot conditionally include one command. In release builds the
+command is not registered and cannot be invoked, and no seed code
+ships in the binary. The frontend seed buttons (Journal empty state,
+Devices footer) are gated on Vite's `import.meta.env.DEV`, which is
+true under `vite dev` (Tauri dev) and false in a production build
+(Tauri release) — the same boundary as the backend gate, with no
+runtime flag anyone could flip. Dev builds keep the existing seed
+functionality and the empty-database safeguard. Consequence:
+integration tests import `tech_journal::seed`, so they only compile
+in debug builds; `cargo test --release` will not compile the seed
+tests, by design. Verified by building both profiles and checking
+the binaries (see `docs/DEVELOPMENT.md`).
+
 ## Outstanding decisions (not decided in Milestone 1)
 
 1. **Encryption / SQLCipher.** The database file is currently plaintext
@@ -405,9 +498,13 @@ Root causes, found by grepping every foreground colour in
 7. **Windows support scope.** The data model represents Windows
    devices, but no Windows build, installer, or Windows-specific path
    handling exists yet. The NAS sync server is also entirely future work.
-8. **Seed-data command in production builds.** `seed_icloud_scenario`
-   is a Tauri command in Milestone 1, guarded only by the empty-DB
-   check. Decide whether to strip it from release builds.
+8. **Seed-data command in production builds — decided in the
+   pre-session cleanup.** `seed_icloud_scenario` is now
+   `#[cfg(debug_assertions)]` on the command, the `seed` module, and
+   the Tauri command registration, and the seed buttons are gated on
+   `import.meta.env.DEV` in the frontend. Release builds contain no
+   seed code and the command cannot be invoked; dev builds keep it
+   with the empty-database safeguard.
 
 ## Assumptions
 

@@ -187,15 +187,17 @@ export default function DevicesPage({
         ))
       )}
 
-      <div className="page-footer">
-        <p>
-          Development: the iCloud Photos example scenario can be seeded here too — it only
-          runs on an empty database.
-        </p>
-        <button type="button" className="btn" onClick={seed} disabled={seeding}>
-          {seeding ? "Seeding…" : "Seed example data (dev)"}
-        </button>
-      </div>
+      {import.meta.env.DEV && (
+        <div className="page-footer">
+          <p>
+            Development: the iCloud Photos example scenario can be seeded here too — it only
+            runs on an empty database.
+          </p>
+          <button type="button" className="btn" onClick={seed} disabled={seeding}>
+            {seeding ? "Seeding…" : "Seed example data (dev)"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

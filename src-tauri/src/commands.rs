@@ -11,6 +11,7 @@ use crate::db::{now_utc, Db};
 use crate::device_detect::detect_current_device;
 use crate::models::*;
 use crate::paths;
+#[cfg(debug_assertions)]
 use crate::seed::{seed_icloud_scenario as run_seed_icloud_scenario, SeedReport};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -295,6 +296,13 @@ pub fn list_attachments(db: State<'_, Db>, entry_id: String) -> Result<Vec<Attac
 // --------------------------------------------------------------------- seed
 /// Development-only helper: seed the iCloud Photos scenario. Refuses to run
 /// unless the database is empty (see `seed::seed_icloud_scenario`).
+///
+/// Compile-time gated to debug builds (`#[cfg(debug_assertions)]`): in
+/// release builds this command does not exist at all — it is not
+/// registered (see `lib.rs`) and cannot be invoked. The `seed` module
+/// itself is likewise debug-only, so no seed code ships in release.
+/// See docs/DECISIONS.md, "Seed command restricted to dev builds".
+#[cfg(debug_assertions)]
 #[tauri::command]
 pub fn seed_icloud_scenario(db: State<'_, Db>) -> Result<SeedReport, String> {
     run_seed_icloud_scenario(&db).map_err(|e| e.to_string())

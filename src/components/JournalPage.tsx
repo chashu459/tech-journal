@@ -131,14 +131,23 @@ export default function JournalPage({
         filtering ? (
           <EmptyState title="No entries match" body="Try a different search or clear the filters." />
         ) : (
-          <EmptyState title="No entries yet — create your first" body="Or seed the example iCloud Photos scenario to see what a filled-in journal looks like.">
+          <EmptyState
+            title="No entries yet — create your first"
+            body={
+              import.meta.env.DEV
+                ? "Or seed the example iCloud Photos scenario to see what a filled-in journal looks like."
+                : "Document your first change, fix, or discovery."
+            }
+          >
             <div className="btn-row" style={{ justifyContent: "center" }}>
               <button type="button" className="btn btn-primary" onClick={onNewEntry}>
                 New Entry
               </button>
-              <button type="button" className="btn" onClick={seed} disabled={seeding}>
-                {seeding ? "Seeding…" : "Seed example data (dev)"}
-              </button>
+              {import.meta.env.DEV && (
+                <button type="button" className="btn" onClick={seed} disabled={seeding}>
+                  {seeding ? "Seeding…" : "Seed example data (dev)"}
+                </button>
+              )}
             </div>
           </EmptyState>
         )

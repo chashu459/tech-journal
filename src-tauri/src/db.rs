@@ -161,6 +161,64 @@ pub fn validate_entry_title(title: &str) -> Result<()> {
     }
 }
 
+/// Validate an experiment session title: non-empty after trimming.
+pub fn validate_session_title(title: &str) -> Result<()> {
+    if title.trim().is_empty() {
+        Err(DbError::InvalidInput(
+            "session title must not be empty".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Validate an experiment session status against the four lifecycle ids.
+pub fn validate_session_status(status: &str) -> Result<()> {
+    if SESSION_STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        Err(DbError::InvalidInput(format!(
+            "invalid session status '{status}'; expected one of: {}",
+            SESSION_STATUSES.join(", ")
+        )))
+    }
+}
+
+/// Validate the fields an experiment session is created with: the title
+/// always, the status when one is given (None means "default to
+/// in_progress"). Performs no database access, so it runs before any
+/// insert is attempted and returns a human-readable error instead of a
+/// raw SQLite CHECK failure.
+///
+/// Written for reuse by the future session-update operation: an update
+/// validates only the fields it sets, so it can call
+/// `validate_session_title` / `validate_session_status` on the fields
+/// present in its patch, while creation uses this combined helper.
+pub fn validate_session_input(title: &str, status: Option<&str>) -> Result<()> {
+    validate_session_title(title)?;
+    if let Some(status) = status {
+        validate_session_status(status)?;
+    }
+    Ok(())
+}
+
+/// Validate the fields a journal-entry patch sets. Unset fields are
+/// untouched, so only present fields are checked. Shared by the plain
+/// update and the update-with-tags path so both reject bad input
+/// identically, before any database work.
+fn validate_journal_entry_patch(patch: &UpdateJournalEntry) -> Result<()> {
+    if let Some(title) = &patch.title {
+        validate_entry_title(title)?;
+    }
+    if let Some(entry_type) = &patch.entry_type {
+        validate_entry_type(entry_type)?;
+    }
+    if let Some(status) = &patch.status {
+        validate_entry_status(status)?;
+    }
+    Ok(())
+}
+
 fn row_session(row: &Row) -> rusqlite::Result<ExperimentSession> {
     Ok(ExperimentSession {
         id: row.get(0)?,
@@ -501,13 +559,7 @@ impl Db {
 
     pub fn get_journal_entry(&self, id: &str) -> Result<Option<JournalEntry>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.query_row(
-            &format!("SELECT {JOURNAL_ENTRY_COLUMNS} FROM journal_entries WHERE id = ?1"),
-            params![id],
-            row_journal_entry,
-        )
-        .optional()
-        .map_err(DbError::from)
+        Self::get_journal_entry_conn(&conn, id)
     }
 
     pub fn list_journal_entries(&self) -> Result<Vec<JournalEntry>> {
@@ -658,7 +710,11 @@ impl Db {
     }
 
     /// Update an entry; when `tags` is `Some`, the entry's tag links are
-    /// replaced wholesale (in the same transaction as the update).
+    /// replaced wholesale. The entry update and the tag replacement run
+    /// in ONE transaction: either both commit or both roll back. (An
+    /// earlier version updated the entry first and replaced tags in a
+    /// separate transaction, so a tag failure could leave the entry
+    /// update committed; see docs/DECISIONS.md.)
     /// `None` leaves the existing tags untouched.
     pub fn update_journal_entry_with_tags(
         &self,
@@ -666,19 +722,18 @@ impl Db {
         patch: &UpdateJournalEntry,
         tags: Option<&[String]>,
     ) -> Result<JournalEntry> {
-        let updated = self.update_journal_entry(id, patch)?;
-        if let Some(tags) = tags {
-            let tags: Vec<String> = tags.to_vec();
-            self.in_transaction(|tx| {
+        validate_journal_entry_patch(patch)?;
+        self.in_transaction(|tx| {
+            let updated = Self::update_journal_entry_tx(tx, id, patch)?;
+            if let Some(tags) = tags {
                 tx.execute(
                     "DELETE FROM journal_entry_tags WHERE journal_entry_id = ?1",
                     params![id],
                 )?;
-                link_tags_tx(tx, id, &tags)?;
-                Ok(())
-            })?;
-        }
-        Ok(updated)
+                link_tags_tx(tx, id, tags)?;
+            }
+            Ok(updated)
+        })
     }
 
     pub fn update_journal_entry(
@@ -686,17 +741,33 @@ impl Db {
         id: &str,
         patch: &UpdateJournalEntry,
     ) -> Result<JournalEntry> {
-        // Validate what is being set. Unset fields are untouched.
-        if let Some(title) = &patch.title {
-            validate_entry_title(title)?;
-        }
-        if let Some(entry_type) = &patch.entry_type {
-            validate_entry_type(entry_type)?;
-        }
-        if let Some(status) = &patch.status {
-            validate_entry_status(status)?;
-        }
-        let conn = self.conn.lock().expect("db mutex poisoned");
+        validate_journal_entry_patch(patch)?;
+        self.in_transaction(|tx| Self::update_journal_entry_tx(tx, id, patch))
+    }
+
+    /// Read one journal entry on a caller-owned connection, so code
+    /// already inside a transaction can re-read without taking the
+    /// database mutex a second time.
+    fn get_journal_entry_conn(conn: &Connection, id: &str) -> Result<Option<JournalEntry>> {
+        conn.query_row(
+            &format!("SELECT {JOURNAL_ENTRY_COLUMNS} FROM journal_entries WHERE id = ?1"),
+            params![id],
+            row_journal_entry,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    /// Apply a journal-entry patch on a caller-owned connection (a
+    /// transaction, in practice). The caller owns the transaction, so the
+    /// entry update can commit or roll back together with other work in
+    /// the same transaction — see `update_journal_entry_with_tags`.
+    /// Validation is the caller's job (`validate_journal_entry_patch`).
+    fn update_journal_entry_tx(
+        conn: &Connection,
+        id: &str,
+        patch: &UpdateJournalEntry,
+    ) -> Result<JournalEntry> {
         let mut sets: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
         let push = |sets: &mut Vec<String>,
@@ -758,8 +829,7 @@ impl Db {
             push(&mut sets, &mut values, "occurred_at", v);
         }
         if sets.is_empty() {
-            return self
-                .get_journal_entry(id)?
+            return Self::get_journal_entry_conn(conn, id)?
                 .ok_or_else(|| DbError::NotFound(format!("journal entry {id}")));
         }
         sets.push("updated_at = ?".into());
@@ -777,8 +847,7 @@ impl Db {
         if changed == 0 {
             return Err(DbError::NotFound(format!("journal entry {id}")));
         }
-        drop(conn);
-        self.get_journal_entry(id)?
+        Self::get_journal_entry_conn(conn, id)?
             .ok_or_else(|| DbError::NotFound(format!("journal entry {id}")))
     }
 
@@ -1402,6 +1471,9 @@ pub(crate) fn insert_session(
     conn: &Connection,
     input: &NewExperimentSession,
 ) -> Result<ExperimentSession> {
+    // Validate before any database work, so a bad title/status is a
+    // readable validation error and no row is inserted.
+    validate_session_input(&input.title, input.status.as_deref())?;
     let id = new_uuid();
     let now = now_utc();
     let status = input.status.clone().unwrap_or_else(|| "in_progress".into());
@@ -1714,11 +1786,23 @@ pub(crate) fn insert_relationship(
 /// harmless (`INSERT OR IGNORE` on the link, case-insensitive lookup on
 /// the tag). Takes a `Connection` so callers can run it inside a
 /// transaction with the entry insert/update.
+///
+/// A tag name longer than 100 characters is rejected instead of stored:
+/// tag names are UI chips, and an unbounded name is either a paste
+/// accident or a pathological input. The rejection happens here, inside
+/// the caller's transaction, so a bad tag rolls back the whole
+/// entry/tag operation rather than leaving a half-applied update.
 fn link_tags_tx(conn: &Connection, entry_id: &str, tags: &[String]) -> Result<()> {
     for name in tags {
         let name = name.trim();
         if name.is_empty() {
             continue;
+        }
+        if name.chars().count() > 100 {
+            return Err(DbError::InvalidInput(format!(
+                "tag name is longer than 100 characters ({} characters)",
+                name.chars().count()
+            )));
         }
         let tag = get_or_create_tag_conn(conn, name)?;
         conn.execute(

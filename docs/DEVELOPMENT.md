@@ -75,9 +75,14 @@ manual act.
 
 ## Seeding the iCloud scenario
 
-- In the UI: click **Seed example data (dev)** in the Journal empty
-  state or the Devices page footer.
-- From Rust: `tech_journal::seed::seed_icloud_scenario(&db)`.
+**Development builds only.** The seed command, the `seed` module,
+and the seed buttons are all compile-time gated out of release
+builds (`#[cfg(debug_assertions)]` on the backend, `import.meta.env.DEV`
+on the frontend — see docs/DECISIONS.md). In the UI, click **Seed
+example data (dev)** in the Journal empty state or the Devices page
+footer; those controls do not exist in a production build. From Rust
+(debug builds / tests only):
+`tech_journal::seed::seed_icloud_scenario(&db)`.
 
 It builds the Windows-desktop / iCloud Photos / directory-junction
 scenario in one transaction and refuses to run unless the database is
@@ -85,6 +90,17 @@ empty, so it can never duplicate or pollute real data. See
 `src-tauri/src/seed.rs` for exactly what it creates. Since Milestone 2
 the main entry also links its experiment session directly
 (`session_id`) and carries the junction command and file paths.
+
+To verify the gate: build both profiles and check the seed command
+name is present in the debug binary and absent in the release binary
+(`strings target/debug/tech-journal | grep -c seed_icloud_scenario`
+should be > 0; the same on `target/release/tech-journal` should be
+0), and check the production frontend bundle contains no seed UI
+(`grep -c "Seed example data" dist/assets/*.js` should be 0) while
+the Vite dev server serves it. Note: `vite build --mode development`
+does NOT turn the seed UI on — `import.meta.env.DEV` is true under
+the dev server, not under a `--mode development` build — so do not
+use a `--mode` build to verify the dev side; use `npm run dev`.
 
 ## Linux notes (this VM)
 
@@ -112,13 +128,24 @@ linker symlinks that live outside the repo — `/tmp/tj-pc/*.pc`
 files) — invoked as:
 
 ```sh
-PKG_CONFIG_PATH=/tmp/tj-pc RUSTFLAGS="-L /tmp/tj-link-libs" \
+PKG_CONFIG_PATH=/tmp/tj-pc RUSTFLAGS="-L /tmp/tj-link-libs -C link-args=-Wl,--unresolved-symbols=ignore-all" \
   cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
 The `-sys` crates only use pkg-config for link flags; no C is
-compiled, so the shims are sufficient. Recreate them from
-docs/DECISIONS.md if `/tmp` is cleared. In Milestone 2 the GUI was run
+compiled, so the shims are sufficient. If `/tmp` is cleared, recreate
+them: six minimal `.pc` files in `/tmp/tj-pc/` (`gtk+-3.0`,
+`gdk-3.0`, `gdk-x11-3.0`, `gdk-pixbuf-2.0`, `webkit2gtk-4.1`,
+`ayatana-appindicator3-0.1` — each with `Libs: -l<name>` and a
+`Requires:` line pointing at `.pc` files the image does ship, e.g.
+`webkit2gtk-4.1` requires `javascriptcoregtk-4.1`, `gtk+-3.0`, and
+`libsoup-3.0`), plus symlinks in `/tmp/tj-link-libs/` from the
+runtime libraries to their linker names:
+`libgtk-3.so -> libgtk-3.so.0`, `libgdk-3.so -> libgdk-3.so.0`,
+`libgdk_pixbuf-2.0.so -> libgdk_pixbuf-2.0.so.0`,
+`libwebkit2gtk-4.1.so -> libwebkit2gtk-4.1.so.0`,
+`libayatana-appindicator3.so -> libayatana-appindicator3.so.1`
+(all under `/usr/lib/x86_64-linux-gnu/`). In Milestone 2 the GUI was run
 under Xvfb on this VM and 7 real screenshots were obtained in
 `docs/screenshots-m2/`; the built frontend was also verified by serving
 `dist/` with `vite preview` and fetching the HTML/JS with `curl`. macOS launch
