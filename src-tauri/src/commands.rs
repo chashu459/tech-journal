@@ -117,6 +117,27 @@ pub fn register_current_device(db: State<'_, Db>) -> Result<Device, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Resolve the device for *this* machine, if it is registered.
+/// Pure lookup — it never registers anything and never guesses:
+/// detection failure (unsupported OS, no hostname) and "no device
+/// with this hostname as its identifier" both return `Ok(None)`, so
+/// the frontend falls back to no preselection. The editor uses this
+/// to default the Device selector to the current computer for new
+/// entries; editing an existing entry never calls it.
+pub fn resolve_current_device(db: &Db) -> Result<Option<Device>, String> {
+    let info = match detect_current_device() {
+        Ok(info) => info,
+        Err(_) => return Ok(None),
+    };
+    db.get_device_by_identifier(&info.hostname)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_current_device(db: State<'_, Db>) -> Result<Option<Device>, String> {
+    resolve_current_device(&db)
+}
+
 // ------------------------------------------------------- journal entries
 /// Create an entry and link its tags atomically (see
 /// `Db::create_journal_entry_with_tags`). `tags` may be empty.

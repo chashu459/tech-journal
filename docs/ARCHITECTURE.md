@@ -198,8 +198,8 @@ by sending an empty array. This keeps `null` from meaning both
   no-op, so migrations are repeatable and idempotent.
 - No migration crate was added — one table plus one `include_str!` per
   migration is the entire mechanism, and it keeps the dependency list
-  minimal. When migration 0002 is added, append its constant and extend
-  the version list in `db.rs`.
+  minimal. When a new migration is added, append its constant and
+  extend the version list in `db.rs`.
 
 Migration 0002 (`0002_journal_editor_fields.sql`) adds `commands`,
 `file_paths`, and `session_id` to `journal_entries` (see above) and an
@@ -209,8 +209,13 @@ TABLE, so that would mean dropping and rebuilding the FTS table and its
 triggers on existing databases. Commands remain findable through the
 entry's title/description/procedure text; a dedicated rebuild
 migration with a test is the way to add command search later, if
-wanted. `CURRENT_SCHEMA_VERSION` is 2; a test migrates a hand-built
-0001 database to 2 and verifies old rows and their FTS index survive.
+wanted.
+
+Migration 0003 (`0003_recovery_instructions.sql`) adds
+`recovery_instructions` to `journal_entries` (entry-level undo/repair
+notes; also left out of FTS, same reasoning). `CURRENT_SCHEMA_VERSION`
+is 3; tests migrate hand-built 0001 and 0002 databases to 3 and verify
+old rows and their FTS index survive.
 
 ## Full-text search (FTS5)
 

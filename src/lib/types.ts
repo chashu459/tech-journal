@@ -47,6 +47,8 @@ export interface JournalEntry {
   reason: string | null;
   procedure: string | null;
   outcome: string | null;
+  /** How to undo or repair this change (migration 0003). */
+  recovery_instructions: string | null;
   /** Multiline text, stored only — never executed. */
   commands: string | null;
   /** File paths as a JSON array of strings. */
@@ -67,6 +69,7 @@ export interface NewJournalEntry {
   reason: string | null;
   procedure: string | null;
   outcome: string | null;
+  recovery_instructions: string | null;
   commands: string | null;
   file_paths: string[] | null;
   session_id: string | null;
@@ -89,6 +92,7 @@ export interface UpdateJournalEntry {
   reason?: string | null;
   procedure?: string | null;
   outcome?: string | null;
+  recovery_instructions?: string | null;
   commands?: string | null;
   file_paths?: string[] | null;
   session_id?: string | null;

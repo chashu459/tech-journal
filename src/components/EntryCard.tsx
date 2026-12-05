@@ -6,7 +6,7 @@ import { entryTypeLabel, type Device, type JournalEntry, type Tag } from "../lib
 interface EntryCardProps {
   entry: JournalEntry;
   device: Device | undefined;
-  onOpen: (id: string) => void;
+  onOpen: (entry: JournalEntry) => void;
 }
 
 export default function EntryCard({ entry, device, onOpen }: EntryCardProps) {
@@ -23,7 +23,7 @@ export default function EntryCard({ entry, device, onOpen }: EntryCardProps) {
   }, [entry.id]);
 
   return (
-    <button type="button" className="entry-card" onClick={() => onOpen(entry.id)}>
+    <button type="button" className="entry-card" onClick={() => onOpen(entry)}>
       <h4>{entry.title}</h4>
       {entry.description && <p className="preview">{entry.description}</p>}
       <div className="meta-row">

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DevicesPage from "./components/DevicesPage";
 import EntryDetail from "./components/EntryDetail";
 import EntryEditor from "./components/EntryEditor";
 import JournalPage from "./components/JournalPage";
 import PlaceholderPage from "./components/PlaceholderPage";
 import Sidebar, { SECTION_LABELS, type Section } from "./components/Sidebar";
+import Toast, { type ToastData } from "./components/Toast";
 import { api } from "./lib/api";
 import type {
   AppInfo,
@@ -54,6 +55,13 @@ export default function App() {
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
+  const [toast, setToast] = useState<ToastData | null>(null);
+  const toastTimer = useRef<number | null>(null);
+  /** The open editor's autosave, registered by EntryEditor after
+   * every render. Null when no editor is open. */
+  const editorAutosaveRef = useRef<(() => Promise<{ ok: boolean; toast: string | null }>) | null>(
+    null,
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -87,35 +95,77 @@ export default function App() {
 
   const devicesById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
 
-  function guardDirty(): boolean {
-    if (!editorDirty) return true;
-    return window.confirm("You have unsaved changes in the editor. Leave without saving?");
+  const showToast = useCallback((message: string, kind: ToastData["kind"]) => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    setToast({ id: Date.now(), message, kind });
+    toastTimer.current = window.setTimeout(() => setToast(null), 4000);
+  }, []);
+
+  /**
+   * Leaving the editor. When the editor is open and dirty, autosave
+   * first: on success the navigation proceeds (with a "Saved as
+   * draft" / "Changes saved" toast); on autosave failure the error
+   * toast shows and the user STAYS in the editor so nothing is lost.
+   * Returns whether it is safe to leave. Cancel does not go through
+   * here — it discards deliberately via the editor's own onDone.
+   */
+  async function leaveEditor(): Promise<boolean> {
+    const autosave = editorAutosaveRef.current;
+    if (!autosave || !editorDirty) return true;
+    try {
+      const result = await autosave();
+      if (!result.ok) {
+        showToast("Could not save draft — your changes are still in the editor.", "error");
+        return false;
+      }
+      if (result.toast) showToast(result.toast, "success");
+      setEditorDirty(false);
+      return true;
+    } catch {
+      showToast("Could not save draft — your changes are still in the editor.", "error");
+      return false;
+    }
   }
 
-  function navigate(next: Section) {
-    if (!guardDirty()) return;
+  async function navigate(next: Section) {
+    if (!(await leaveEditor())) return;
     setEditorDirty(false);
+    editorAutosaveRef.current = null;
     setSection(next);
     setView({ kind: "list" });
   }
 
-  function openDetail(id: string) {
-    if (!guardDirty()) return;
+  /** Open an entry from the Journal list: drafts open directly in
+   * the editor (so a half-written note is one click from resuming);
+   * published/archived entries open the read-only detail view. */
+  async function openEntry(entry: JournalEntry) {
+    if (entry.status === "draft") {
+      await editEntry(entry.id);
+      return;
+    }
+    await openDetail(entry.id);
+  }
+
+  async function openDetail(id: string) {
+    if (!(await leaveEditor())) return;
     setEditorDirty(false);
+    editorAutosaveRef.current = null;
     setView({ kind: "detail", id });
   }
 
-  function newEntry() {
-    if (!guardDirty()) return;
+  async function newEntry() {
+    if (!(await leaveEditor())) return;
     setEditorDirty(false);
+    editorAutosaveRef.current = null;
     setEditorDetail(null);
     setSection("journal");
     setView({ kind: "editor-new" });
   }
 
   async function editEntry(id: string) {
-    if (!guardDirty()) return;
+    if (!(await leaveEditor())) return;
     setEditorDirty(false);
+    editorAutosaveRef.current = null;
     setEditorLoading(true);
     setSection("journal");
     setView({ kind: "editor-edit", id });
@@ -129,17 +179,34 @@ export default function App() {
     }
   }
 
-  function showDeviceEntries(deviceId: string) {
-    if (!guardDirty()) return;
+  async function showDeviceEntries(deviceId: string) {
+    if (!(await leaveEditor())) return;
     setEditorDirty(false);
+    editorAutosaveRef.current = null;
     setFilters((f) => ({ ...f, device_id: deviceId }));
     setSection("journal");
     setView({ kind: "list" });
   }
 
-  function onSaved(_entry: JournalEntry) {
-    // Re-fetch lists/tags/counts in the background; the editor stays open.
+  /** Explicit Publish / Save Draft confirmed by the backend: refresh
+   * the lists and exit to the Journal view. The toast is the only
+   * confirmation shown in the list view. */
+  function onSaved(entry: JournalEntry, opts: { exit: boolean }) {
     refreshAll();
+    if (opts.exit) {
+      setEditorDirty(false);
+      editorAutosaveRef.current = null;
+      setView({ kind: "list" });
+      showToast(entry.status === "published" ? "Published." : "Draft saved.", "success");
+    }
+  }
+
+  /** Editor closed without an explicit save (Cancel, or Back after
+   * an autosave already ran): go to the Journal list. */
+  function onEditorDone() {
+    setEditorDirty(false);
+    editorAutosaveRef.current = null;
+    setView({ kind: "list" });
   }
 
   return (
@@ -174,7 +241,7 @@ export default function App() {
             allTags={allTags}
             filters={filters}
             onFiltersChange={setFilters}
-            onOpenEntry={openDetail}
+            onOpenEntry={openEntry}
             onNewEntry={newEntry}
             onSeeded={refreshAll}
             refreshToken={refreshToken}
@@ -197,15 +264,11 @@ export default function App() {
             sessions={sessions}
             allTags={allTags}
             onSaved={onSaved}
-            onDone={(entryId) => {
-              setEditorDirty(false);
-              if (entryId) {
-                setView({ kind: "detail", id: entryId });
-              } else {
-                setView({ kind: "list" });
-              }
-            }}
+            onDone={onEditorDone}
             onDirtyChange={setEditorDirty}
+            onAutosaveReady={(fn) => {
+              editorAutosaveRef.current = fn;
+            }}
           />
         )}
         {section === "journal" && view.kind === "editor-edit" && (
@@ -219,15 +282,11 @@ export default function App() {
                 sessions={sessions}
                 allTags={allTags}
                 onSaved={onSaved}
-                onDone={(entryId) => {
-                  setEditorDirty(false);
-                  if (entryId) {
-                    setView({ kind: "detail", id: entryId });
-                  } else {
-                    setView({ kind: "list" });
-                  }
-                }}
+                onDone={onEditorDone}
                 onDirtyChange={setEditorDirty}
+                onAutosaveReady={(fn) => {
+                  editorAutosaveRef.current = fn;
+                }}
               />
             ) : (
               <div className="error-box">
@@ -255,6 +314,7 @@ export default function App() {
           />
         )}
       </main>
+      <Toast toast={toast} />
     </div>
   );
 }

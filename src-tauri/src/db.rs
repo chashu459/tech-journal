@@ -36,11 +36,12 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_journal_editor_fields.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_recovery_instructions.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -109,6 +110,9 @@ fn row_journal_entry(row: &Row) -> rusqlite::Result<JournalEntry> {
         occurred_at: row.get(13)?,
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
+        // Appended at the end of JOURNAL_ENTRY_COLUMNS (index 16) so the
+        // 0001/0002 column order — and every index above — stays untouched.
+        recovery_instructions: row.get(16)?,
     })
 }
 
@@ -116,13 +120,13 @@ fn row_journal_entry(row: &Row) -> rusqlite::Result<JournalEntry> {
 /// [`row_journal_entry`] MUST use this exact list, in this order.
 const JOURNAL_ENTRY_COLUMNS: &str = "id, device_id, title, entry_type, description, reason, \
     procedure, outcome, commands, file_paths, session_id, source, status, occurred_at, \
-    created_at, updated_at";
+    created_at, updated_at, recovery_instructions";
 
 /// Same list, qualified with the `e` table alias, for queries that join
 /// other tables (FTS search, filtered list).
 const JOURNAL_ENTRY_COLUMNS_E: &str = "e.id, e.device_id, e.title, e.entry_type, e.description, \
     e.reason, e.procedure, e.outcome, e.commands, e.file_paths, e.session_id, e.source, \
-    e.status, e.occurred_at, e.created_at, e.updated_at";
+    e.status, e.occurred_at, e.created_at, e.updated_at, e.recovery_instructions";
 
 /// Validate a journal entry's type against the six standard ids.
 pub fn validate_entry_type(entry_type: &str) -> Result<()> {
@@ -316,8 +320,9 @@ impl Db {
     ///
     /// We deliberately do not use a migration crate: one table and one
     /// `include_str!` per migration is the entire mechanism, and it keeps
-    /// the dependency list minimal. When migration 0002 is added, append
-    /// its SQL constant and extend the loop below.
+    /// the dependency list minimal. When a new migration is added, append
+    /// its SQL constant, extend the list below, and bump
+    /// `CURRENT_SCHEMA_VERSION`.
     pub fn run_migrations(&self) -> Result<()> {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         conn.execute_batch(
@@ -332,7 +337,11 @@ impl Db {
             let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        let migrations: &[(i64, &str)] = &[(1, MIGRATION_0001), (2, MIGRATION_0002)];
+        let migrations: &[(i64, &str)] = &[
+            (1, MIGRATION_0001),
+            (2, MIGRATION_0002),
+            (3, MIGRATION_0003),
+        ];
         for (version, sql) in migrations {
             if applied.contains(version) {
                 continue;
@@ -727,6 +736,9 @@ impl Db {
         }
         if let Some(v) = &patch.outcome {
             push(&mut sets, &mut values, "outcome", v);
+        }
+        if let Some(v) = &patch.recovery_instructions {
+            push(&mut sets, &mut values, "recovery_instructions", v);
         }
         if let Some(v) = &patch.commands {
             push(&mut sets, &mut values, "commands", v);
@@ -1343,8 +1355,8 @@ pub(crate) fn insert_journal_entry(
     conn.execute(
         "INSERT INTO journal_entries (id, device_id, title, entry_type, description, reason, procedure,
                                      outcome, commands, file_paths, session_id, source, status, occurred_at,
-                                     created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                                     created_at, updated_at, recovery_instructions)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             id,
             input.device_id,
@@ -1362,6 +1374,7 @@ pub(crate) fn insert_journal_entry(
             input.occurred_at,
             now,
             now,
+            input.recovery_instructions,
         ],
     )?;
     Ok(JournalEntry {
@@ -1373,6 +1386,7 @@ pub(crate) fn insert_journal_entry(
         reason: input.reason.clone(),
         procedure: input.procedure.clone(),
         outcome: input.outcome.clone(),
+        recovery_instructions: input.recovery_instructions.clone(),
         commands: input.commands.clone(),
         file_paths: input.file_paths.clone(),
         session_id: input.session_id.clone(),

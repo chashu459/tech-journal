@@ -157,6 +157,14 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
                 source: Some("manual".to_string()),
                 status: Some("published".to_string()),
                 occurred_at: Some(OCCURRED.to_string()),
+                // Entry-level recovery notes: how to undo the junction.
+                recovery_instructions: Some(
+                    "Stop iCloud for Windows first, then run: rmdir \
+                     \"%USERPROFILE%\\Pictures\\iCloud Photos\" — this removes the junction ONLY, \
+                     it does not delete the photos on D:. Never use del on the junction path. \
+                     Confirm the D: copy is intact before removing the junction."
+                        .to_string(),
+                ),
             },
         )?;
 
@@ -181,6 +189,7 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
                 commands: None,
                 file_paths: None,
                 session_id: None,
+                recovery_instructions: None,
                 source: Some("manual".to_string()),
                 status: Some("published".to_string()),
                 occurred_at: Some(OCCURRED.to_string()),

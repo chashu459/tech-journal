@@ -34,6 +34,7 @@ export const api = {
   retireDevice: (id: string) => invoke<Device>("retire_device", { id }),
   deviceEntryCounts: () => invoke<DeviceEntryCount[]>("device_entry_counts"),
   registerCurrentDevice: () => invoke<Device>("register_current_device"),
+  getCurrentDevice: () => invoke<Device | null>("get_current_device"),
 
   // --- journal entries
   listEntries: () => invoke<JournalEntry[]>("list_journal_entries"),

@@ -7,15 +7,19 @@
 
 :root,
 html[data-theme="light"] {
+  color-scheme: light;
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-muted: #f1f5f9;
   --text: #0f172a;
-  --text-muted: #64748b;
+  --text-muted: #57687d;
+  --text-subtle: #64748b;
   --border: #e2e8f0;
   --accent: #2dd4bf;
-  --accent-dark: #0d9488;
+  --accent-dark: #0f766e;
   --accent-soft: #ccfbf1;
+  --accent-hover: #5eead4;
+  --on-accent: #0f172a;
   --danger: #dc2626;
   --danger-soft: #fef2f2;
   --sidebar-bg: #0f172a;
@@ -24,26 +28,39 @@ html[data-theme="light"] {
   --sidebar-active: #1e293b;
   --code-bg: #f1f5f9;
   --shadow: 0 1px 2px rgb(15 23 42 / 0.06);
+  --save-bg: #15803d;
+  --save-text: #ffffff;
+  --save-hover: #166534;
 }
 
 html[data-theme="dark"] {
-  --bg: #0f172a;
-  --surface: #1e293b;
-  --surface-muted: #334155;
-  --text: #f1f5f9;
-  --text-muted: #94a3b8;
-  --border: #334155;
+  /* Near-black, matching the quick-entry design: page #000, card
+   * surfaces a touch lighter, hairline #262626 borders, muted
+   * #a1a1aa text. The teal accent is unchanged. */
+  color-scheme: dark;
+  --bg: #000000;
+  --surface: #0f0f0f;
+  --surface-muted: #1c1c1c;
+  --text: #fafafa;
+  --text-muted: #a1a1aa;
+  --text-subtle: #9ca3af;
+  --border: #262626;
   --accent: #2dd4bf;
   --accent-dark: #5eead4;
   --accent-soft: #134e4a;
+  --accent-hover: #5eead4;
+  --on-accent: #0f172a;
   --danger: #f87171;
   --danger-soft: #450a0a;
-  --sidebar-bg: #020617;
-  --sidebar-text: #e2e8f0;
-  --sidebar-muted: #94a3b8;
-  --sidebar-active: #1e293b;
-  --code-bg: #0f172a;
-  --shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+  --sidebar-bg: #000000;
+  --sidebar-text: #e4e4e7;
+  --sidebar-muted: #a1a1aa;
+  --sidebar-active: #1c1c1c;
+  --code-bg: #111111;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.5);
+  --save-bg: #14532d;
+  --save-text: #86efac;
+  --save-hover: #166534;
 }
 
 * {
@@ -71,6 +88,13 @@ a {
 
 button {
   font: inherit;
+  /* Buttons do NOT inherit color from the UA stylesheet — without
+   * this, a button (e.g. .entry-card) renders ButtonText, which is
+   * BLACK unless color-scheme is dark. That was the dark-mode
+   * black-text bug: entry cards showed black text on the dark
+   * surface. Every button now inherits the theme text colour unless
+   * its own class overrides it. */
+  color: inherit;
   cursor: pointer;
 }
 
@@ -92,6 +116,21 @@ button:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* Placeholder text must be a theme colour, not the browser default:
+ * the default grey is near-invisible on the dark surface. */
+::placeholder {
+  color: var(--text-subtle);
+  opacity: 1;
+}
+
+/* Native select popups: without this, option text follows the OS
+ * light scheme (black on white in a dark app, or black on dark when
+ * the popup inherits the dark surface). Theme both explicitly. */
+option {
+  color: var(--text);
+  background-color: var(--surface);
 }
 
 textarea {
@@ -143,7 +182,9 @@ pre {
 .new-entry-btn {
   width: 100%;
   background: var(--accent);
-  color: #0f172a;
+  /* Dark text on the light teal background — correct in both
+   * themes, routed through --on-accent instead of hard-coded. */
+  color: var(--on-accent);
   border: none;
   border-radius: 6px;
   font-weight: 650;
@@ -153,7 +194,7 @@ pre {
 }
 
 .new-entry-btn:hover {
-  background: #5eead4;
+  background: var(--accent-hover);
 }
 
 .nav {
@@ -284,12 +325,12 @@ pre {
 .btn-primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #0f172a;
+  color: var(--on-accent);
 }
 
 .btn-primary:hover {
-  background: #5eead4;
-  border-color: #5eead4;
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .btn-danger {
@@ -334,6 +375,28 @@ pre {
   color: var(--text-muted);
   font-size: 13px;
   margin: 12px 0;
+}
+
+/* Toast: fixed bottom-right, auto-dismissed by the parent. */
+.toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 50;
+  max-width: 360px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 14px;
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.35);
+}
+
+.toast-error {
+  border-left-color: var(--danger);
+  color: var(--text);
 }
 
 .empty-state {
@@ -413,6 +476,7 @@ pre {
   width: 100%;
   text-align: left;
   background: var(--surface);
+  color: var(--text);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 14px 16px;
@@ -573,14 +637,232 @@ pre {
   margin-bottom: 12px;
 }
 
-/* ------------------------------------------------------------ editor */
-.editor-form {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+/* ------------------------------------------------------------ quick-entry editor
+ * One card, field boxes with the label inside the box, and "+ Add …"
+ * links that expand optional sections inline. Matches the quick-entry
+ * design: dark card, hairline borders, large values, green pill save. */
+.quick-entry-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 24px 24px 20px;
   margin-top: 16px;
 }
 
+.quick-entry-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.quick-entry-form h2 {
+  font-size: 22px;
+  margin: 0;
+}
+
+.card-subtitle {
+  margin: -6px 0 4px;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.quick-entry-form .error-box {
+  margin: 4px 0;
+}
+
+.quick-entry-form .status-line {
+  margin: 0;
+}
+
+/* A field box: label on top inside the box, large borderless control
+ * below. The box itself is the input affordance. */
+.qe-field {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 14px 12px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.qe-field:focus-within {
+  border-color: var(--accent-dark);
+}
+
+.qe-field > label,
+.qe-field .qe-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.qe-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qe-field input,
+.qe-field select,
+.qe-field textarea {
+  border: none;
+  background: transparent;
+  padding: 0;
+  width: 100%;
+  font-size: 17px;
+  line-height: 1.45;
+  border-radius: 0;
+}
+
+.qe-field input:focus,
+.qe-field select:focus,
+.qe-field textarea:focus {
+  outline: none;
+}
+
+.qe-field select {
+  cursor: pointer;
+  padding-right: 4px;
+}
+
+.qe-field textarea {
+  min-height: 64px;
+  resize: vertical;
+}
+
+.qe-field textarea.mono {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 14px;
+}
+
+.qe-field .title-input {
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.qe-field .field-hint {
+  margin-top: 4px;
+}
+
+.qe-field .tag-input-row {
+  border: none;
+  padding: 0;
+  background: transparent;
+}
+
+.qe-field .file-list {
+  margin-top: 4px;
+}
+
+.qe-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.qe-row > .qe-field {
+  flex: 1;
+  min-width: 180px;
+}
+
+/* Expanded optional sections below the main fields. */
+.qe-more {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.qe-remove {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 0;
+  white-space: nowrap;
+}
+
+.qe-remove:hover {
+  color: var(--danger);
+}
+
+/* The "+ Add reason · + Add commands · …" row. */
+.qe-add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 0;
+  font-size: 14px;
+  color: var(--text-muted);
+  padding: 2px 4px;
+}
+
+.qe-sep {
+  color: var(--text-muted);
+}
+
+.qe-add {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 14px;
+  padding: 2px 4px;
+}
+
+.qe-add:hover {
+  color: var(--accent-dark);
+}
+
+.qe-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.qe-actions .status-line {
+  margin: 0;
+}
+
+.btn-quiet {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.btn-quiet:hover {
+  border-color: var(--border);
+  color: var(--text);
+}
+
+/* Green pill save, as in the design: dark green + light green text
+ * in dark mode, green + white text in light mode. */
+.btn-save-entry {
+  background: var(--save-bg);
+  color: var(--save-text);
+  border: none;
+  border-radius: 999px;
+  padding: 9px 20px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.btn-save-entry:hover {
+  background: var(--save-hover);
+}
+
+.btn-save-entry:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+
+/* ------------------------------------------------------------ legacy editor bits
+ * Kept for the device form, which still uses .field labels. */
 .editor-form .field > input,
 .editor-form .field > select,
 .editor-form .field > textarea,
@@ -588,12 +870,6 @@ pre {
 .device-form .field > select,
 .device-form .field > textarea {
   width: 100%;
-}
-
-.editor-form .title-input {
-  font-size: 20px;
-  font-weight: 650;
-  padding: 10px 12px;
 }
 
 .editor-form textarea {
@@ -615,25 +891,6 @@ pre {
 .form-row > .field {
   flex: 1;
   min-width: 180px;
-}
-
-details.more-details {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 12px 14px;
-  background: var(--surface);
-}
-
-details.more-details summary {
-  font-weight: 650;
-  cursor: pointer;
-}
-
-details.more-details .inner {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  margin-top: 14px;
 }
 
 .field-hint {

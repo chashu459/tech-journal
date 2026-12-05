@@ -93,6 +93,8 @@ fn journal_entry_crud_round_trip() {
             source: None, // defaults to manual
             status: None, // defaults to draft
             occurred_at: Some("2026-12-01T10:00:00Z".to_string()),
+
+            recovery_instructions: None,
         })
         .unwrap();
     assert_eq!(entry.source, "manual");
@@ -140,6 +142,8 @@ fn journal_entry_without_device_is_general_knowledge() {
             source: None,
             status: None,
             occurred_at: None,
+
+            recovery_instructions: None,
         })
         .unwrap();
     assert!(entry.device_id.is_none());
@@ -164,6 +168,8 @@ fn deleting_a_device_nulls_entry_device_id_instead_of_deleting_history() {
             source: None,
             status: None,
             occurred_at: None,
+
+            recovery_instructions: None,
         })
         .unwrap();
     assert!(db.delete_device(&device.id).unwrap());

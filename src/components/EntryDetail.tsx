@@ -170,6 +170,12 @@ export default function EntryDetail({
           <p>{entry.outcome}</p>
         </section>
       )}
+      {has(entry.recovery_instructions) && (
+        <section>
+          <h3>Recovery instructions</h3>
+          <p>{entry.recovery_instructions}</p>
+        </section>
+      )}
       {has(entry.commands) && (
         <section>
           <h3>Commands</h3>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { formatBytes, fromDatetimeLocalValue, toDatetimeLocalValue } from "../lib/dates";
 import {
@@ -18,23 +18,47 @@ interface EntryEditorProps {
   devices: Device[];
   sessions: ExperimentSession[];
   allTags: Tag[];
-  /** Refresh the parent's lists after a successful save. */
-  onSaved: (entry: JournalEntry) => void;
+  /** Refresh the parent's lists after a successful save. `opts.exit`
+   * is true when the save came from Publish / Save Draft (the editor
+   * is about to close); false for an autosave, where the editor may
+   * stay open. */
+  onSaved: (entry: JournalEntry, opts: { exit: boolean }) => void;
   /** Close the editor; `entryId` opens that entry's detail, null goes to the list. */
   onDone: (entryId: string | null) => void;
   onDirtyChange: (dirty: boolean) => void;
+  /** The parent stores this so leaving the editor (sidebar, Back,
+   * another entry) can autosave first. See `autosave` below. */
+  onAutosaveReady: (autosave: () => Promise<{ ok: boolean; toast: string | null }>) => void;
 }
 
 const empty = (v: string | null | undefined) => (v == null || v.trim() === "" ? null : v.trim());
 const nullIfEmpty = (s: string) => (s.trim() === "" ? null : s.trim());
 
+/** Optional sections of the quick-entry card. The four quick-adds are
+ * the ones the design surfaces; "more" holds the remaining fields
+ * (procedure, outcome, file paths, tags, session, occurred at). */
+type Section = "reason" | "commands" | "attachments" | "recovery" | "more";
+
+const SECTION_LABELS: Record<Section, string> = {
+  reason: "Add reason",
+  commands: "Add commands",
+  attachments: "Add screenshots",
+  recovery: "Add recovery instructions",
+  more: "More options",
+};
+
 /**
- * The journal editor. A basic entry needs only title + type + device +
- * description; everything else lives under "More details".
+ * Quick-entry editor: one card, title + type/device + "What did you
+ * do?" up front, everything else behind "+ Add …" links that expand
+ * inline. A basic entry needs only title + type + device + description.
  *
- * After the first save the editor stays open in edit mode (same entry id),
- * so attachments can be added to a just-created entry. "Saved" is only
- * shown after the backend confirms the write.
+ * Behaviour: for a new entry the Device selector defaults to the
+ * current computer when it is registered (see the effect below).
+ * Publish / Save Draft exits to the Journal list once the backend
+ * confirms the save. Leaving any other way (sidebar, Back, another
+ * entry) autosaves a draft first via `autosave` — Cancel is the only
+ * path that discards. "Saved" is only shown after the backend
+ * confirms the write.
  */
 export default function EntryEditor({
   initial,
@@ -44,6 +68,7 @@ export default function EntryEditor({
   onSaved,
   onDone,
   onDirtyChange,
+  onAutosaveReady,
 }: EntryEditorProps) {
   const entry = initial?.entry ?? null;
   const [entryId, setEntryId] = useState<string | null>(entry?.id ?? null);
@@ -54,6 +79,7 @@ export default function EntryEditor({
   const [reason, setReason] = useState(entry?.reason ?? "");
   const [procedure, setProcedure] = useState(entry?.procedure ?? "");
   const [outcome, setOutcome] = useState(entry?.outcome ?? "");
+  const [recovery, setRecovery] = useState(entry?.recovery_instructions ?? "");
   const [commands, setCommands] = useState(entry?.commands ?? "");
   const [filePathsText, setFilePathsText] = useState((entry?.file_paths ?? []).join("\n"));
   const [tags, setTags] = useState<string[]>((initial?.tags ?? []).map((t) => t.name));
@@ -64,6 +90,26 @@ export default function EntryEditor({
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Which optional sections start open: any section that already has
+  // content (editing an entry must not hide what it already holds).
+  const [openSections, setOpenSections] = useState<Set<Section>>(() => {
+    const open = new Set<Section>();
+    if (entry?.reason?.trim()) open.add("reason");
+    if (entry?.commands?.trim()) open.add("commands");
+    if (entry?.recovery_instructions?.trim()) open.add("recovery");
+    if ((initial?.attachments ?? []).length > 0) open.add("attachments");
+    if (
+      entry?.procedure?.trim() ||
+      entry?.outcome?.trim() ||
+      (entry?.file_paths ?? []).length > 0 ||
+      (initial?.tags ?? []).length > 0 ||
+      entry?.session_id ||
+      entry?.occurred_at
+    ) {
+      open.add("more");
+    }
+    return open;
+  });
   // Snapshot of the last saved state. Until the first save this is
   // null and `snapshot` (the initial entry / blank new entry) is the
   // baseline; after a save, dirty is measured against what was saved,
@@ -80,6 +126,7 @@ export default function EntryEditor({
         reason: entry?.reason ?? "",
         procedure: entry?.procedure ?? "",
         outcome: entry?.outcome ?? "",
+        recovery: entry?.recovery_instructions ?? "",
         commands: entry?.commands ?? "",
         filePathsText: (entry?.file_paths ?? []).join("\n"),
         tags: (initial?.tags ?? []).map((t) => t.name),
@@ -97,6 +144,7 @@ export default function EntryEditor({
     reason,
     procedure,
     outcome,
+    recovery,
     commands,
     filePathsText,
     tags,
@@ -109,6 +157,36 @@ export default function EntryEditor({
     onDirtyChange(dirty);
   }, [dirty, onDirtyChange]);
 
+  // Default device for NEW entries: the current computer, when it is
+  // registered. Only for new entries (initial === null) — editing an
+  // existing entry never changes its device. Only applies while the
+  // user has not picked a device themselves, and only once the device
+  // list has loaded (so the resolved device is actually selectable).
+  // Unregistered machine → getCurrentDevice returns null → no
+  // preselection, no registration, no guessing.
+  const deviceIdRef = useRef(deviceId);
+  deviceIdRef.current = deviceId;
+  const defaultDeviceResolved = useRef(false);
+  useEffect(() => {
+    if (initial !== null || defaultDeviceResolved.current || devices.length === 0) return;
+    let cancelled = false;
+    api
+      .getCurrentDevice()
+      .then((d) => {
+        if (cancelled) return;
+        defaultDeviceResolved.current = true;
+        if (d && deviceIdRef.current === "" && devices.some((dev) => dev.id === d.id)) {
+          setDeviceId(d.id);
+        }
+      })
+      .catch(() => {
+        defaultDeviceResolved.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initial, devices]);
+
   // beforeunload protection for dirty editors.
   useEffect(() => {
     if (!dirty) return;
@@ -116,6 +194,24 @@ export default function EntryEditor({
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
   }, [dirty]);
+
+  function openSection(section: Section) {
+    setOpenSections((prev) => new Set(prev).add(section));
+  }
+
+  /** Collapse a section, clearing its field. Attachments and "More"
+   * only collapse — attachments are already-saved files, and "More"
+   * holds several fields, so neither is cleared by collapsing. */
+  function closeSection(section: Section) {
+    if (section === "reason") setReason("");
+    if (section === "commands") setCommands("");
+    if (section === "recovery") setRecovery("");
+    setOpenSections((prev) => {
+      const next = new Set(prev);
+      next.delete(section);
+      return next;
+    });
+  }
 
   function filePaths(): string[] | null {
     const paths = filePathsText
@@ -125,26 +221,49 @@ export default function EntryEditor({
     return paths.length > 0 ? paths : null;
   }
 
-  async function save(status: "draft" | "published") {
-    if (title.trim() === "") {
+  /**
+   * The one save path. Returns the saved entry, or null when the save
+   * did not happen (validation error or backend failure — the error
+   * is shown and the editor stays open).
+   *
+   * `allowDerivedTitle` is autosave-only: when the user typed a
+   * description but no title, the draft is saved with the
+   * description's first line as its title (max 80 chars) so the
+   * backend's title requirement does not lose the note. Explicit
+   * Publish / Save Draft keep the "Title is required" error instead
+   * of inventing a title.
+   */
+  async function saveInternal(
+    status: "draft" | "published" | "archived",
+    opts: { allowDerivedTitle: boolean; exit: boolean },
+  ): Promise<JournalEntry | null> {
+    const effectiveTitle =
+      title.trim() !== ""
+        ? title.trim()
+        : opts.allowDerivedTitle
+          ? description.trim().split("\n")[0].slice(0, 80)
+          : "";
+    if (effectiveTitle === "") {
       setError("Title is required.");
-      return;
+      return null;
     }
     setSaving(true);
     setError(null);
     setSaved(false);
     try {
       const occurred = fromDatetimeLocalValue(occurredAt);
+      let savedEntry: JournalEntry;
       if (entryId === null) {
         const created = await api.createEntry(
           {
             device_id: deviceId === "" ? null : deviceId,
-            title: title.trim(),
+            title: effectiveTitle,
             entry_type: entryType,
             description: nullIfEmpty(description),
             reason: nullIfEmpty(reason),
             procedure: nullIfEmpty(procedure),
             outcome: nullIfEmpty(outcome),
+            recovery_instructions: nullIfEmpty(recovery),
             commands: nullIfEmpty(commands),
             file_paths: filePaths(),
             session_id: sessionId === "" ? null : sessionId,
@@ -155,17 +274,18 @@ export default function EntryEditor({
           tags,
         );
         setEntryId(created.id);
-        onSaved(created);
+        savedEntry = created;
       } else {
-        const updated = await api.updateEntry(
+        savedEntry = await api.updateEntry(
           entryId,
           {
-            title: title.trim(),
+            title: effectiveTitle,
             entry_type: entryType,
             description: empty(description) ?? "",
             reason: empty(reason) ?? "",
             procedure: empty(procedure) ?? "",
             outcome: empty(outcome) ?? "",
+            recovery_instructions: empty(recovery) ?? "",
             commands: empty(commands) ?? "",
             file_paths: filePaths() ?? [],
             status,
@@ -179,20 +299,21 @@ export default function EntryEditor({
           },
           tags,
         );
-        onSaved(updated);
       }
+      onSaved(savedEntry, { exit: opts.exit });
       // The saved state becomes the new clean baseline (see savedSnapshot).
       // deviceId/sessionId are stored as the raw form strings, matching
       // `current` above, so the comparison is exact.
       setSavedSnapshot(
         JSON.stringify({
-          title: title.trim(),
+          title: effectiveTitle,
           deviceId,
           entryType,
           description,
           reason,
           procedure,
           outcome,
+          recovery,
           commands,
           filePathsText,
           tags,
@@ -201,12 +322,51 @@ export default function EntryEditor({
         }),
       );
       setSaved(true);
+      return savedEntry;
     } catch (e) {
       setError(String(e));
+      return null;
     } finally {
       setSaving(false);
     }
   }
+
+  /** Explicit Publish / Save Draft: save, and on backend confirmation
+   * exit back to the Journal list. On error the editor stays open. */
+  async function saveExplicit(status: "draft" | "published") {
+    const savedEntry = await saveInternal(status, { allowDerivedTitle: false, exit: true });
+    if (savedEntry) onDone(savedEntry.id);
+  }
+
+  /**
+   * Autosave, invoked by the parent when the user leaves the editor
+   * without pressing Publish / Save Draft / Cancel. Saves only when
+   * there is something to save (dirty, and a title or a description);
+   * a new entry becomes a draft, an existing entry keeps its current
+   * status (a published entry is NOT silently demoted to draft).
+   * Returns whether leaving is safe and, on success, the toast text.
+   * Cancel never calls this — it discards deliberately.
+   */
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  async function autosave(): Promise<{ ok: boolean; toast: string | null }> {
+    if (!dirtyRef.current) return { ok: true, toast: null };
+    if (title.trim() === "" && description.trim() === "") return { ok: true, toast: null };
+    const status: "draft" | "published" | "archived" =
+      entry?.status === "published" || entry?.status === "archived" ? entry.status : "draft";
+    const savedEntry = await saveInternal(status, { allowDerivedTitle: true, exit: false });
+    if (!savedEntry) return { ok: false, toast: null };
+    return {
+      ok: true,
+      toast: status === "draft" ? "Saved as draft" : "Changes saved",
+    };
+  }
+
+  // Keep the parent's autosave handle fresh after every render, so it
+  // always closes over the latest form state.
+  useEffect(() => {
+    onAutosaveReady(autosave);
+  });
 
   async function refreshAttachments() {
     if (!entryId) return;
@@ -245,38 +405,38 @@ export default function EntryEditor({
     onDone(entryId);
   }
 
+  const quickSections: Section[] = ["reason", "commands", "attachments", "recovery"];
+  const closedQuick = quickSections.filter((s) => !openSections.has(s));
+
   return (
-    <div>
-      <div className="page-header">
-        <div>
-          <h2>{entryId ? "Edit entry" : "New entry"}</h2>
-          <p>{entryId ? "Changes save to the same entry." : "Title, type, device and description are enough to start."}</p>
-        </div>
-        <button type="button" className="btn" onClick={cancel}>
-          {saved || entryId ? "View entry" : "Cancel"}
-        </button>
-      </div>
-
-      {error && (
-        <div className="error-box">
-          <p>{error}</p>
-          <button type="button" className="btn" onClick={() => setError(null)}>
-            Dismiss
-          </button>
-        </div>
-      )}
-      {saved && !error && <p className="status-line">Saved.</p>}
-      {saving && <p className="status-line">Saving…</p>}
-
+    <div className="quick-entry-card">
       <form
-        className="editor-form"
+        className="quick-entry-form"
         onSubmit={(e) => {
           e.preventDefault();
-          save("published");
+          saveExplicit("published");
         }}
       >
-        <div className="field">
-          <label htmlFor="editor-title">Title *</label>
+        <h2>{entryId ? "Edit entry" : "New journal entry"}</h2>
+        <p className="card-subtitle">
+          {entryId
+            ? "Changes save to the same entry."
+            : "Title, type, device and description are enough to start."}
+        </p>
+
+        {error && (
+          <div className="error-box">
+            <p>{error}</p>
+            <button type="button" className="btn" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+        {saved && !error && <p className="status-line">Saved.</p>}
+        {saving && <p className="status-line">Saving…</p>}
+
+        <div className="qe-field">
+          <label htmlFor="editor-title">Title</label>
           <input
             id="editor-title"
             className="title-input"
@@ -287,8 +447,18 @@ export default function EntryEditor({
           />
         </div>
 
-        <div className="form-row">
-          <div className="field">
+        <div className="qe-row">
+          <div className="qe-field">
+            <label htmlFor="editor-type">Type</label>
+            <select id="editor-type" value={entryType} onChange={(e) => setEntryType(e.target.value)}>
+              {ENTRY_TYPES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="qe-field">
             <label htmlFor="editor-device">Device</label>
             <select id="editor-device" value={deviceId} onChange={(e) => setDeviceId(e.target.value)}>
               <option value="">General knowledge — no device</option>
@@ -299,73 +469,154 @@ export default function EntryEditor({
               ))}
             </select>
           </div>
-          <div className="field">
-            <label htmlFor="editor-type">Type</label>
-            <select id="editor-type" value={entryType} onChange={(e) => setEntryType(e.target.value)}>
-              {ENTRY_TYPES.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-          </div>
         </div>
 
-        <div className="field">
-          <label htmlFor="editor-description">Description</label>
+        <div className="qe-field">
+          <label htmlFor="editor-description">What did you do?</label>
           <textarea
             id="editor-description"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="What happened, in your own words. Line breaks are kept."
+            rows={3}
           />
         </div>
 
-        <details className="more-details">
-          <summary>More details</summary>
-          <div className="inner">
-            <div className="field">
-              <label htmlFor="editor-reason">Why</label>
-              <textarea
-                id="editor-reason"
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                placeholder="Why did you do this? What problem were you solving?"
-              />
+        {openSections.has("reason") && (
+          <div className="qe-field">
+            <div className="qe-field-head">
+              <label htmlFor="editor-reason">Reason</label>
+              <button type="button" className="qe-remove" onClick={() => closeSection("reason")}>
+                Remove
+              </button>
             </div>
-            <div className="field">
+            <textarea
+              id="editor-reason"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="Why did you do this? What problem were you solving?"
+              rows={3}
+            />
+          </div>
+        )}
+
+        {openSections.has("commands") && (
+          <div className="qe-field">
+            <div className="qe-field-head">
+              <label htmlFor="editor-commands">Commands</label>
+              <button type="button" className="qe-remove" onClick={() => closeSection("commands")}>
+                Remove
+              </button>
+            </div>
+            <textarea
+              id="editor-commands"
+              className="mono"
+              value={commands}
+              onChange={(e) => setCommands(e.target.value)}
+              placeholder={"mklink /J ...\nIndentation is preserved."}
+              spellCheck={false}
+              rows={3}
+            />
+            <span className="field-hint">Stored as text only — the app never runs these commands.</span>
+          </div>
+        )}
+
+        {openSections.has("attachments") && (
+          <div className="qe-field">
+            <div className="qe-field-head">
+              <span className="qe-label">Screenshots &amp; files</span>
+              <button type="button" className="qe-remove" onClick={() => closeSection("attachments")}>
+                Collapse
+              </button>
+            </div>
+            {entryId === null ? (
+              <span className="field-hint">
+                Save the entry first — attachments can be added once it exists.
+              </span>
+            ) : (
+              <>
+                {attachments.length > 0 && (
+                  <ul className="file-list">
+                    {attachments.map((a) => (
+                      <li key={a.id}>
+                        {a.original_filename} · {formatBytes(a.size_bytes)}
+                        <span className="path">{a.relative_path}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="attach-row">
+                  <button type="button" className="btn" onClick={pickFile} disabled={saving}>
+                    Choose a file…
+                  </button>
+                  <input
+                    type="text"
+                    value={manualPath}
+                    onChange={(e) => setManualPath(e.target.value)}
+                    placeholder="…or paste a file path here"
+                    aria-label="File path to attach"
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={saving || manualPath.trim() === ""}
+                    onClick={() => {
+                      attachPath(manualPath);
+                      setManualPath("");
+                    }}
+                  >
+                    Attach
+                  </button>
+                </div>
+                <span className="field-hint">
+                  The file is copied into the app’s attachments folder; the original is untouched.
+                </span>
+              </>
+            )}
+          </div>
+        )}
+
+        {openSections.has("recovery") && (
+          <div className="qe-field">
+            <div className="qe-field-head">
+              <label htmlFor="editor-recovery">Recovery instructions</label>
+              <button type="button" className="qe-remove" onClick={() => closeSection("recovery")}>
+                Remove
+              </button>
+            </div>
+            <textarea
+              id="editor-recovery"
+              value={recovery}
+              onChange={(e) => setRecovery(e.target.value)}
+              placeholder="How do I undo or repair this? What should I check first, and what must I never do?"
+              rows={3}
+            />
+          </div>
+        )}
+
+        {openSections.has("more") && (
+          <div className="qe-more">
+            <div className="qe-field">
               <label htmlFor="editor-procedure">Procedure</label>
               <textarea
                 id="editor-procedure"
                 value={procedure}
                 onChange={(e) => setProcedure(e.target.value)}
                 placeholder="Steps taken, in order. Line breaks are kept."
+                rows={3}
               />
             </div>
-            <div className="field">
+            <div className="qe-field">
               <label htmlFor="editor-outcome">Outcome</label>
               <textarea
                 id="editor-outcome"
                 value={outcome}
                 onChange={(e) => setOutcome(e.target.value)}
                 placeholder="What happened as a result? Did it work?"
+                rows={3}
               />
             </div>
-            <div className="field">
-              <label htmlFor="editor-commands">Commands</label>
-              <textarea
-                id="editor-commands"
-                className="mono"
-                value={commands}
-                onChange={(e) => setCommands(e.target.value)}
-                placeholder={"mklink /J ...\nIndentation is preserved."}
-                spellCheck={false}
-              />
-              <span className="field-hint">
-                Stored as text only — the app never runs these commands.
-              </span>
-            </div>
-            <div className="field">
+            <div className="qe-field">
               <label htmlFor="editor-paths">File paths</label>
               <textarea
                 id="editor-paths"
@@ -374,13 +625,14 @@ export default function EntryEditor({
                 onChange={(e) => setFilePathsText(e.target.value)}
                 placeholder={"/Users/you/notes.txt\nOne path per line."}
                 spellCheck={false}
+                rows={2}
               />
             </div>
-            <div className="field">
+            <div className="qe-field">
               <label htmlFor="editor-tags">Tags</label>
               <TagInput tags={tags} onChange={setTags} suggestions={allTags.map((t) => t.name)} />
             </div>
-            <div className="field">
+            <div className="qe-field">
               <label htmlFor="editor-session">Experiment session</label>
               <select id="editor-session" value={sessionId} onChange={(e) => setSessionId(e.target.value)}>
                 <option value="">No session</option>
@@ -395,7 +647,7 @@ export default function EntryEditor({
                 managed in a later milestone.
               </span>
             </div>
-            <div className="field">
+            <div className="qe-field">
               <label htmlFor="editor-occurred">Occurred at</label>
               <input
                 id="editor-occurred"
@@ -405,67 +657,42 @@ export default function EntryEditor({
               />
               <span className="field-hint">When it happened. Blank means “now” (uses the creation time).</span>
             </div>
-            <div className="field">
-              <label>Attachments</label>
-              {entryId === null ? (
-                <span className="field-hint">
-                  Save the entry first — attachments can be added once it exists.
-                </span>
-              ) : (
-                <>
-                  {attachments.length > 0 && (
-                    <ul className="file-list">
-                      {attachments.map((a) => (
-                        <li key={a.id}>
-                          {a.original_filename} · {formatBytes(a.size_bytes)}
-                          <span className="path">{a.relative_path}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  <div className="attach-row">
-                    <button type="button" className="btn" onClick={pickFile} disabled={saving}>
-                      Choose a file…
-                    </button>
-                    <input
-                      type="text"
-                      value={manualPath}
-                      onChange={(e) => setManualPath(e.target.value)}
-                      placeholder="…or paste a file path here"
-                      aria-label="File path to attach"
-                    />
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={saving || manualPath.trim() === ""}
-                      onClick={() => {
-                        attachPath(manualPath);
-                        setManualPath("");
-                      }}
-                    >
-                      Attach
-                    </button>
-                  </div>
-                  <span className="field-hint">
-                    The file is copied into the app’s attachments folder; the original is untouched.
-                  </span>
-                </>
-              )}
-            </div>
           </div>
-        </details>
+        )}
 
-        <div className="btn-row">
-          <button type="button" className="btn" onClick={() => save("draft")} disabled={saving || title.trim() === ""}>
-            {saving ? "Saving…" : "Save Draft"}
+        {(closedQuick.length > 0 || !openSections.has("more")) && (
+          <div className="qe-add-row">
+            {[...closedQuick, ...(!openSections.has("more") ? (["more"] as Section[]) : [])].map(
+              (s, i) => (
+                <span key={s}>
+                  {i > 0 && <span className="qe-sep"> · </span>}
+                  <button type="button" className="qe-add" onClick={() => openSection(s)}>
+                    + {SECTION_LABELS[s]}
+                  </button>
+                </span>
+              ),
+            )}
+          </div>
+        )}
+
+        <div className="qe-actions">
+          <div className="btn-row">
+            <button type="button" className="btn btn-quiet" onClick={cancel}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-quiet"
+              onClick={() => saveExplicit("draft")}
+              disabled={saving || title.trim() === ""}
+            >
+              {saving ? "Saving…" : "Save Draft"}
+            </button>
+            {dirty && <span className="status-line">Unsaved changes</span>}
+          </div>
+          <button type="submit" className="btn-save-entry" disabled={saving || title.trim() === ""}>
+            {saving ? "Saving…" : "Save entry"}
           </button>
-          <button type="submit" className="btn btn-primary" disabled={saving || title.trim() === ""}>
-            {saving ? "Saving…" : "Publish"}
-          </button>
-          <button type="button" className="btn" onClick={cancel}>
-            Cancel
-          </button>
-          {dirty && <span className="status-line">Unsaved changes</span>}
         </div>
       </form>
     </div>

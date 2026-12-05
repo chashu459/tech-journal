@@ -18,6 +18,7 @@ fn entry(title: &str, description: &str) -> NewJournalEntry {
         reason: None,
         procedure: None,
         outcome: None,
+        recovery_instructions: None,
         source: None,
         status: None,
         occurred_at: None,

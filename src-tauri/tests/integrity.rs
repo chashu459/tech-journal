@@ -42,6 +42,8 @@ fn foreign_key_enforced_for_journal_entry_device() {
             source: None,
             status: None,
             occurred_at: None,
+
+            recovery_instructions: None,
         })
         .unwrap_err();
     assert!(
@@ -133,6 +135,8 @@ fn entry_relationship_cannot_point_at_itself() {
             source: None,
             status: None,
             occurred_at: None,
+
+            recovery_instructions: None,
         })
         .unwrap();
     let err = db
@@ -163,6 +167,8 @@ fn entry_relationship_type_is_constrained() {
             source: None,
             status: None,
             occurred_at: None,
+
+            recovery_instructions: None,
         })
         .unwrap()
     };
@@ -202,6 +208,8 @@ fn attachment_junction_tables_link_and_cascade() {
             source: None,
             status: None,
             occurred_at: None,
+
+            recovery_instructions: None,
         })
         .unwrap();
     let attachment = db

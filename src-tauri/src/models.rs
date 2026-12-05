@@ -63,6 +63,10 @@ pub struct JournalEntry {
     pub reason: Option<String>,
     pub procedure: Option<String>,
     pub outcome: Option<String>,
+    /// How to undo or repair this change (migration 0003). Entry-level
+    /// recovery notes; change_records carry their own undo_instructions
+    /// per attempted change.
+    pub recovery_instructions: Option<String>,
     /// Multiline text, stored only — the application NEVER executes it.
     pub commands: Option<String>,
     /// File paths the user recorded, as a JSON array of strings.
@@ -86,6 +90,7 @@ pub struct NewJournalEntry {
     pub reason: Option<String>,
     pub procedure: Option<String>,
     pub outcome: Option<String>,
+    pub recovery_instructions: Option<String>,
     pub commands: Option<String>,
     pub file_paths: Option<Vec<String>>,
     pub session_id: Option<String>,
@@ -114,6 +119,7 @@ pub struct UpdateJournalEntry {
     pub reason: Option<String>,
     pub procedure: Option<String>,
     pub outcome: Option<String>,
+    pub recovery_instructions: Option<String>,
     pub commands: Option<String>,
     pub file_paths: Option<Vec<String>>,
     pub session_id: Option<String>,

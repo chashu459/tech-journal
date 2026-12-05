@@ -11,7 +11,7 @@ interface JournalPageProps {
   allTags: Tag[];
   filters: EntryFilters;
   onFiltersChange: (filters: EntryFilters) => void;
-  onOpenEntry: (id: string) => void;
+  onOpenEntry: (entry: JournalEntry) => void;
   onNewEntry: () => void;
   onSeeded: () => void;
   refreshToken: number;

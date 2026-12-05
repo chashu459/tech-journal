@@ -126,12 +126,14 @@ remains untested — run the app on a Mac before release.
 
 ## Adding a migration
 
-1. Add `src-tauri/migrations/0002_what_it_does.sql`.
+1. Add `src-tauri/migrations/000N_what_it_does.sql` (next number;
+   current version is 3).
 2. In `src-tauri/src/db.rs`, add the `include_str!` constant and the
-   `(2, MIGRATION_0002)` entry in `run_migrations`, and bump
-   `CURRENT_SCHEMA_VERSION` to 2.
+   `(N, MIGRATION_000N)` entry in `run_migrations`, and bump
+   `CURRENT_SCHEMA_VERSION` to N.
 3. Add a test that opens a database, runs migrations, and asserts the
-   new behaviour (and that a database migrated from 0001 still works).
+   new behaviour (and that a database migrated from an earlier version
+   still works).
 
-Never edit `0001_initial.sql` after it has been applied anywhere —
+Never edit an applied migration after it has been applied anywhere —
 migrations are append-only.

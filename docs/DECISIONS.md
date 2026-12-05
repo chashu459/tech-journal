@@ -220,6 +220,157 @@ docs/DEVELOPMENT.md). No GUI screenshot was obtained on this VM: no
 Chromium/Chrome binary is installed and there is no display; the
 frontend was verified by `npm run build` plus `vite preview` + `curl`.
 
+## Decisions made in the quick-entry redesign
+
+### Migration 0003: entry-level recovery instructions
+
+The quick-entry design surfaces "+ Add recovery instructions", but
+`journal_entries` had no such field — `change_records` have
+`undo_instructions` per attempted change, and an entry summarises
+several changes, so the entry-level note (how to undo/repair this
+change, what to check first, what never to do) is where a future
+reader looks first. Migration 0003 adds `recovery_instructions TEXT`
+to `journal_entries`; like `commands` it is deliberately NOT in the
+FTS index. The seed's main entry now carries the `rmdir` undo note.
+
+### Quick-entry card, not a form
+
+The editor is one card: Title, Type/Device side by side, "What did
+you do?", then "+ Add reason · + Add commands · + Add screenshots ·
++ Add recovery instructions" links that expand inline, plus "More
+options" for procedure, outcome, file paths, tags, session, and
+occurred-at. Fields are boxes with the label inside the box and a
+large borderless control below. The dark theme went near-black
+(#000 page, #0f0f0f surfaces, #262626 hairlines) to match. The
+green pill "Save entry" is the publish action; Save Draft and Cancel
+stay as quiet buttons on the left. Attachments to a just-published
+entry go via Edit from the detail view; drafts reopen straight into
+the editor (see below), so the draft → attach → publish flow is
+one click each way.
+
+### Default device: current computer, looked up — never registered
+
+For a NEW entry the Device selector defaults to this machine's
+registered device. New backend command `get_current_device`
+(`commands::resolve_current_device`, testable without Tauri state):
+detect via the existing `device_detect` logic, look up the device
+whose `device_identifier` is the hostname, return null when
+detection fails or the machine is not registered. It never registers
+anything and never guesses; unregistered → no preselection. The
+editor applies it only for new entries, only while the user has not
+picked a device, and only once the device list has loaded. Editing
+an existing entry never touches its device. The user can still pick
+another computer or "General knowledge".
+
+### Autosave on leaving, Cancel still discards
+
+Leaving the editor any way except Publish / Save Draft / Cancel
+(sidebar navigation, Back to Journal, opening another entry)
+autosaves first: the parent calls the editor's registered autosave,
+which saves a draft for a new entry, or updates an existing entry
+keeping its current status — a published entry is NOT silently
+demoted to draft. It runs only when dirty and a title or a
+description exists; with a description but no title, the draft takes
+the description's first line (max 80 chars) as its title, because
+the backend requires a title — explicit saves keep the "Title is
+required" error instead of inventing one. On backend confirmation a
+small toast ("Saved as draft" / "Changes saved", bottom-right,
+auto-dismisses after 4s) shows; on failure an error toast shows and
+the user stays in the editor. Cancel is the only discard path and
+never autosaves. Closing the window/tab still relies on the
+beforeunload prompt (async autosave is not reliable there).
+
+### Explicit Publish / Save Draft exits to the Journal
+
+After the backend confirms an explicit save, the editor closes and
+the Journal list refreshes to show the saved entry and its new
+status. On a save error the editor stays open with the error shown.
+The list also shows a brief "Published." / "Draft saved." toast.
+
+### Drafts open directly in the editor
+
+Clicking a draft in the Journal list opens the editor (not the
+read-only detail view), keeping its draft status and its device /
+tags / session / attachments. Published and archived entries still
+open the detail view, with Edit from there. Related entries in the
+detail view still open the detail view (their status is not known
+from the relationship row).
+
+**How the four behaviours above were verified (2026-12-05).**
+Backend: `cargo test` 52 passed, 0 failed; `cargo clippy
+--all-targets` clean; `npm run build` clean. GUI: a
+stubbed-backend smoke test (`/tmp/tj-shot/smoke.js`,
+playwright-core + cached Chromium against the production
+`dist/` build) drove the real frontend and confirmed: a new
+entry's Device defaults to the registered current computer;
+typing a title then navigating to Devices created a draft via
+`create_journal_entry` with status `draft` and showed a
+"Saved as draft" toast; clicking the draft opened "Edit entry"
+with its title and device intact; Publish exited to the
+Journal list with a "Published." toast. Screenshots in
+`docs/screenshots-quick-entry/`. The stub returns static
+entries, so the list after Publish still shows the draft badge
+— the real backend refetch would show the new status. All of
+this is frontend-only verification; the real Tauri webview on
+macOS is still unverified.
+
+### Colour audit: black text in dark mode
+
+Root causes, found by grepping every foreground colour in
+`src/styles.css` and every component:
+
+1. **Buttons do not inherit colour.** The UA stylesheet gives
+   buttons `ButtonText`, which is black unless the page declares a
+   dark color scheme. `.entry-card` is a `<button>` with no `color`
+   set, so journal entries rendered black text on the dark surface.
+   Fixed with a global `button { color: inherit; }` plus an explicit
+   `color: var(--text)` on `.entry-card`.
+2. **No `color-scheme` was declared.** Native controls (select
+   popups, date inputs, scrollbars) rendered in the light scheme.
+   Fixed with `color-scheme: light/dark` on the theme roots, an
+   explicit `option { color; background }` rule, and a themed
+   `::placeholder`.
+3. **Hard-coded foregrounds.** `.new-entry-btn` / `.btn-primary`
+   used literal `#0f172a` (dark text — correct on teal, but
+   unauditable); now `--on-accent`, with `--accent-hover` for the
+   hover states. No `color: #…` literal remains in the stylesheet;
+   every foreground routes through `--text`, `--text-muted`,
+   `--text-subtle`, `--accent-dark`, `--danger`, `--on-accent`, or
+   `--save-text`.
+4. **Four token pairs fell short of WCAG AA 4.5:1** and were
+   darkened/lightened until they passed (verified by computation):
+   light `--text-muted` #64748b → #57687d (5.7:1 on white, 5.2:1 on
+   surface-muted), light `--accent-dark` #0d9488 → #0f766e (5.5:1),
+   light `--save-bg` #16a34a → #15803d (white text 5.0:1), dark
+   `--text-subtle` #71717a → #9ca3af (7.6:1 on the card). All other
+   pairs were already AA (dark body text 20.1:1, dark muted 7.5:1,
+   on-accent on teal 9.6:1, dark save text 6.5:1).
+
+   **Verification (2026-12-05).** A stubbed-backend GUI smoke test
+   (`/tmp/tj-shot/smoke.js`, playwright-core + cached Chromium,
+   production `dist/` build, `window.__TAURI_INTERNALS__.invoke`
+   stubbed — backend behaviour is covered by cargo tests, not by
+   this) renders the app in dark mode and asserts computed styles:
+   body / entry-card / card title `rgb(250, 250, 250)` on
+   `rgb(15, 15, 15)` / `rgb(0, 0, 0)`, search placeholder
+   `rgb(156, 163, 175)`, detail-view title near-white. Six
+   screenshots in `docs/screenshots-quick-entry/` (Journal list,
+   editor with the default device, autosave toast on the Devices
+   page, draft opened in the editor, Journal list after Publish,
+   detail view) were inspected visually — no black text anywhere.
+   One cosmetic fix from the screenshots: the disabled "Save entry"
+   pill was barely legible (dark-green text dimmed to opacity
+   0.55), so `.btn-save-entry:disabled` is now opacity 0.7. The
+   smoke test also covers the new behaviours end to end (see the
+   quick-entry section above): default device, autosave-on-leaving
+   with toast, draft-opens-editor, Publish exits to Journal.
+   Two test-harness bugs were found and fixed along the way (the
+   real detail command is `get_journal_entry_detail`, not
+   `get_entry_detail`; update takes `{ id, patch, tags }`, not
+   `input`) — both in the stub only, not the app. This is
+   frontend-only verification: the real Tauri webview on macOS is
+   still unverified.
+
 ## Outstanding decisions (not decided in Milestone 1)
 
 1. **Encryption / SQLCipher.** The database file is currently plaintext

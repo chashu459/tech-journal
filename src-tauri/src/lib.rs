@@ -46,6 +46,7 @@ pub fn run() {
             commands::retire_device,
             commands::device_entry_counts,
             commands::register_current_device,
+            commands::get_current_device,
             commands::create_journal_entry,
             commands::list_journal_entries,
             commands::list_journal_entries_filtered,

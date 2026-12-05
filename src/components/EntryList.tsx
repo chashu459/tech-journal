@@ -5,7 +5,7 @@ import EntryCard from "./EntryCard";
 interface EntryListProps {
   entries: JournalEntry[];
   devicesById: Map<string, Device>;
-  onOpen: (id: string) => void;
+  onOpen: (entry: JournalEntry) => void;
 }
 
 /**
