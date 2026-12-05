@@ -1076,3 +1076,125 @@ pre {
     flex-direction: column;
   }
 }
+
+/* ---------------------------------------------------------- sessions */
+.session-list {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+}
+
+.session-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-bottom: 8px;
+  box-shadow: var(--shadow);
+}
+
+.session-row:hover {
+  border-color: var(--accent-dark);
+}
+
+/* Closed sessions read as finished work: muted, no accent chip. */
+.session-closed {
+  opacity: 0.75;
+}
+
+.session-main {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.session-title {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.session-main .preview {
+  display: block;
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-actions {
+  flex: none;
+}
+
+/* The outcome is the session's verdict, not one more entry: a
+ * distinct block above the timeline. */
+.outcome-box {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+
+.lifecycle-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.timeline {
+  margin-top: 8px;
+}
+
+.timeline-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.timeline-date {
+  flex: none;
+  width: 96px;
+  padding-top: 14px;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: right;
+}
+
+.timeline-entry {
+  flex: 1;
+  min-width: 0;
+}
+
+.timeline-entry .entry-card {
+  margin-bottom: 0;
+}
+
+.timeline-unlink {
+  flex: none;
+  margin-top: 10px;
+}
+
+@media (max-width: 720px) {
+  .timeline-date {
+    display: none;
+  }
+
+  .session-row {
+    flex-direction: column;
+  }
+}

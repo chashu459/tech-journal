@@ -9,6 +9,8 @@ interface EntryDetailProps {
   onBack: () => void;
   onEdit: (id: string) => void;
   onOpenEntry: (id: string) => void;
+  /** Navigate back to the entry's session, when it has one. */
+  onOpenSession: (sessionId: string) => void;
   /** Called after archive/delete so the parent can refresh + navigate. */
   onChanged: () => void;
 }
@@ -25,6 +27,7 @@ export default function EntryDetail({
   onBack,
   onEdit,
   onOpenEntry,
+  onOpenSession,
   onChanged,
 }: EntryDetailProps) {
   const [detail, setDetail] = useState<JournalEntryDetail | null>(null);
@@ -214,7 +217,15 @@ export default function EntryDetail({
         <section>
           <h3>Related experiment</h3>
           <p>
-            {session.title} · {session.status}
+            <button
+              type="button"
+              className="qe-add"
+              onClick={() => onOpenSession(session.id)}
+            >
+              {session.title}
+            </button>
+            {" · "}
+            {session.status}
             {session.objective ? ` — ${session.objective}` : ""}
           </p>
         </section>

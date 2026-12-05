@@ -4,6 +4,9 @@ import EntryDetail from "./components/EntryDetail";
 import EntryEditor from "./components/EntryEditor";
 import JournalPage from "./components/JournalPage";
 import PlaceholderPage from "./components/PlaceholderPage";
+import SessionDetail from "./components/SessionDetail";
+import SessionEditor from "./components/SessionEditor";
+import SessionsPage from "./components/SessionsPage";
 import Sidebar, { SECTION_LABELS, type Section } from "./components/Sidebar";
 import Toast, { type ToastData } from "./components/Toast";
 import { api } from "./lib/api";
@@ -14,6 +17,7 @@ import type {
   ExperimentSession,
   JournalEntry,
   JournalEntryDetail,
+  SessionEntryCount,
   Tag,
 } from "./lib/types";
 import "./styles.css";
@@ -24,9 +28,16 @@ type View =
   | { kind: "editor-new" }
   | { kind: "editor-edit"; id: string };
 
+type SessionView =
+  | { kind: "list" }
+  | { kind: "detail"; id: string }
+  | { kind: "editor-new" }
+  | { kind: "editor-edit"; id: string };
+
+/** Where the entry editor returns to after an explicit save / Cancel. */
+type EditorReturn = { kind: "journal" } | { kind: "session"; id: string };
+
 const PLACEHOLDER_COPY: Record<string, string> = {
-  experiments:
-    "Group related changes into sessions with an objective, attempts, and an outcome.",
   configurations:
     "The settings that resulted from your changes, with verification state and history.",
   software: "The software you use, why you use it, and where it is installed.",
@@ -48,6 +59,11 @@ export default function App() {
   const [sessions, setSessions] = useState<ExperimentSession[]>([]);
   const [allTags, setAllTags] = useState<Tag[]>([]);
   const [counts, setCounts] = useState<Map<string, number>>(new Map());
+  const [sessionCounts, setSessionCounts] = useState<Map<string, number>>(new Map());
+  const [sessionView, setSessionView] = useState<SessionView>({ kind: "list" });
+  const [editingSession, setEditingSession] = useState<ExperimentSession | null>(null);
+  const [presetSessionId, setPresetSessionId] = useState<string | null>(null);
+  const [editorReturn, setEditorReturn] = useState<EditorReturn>({ kind: "journal" });
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [filters, setFilters] = useState<EntryFilters>({});
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -71,18 +87,22 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     try {
       setLoadError(null);
-      const [info, devs, sess, tags, countRows] = await Promise.all([
+      const [info, devs, sess, tags, countRows, sessionCountRows] = await Promise.all([
         api.appInfo(),
         api.listDevices(),
         api.listSessions(),
         api.listTags(),
         api.deviceEntryCounts(),
+        api.sessionEntryCounts(),
       ]);
       setAppInfo(info);
       setDevices(devs);
       setSessions(sess);
       setAllTags(tags);
       setCounts(new Map(countRows.map((c) => [c.device_id, c.entry_count])));
+      setSessionCounts(
+        new Map(sessionCountRows.map((c: SessionEntryCount) => [c.session_id, c.entry_count])),
+      );
       setRefreshToken((t) => t + 1);
     } catch (e) {
       setLoadError(String(e));
@@ -133,6 +153,29 @@ export default function App() {
     editorAutosaveRef.current = null;
     setSection(next);
     setView({ kind: "list" });
+    if (next === "experiments") setSessionView({ kind: "list" });
+  }
+
+  /** Open a session's detail view (from the list, or back from an entry). */
+  async function openSession(id: string) {
+    if (!(await leaveEditor())) return;
+    setEditorDirty(false);
+    editorAutosaveRef.current = null;
+    setSection("experiments");
+    setSessionView({ kind: "detail", id });
+  }
+
+  /** New journal entry inside a session: pre-linked, and returns to
+   * the session when the editor closes. */
+  async function newEntryInSession(sessionId: string) {
+    if (!(await leaveEditor())) return;
+    setEditorDirty(false);
+    editorAutosaveRef.current = null;
+    setEditorDetail(null);
+    setPresetSessionId(sessionId);
+    setEditorReturn({ kind: "session", id: sessionId });
+    setSection("journal");
+    setView({ kind: "editor-new" });
   }
 
   /** Open an entry from the Journal list: drafts open directly in
@@ -158,6 +201,8 @@ export default function App() {
     setEditorDirty(false);
     editorAutosaveRef.current = null;
     setEditorDetail(null);
+    setPresetSessionId(null);
+    setEditorReturn({ kind: "journal" });
     setSection("journal");
     setView({ kind: "editor-new" });
   }
@@ -166,6 +211,8 @@ export default function App() {
     if (!(await leaveEditor())) return;
     setEditorDirty(false);
     editorAutosaveRef.current = null;
+    setPresetSessionId(null);
+    setEditorReturn({ kind: "journal" });
     setEditorLoading(true);
     setSection("journal");
     setView({ kind: "editor-edit", id });
@@ -189,24 +236,36 @@ export default function App() {
   }
 
   /** Explicit Publish / Save Draft confirmed by the backend: refresh
-   * the lists and exit to the Journal view. The toast is the only
-   * confirmation shown in the list view. */
+   * the lists and exit — to the Journal list, or back to the session
+   * the entry was created in. The toast is the only confirmation
+   * shown in the list view. */
   function onSaved(entry: JournalEntry, opts: { exit: boolean }) {
     refreshAll();
     if (opts.exit) {
       setEditorDirty(false);
       editorAutosaveRef.current = null;
-      setView({ kind: "list" });
+      if (editorReturn.kind === "session") {
+        setSection("experiments");
+        setSessionView({ kind: "detail", id: editorReturn.id });
+      } else {
+        setView({ kind: "list" });
+      }
       showToast(entry.status === "published" ? "Published." : "Draft saved.", "success");
     }
   }
 
   /** Editor closed without an explicit save (Cancel, or Back after
-   * an autosave already ran): go to the Journal list. */
+   * an autosave already ran): back to the Journal list, or to the
+   * session the editor was opened from. */
   function onEditorDone() {
     setEditorDirty(false);
     editorAutosaveRef.current = null;
-    setView({ kind: "list" });
+    if (editorReturn.kind === "session") {
+      setSection("experiments");
+      setSessionView({ kind: "detail", id: editorReturn.id });
+    } else {
+      setView({ kind: "list" });
+    }
   }
 
   return (
@@ -254,12 +313,14 @@ export default function App() {
             onBack={() => setView({ kind: "list" })}
             onEdit={editEntry}
             onOpenEntry={openDetail}
+            onOpenSession={openSession}
             onChanged={refreshAll}
           />
         )}
         {section === "journal" && view.kind === "editor-new" && (
           <EntryEditor
             initial={null}
+            presetSessionId={presetSessionId}
             devices={devices}
             sessions={sessions}
             allTags={allTags}
@@ -307,7 +368,64 @@ export default function App() {
             onSeeded={refreshAll}
           />
         )}
-        {section !== "journal" && section !== "devices" && (
+        {section === "experiments" && sessionView.kind === "list" && (
+          <SessionsPage
+            sessions={sessions}
+            devicesById={devicesById}
+            counts={sessionCounts}
+            onOpen={openSession}
+            onEdit={(s) => {
+              setEditingSession(s);
+              setSessionView({ kind: "editor-edit", id: s.id });
+            }}
+            onNew={() => {
+              setEditingSession(null);
+              setSessionView({ kind: "editor-new" });
+            }}
+            onChanged={refreshAll}
+          />
+        )}
+        {section === "experiments" && sessionView.kind === "detail" && (
+          <SessionDetail
+            sessionId={sessionView.id}
+            devicesById={devicesById}
+            sessions={sessions}
+            onBack={() => setSessionView({ kind: "list" })}
+            onEdit={(s) => {
+              setEditingSession(s);
+              setSessionView({ kind: "editor-edit", id: s.id });
+            }}
+            onNewEntry={newEntryInSession}
+            onOpenEntry={openEntry}
+            onChanged={refreshAll}
+            onDeleted={() => setSessionView({ kind: "list" })}
+          />
+        )}
+        {section === "experiments" &&
+          (sessionView.kind === "editor-new" || sessionView.kind === "editor-edit") && (
+            <SessionEditor
+              initial={sessionView.kind === "editor-edit" ? editingSession : null}
+              devices={devices}
+              onSaved={(saved) => {
+                refreshAll();
+                setEditingSession(null);
+                setSessionView({ kind: "detail", id: saved.id });
+                showToast(
+                  sessionView.kind === "editor-edit" ? "Session updated." : "Session created.",
+                  "success",
+                );
+              }}
+              onCancel={() => {
+                setEditingSession(null);
+                setSessionView(
+                  sessionView.kind === "editor-edit"
+                    ? { kind: "detail", id: sessionView.id }
+                    : { kind: "list" },
+                );
+              }}
+            />
+          )}
+        {section !== "journal" && section !== "devices" && section !== "experiments" && (
           <PlaceholderPage
             title={SECTION_LABELS[section]}
             description={PLACEHOLDER_COPY[section]}

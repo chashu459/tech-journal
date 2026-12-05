@@ -259,6 +259,74 @@ pub fn create_experiment_session(
         .map_err(|e| e.to_string())
 }
 
+/// Update a session: title, description, primary device, status, and
+/// outcome. Validation and the close/reopen lifecycle rules live in
+/// `Db::update_experiment_session` — the frontend never computes
+/// `completed_at` itself.
+#[tauri::command]
+pub fn update_experiment_session(
+    db: State<'_, Db>,
+    id: String,
+    patch: UpdateExperimentSession,
+) -> Result<ExperimentSession, String> {
+    db.update_experiment_session(&id, &patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_experiment_session(db: State<'_, Db>, id: String) -> Result<bool, String> {
+    db.delete_experiment_session(&id).map_err(|e| e.to_string())
+}
+
+/// Full detail for the session view: session + timeline entries.
+#[tauri::command]
+pub fn get_experiment_session_detail(
+    db: State<'_, Db>,
+    id: String,
+) -> Result<Option<ExperimentSessionDetail>, String> {
+    db.get_experiment_session_detail(&id)
+        .map_err(|e| e.to_string())
+}
+
+/// Timeline entries for one session, chronological and deterministic.
+#[tauri::command]
+pub fn list_journal_entries_for_session(
+    db: State<'_, Db>,
+    session_id: String,
+) -> Result<Vec<JournalEntry>, String> {
+    db.list_journal_entries_for_session(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Entry counts per session, for the Experiments list.
+#[tauri::command]
+pub fn session_entry_counts(db: State<'_, Db>) -> Result<Vec<SessionEntryCount>, String> {
+    db.session_entry_counts().map_err(|e| e.to_string())
+}
+
+/// Link an existing entry to a session (explicit reassignment — see
+/// `Db::link_entry_to_session`). The frontend confirms with the user
+/// first when the entry already belongs to another session.
+#[tauri::command]
+pub fn link_entry_to_session(
+    db: State<'_, Db>,
+    entry_id: String,
+    session_id: String,
+) -> Result<JournalEntry, String> {
+    db.link_entry_to_session(&entry_id, &session_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Remove an entry from its session without deleting it.
+#[tauri::command]
+pub fn unlink_entry_from_session(
+    db: State<'_, Db>,
+    entry_id: String,
+) -> Result<JournalEntry, String> {
+    db.unlink_entry_from_session(&entry_id)
+        .map_err(|e| e.to_string())
+}
+
 // -------------------------------------------------------------- attachments
 /// Open the OS file picker and return the chosen file's path, or `None`
 /// when the user cancels. The path is handed to `add_attachment` — the

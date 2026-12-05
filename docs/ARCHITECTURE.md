@@ -68,7 +68,8 @@ Rules:
 ## Data model
 
 Schema: `src-tauri/migrations/0001_initial.sql` plus
-`0002_journal_editor_fields.sql` (below). Entities:
+`0002_journal_editor_fields.sql`, `0003_recovery_instructions.sql`,
+and `0004_session_outcome.sql` (below). Entities:
 
 - `devices` — one row per computer. Identity is the UUID; the optional
   `device_identifier` is opaque and never trusted as identity, because
@@ -83,6 +84,21 @@ Schema: `src-tauri/migrations/0001_initial.sql` plus
   `configuration`, `technical_knowledge`, `general_note`); the seed's
   old free-form `'note'` became `'general_note'`.
 - `experiment_sessions` — groups related troubleshooting attempts.
+  Migration 0004 added `outcome` (summary of the final result, NULL
+  while in progress). The session lifecycle lives in
+  `Db::update_experiment_session`: closing stamps `completed_at` and
+  preserves `started_at`; reopening clears `completed_at` and the
+  outcome unless a revised one is supplied. Sessions are listed
+  in-progress first, then most recently updated. The timeline is
+  `Db::list_journal_entries_for_session`: chronological by
+  `COALESCE(occurred_at, created_at)`, then `created_at`, then `id`,
+  so identical timestamps still order deterministically; drafts and
+  archived entries are included. Linking/unlinking entries is
+  explicit (`link_entry_to_session` / `unlink_entry_from_session`);
+  linking to the session an entry already has is a no-op, and the
+  entry's content, status, and device are never touched by either.
+  Deleting a session unlinks its entries via `ON DELETE SET NULL` —
+  entries are never deleted with it.
 - `change_records` — individual attempted modifications. `outcome`
   (what happened when attempted) and `disposition` (what is true now)
   are independent columns — see below.
@@ -213,9 +229,14 @@ wanted.
 
 Migration 0003 (`0003_recovery_instructions.sql`) adds
 `recovery_instructions` to `journal_entries` (entry-level undo/repair
-notes; also left out of FTS, same reasoning). `CURRENT_SCHEMA_VERSION`
-is 3; tests migrate hand-built 0001 and 0002 databases to 3 and verify
-old rows and their FTS index survive.
+notes; also left out of FTS, same reasoning).
+
+Migration 0004 (`0004_session_outcome.sql`) adds `outcome` to
+`experiment_sessions` and two indexes: `(status, updated_at)` for the
+list order, and `(session_id, occurred_at, created_at)` for the
+timeline sort. `CURRENT_SCHEMA_VERSION` is 4; tests migrate hand-built 0001, 0002,
+and 0003 databases to 4 and verify old rows and their FTS index
+survive.
 
 ## Full-text search (FTS5)
 

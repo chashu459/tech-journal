@@ -119,6 +119,8 @@ export interface ExperimentSession {
   status: string; // "in_progress" | "successful" | "failed" | "abandoned"
   started_at: string | null;
   completed_at: string | null;
+  /** Summary of the final result (migration 0004). Null while in progress. */
+  outcome: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -131,6 +133,38 @@ export interface NewExperimentSession {
   status: string | null;
   started_at: string | null;
   completed_at: string | null;
+  outcome: string | null;
+}
+
+/**
+ * Patch struct. `undefined` means "leave unchanged". Use
+ * `clear_device_id` / `clear_outcome` to set those to null; an empty
+ * outcome string also clears it. Closing/reopening side effects
+ * (completed_at, outcome clearing) are computed by the backend from
+ * the session's current status — the frontend never sets
+ * completed_at itself.
+ */
+export interface UpdateExperimentSession {
+  device_id?: string | null;
+  title?: string | null;
+  objective?: string | null;
+  description?: string | null;
+  status?: string | null;
+  outcome?: string | null;
+  clear_device_id?: boolean;
+  clear_outcome?: boolean;
+}
+
+export interface ExperimentSessionDetail {
+  session: ExperimentSession;
+  /** Timeline entries, chronological and deterministic. */
+  entries: JournalEntry[];
+  entry_count: number;
+}
+
+export interface SessionEntryCount {
+  session_id: string;
+  entry_count: number;
 }
 
 export interface Attachment {
@@ -212,4 +246,27 @@ export const ENTRY_TYPE_LABELS: Record<string, string> = Object.fromEntries(
 
 export function entryTypeLabel(id: string): string {
   return ENTRY_TYPE_LABELS[id] ?? id;
+}
+
+/** The four session lifecycle statuses (stable ids; labels are frontend-only). */
+export const SESSION_STATUSES: { id: string; label: string }[] = [
+  { id: "in_progress", label: "In progress" },
+  { id: "successful", label: "Successful" },
+  { id: "failed", label: "Failed" },
+  { id: "abandoned", label: "Abandoned" },
+];
+
+export const SESSION_STATUS_LABELS: Record<string, string> = Object.fromEntries(
+  SESSION_STATUSES.map((s) => [s.id, s.label]),
+);
+
+export function sessionStatusLabel(id: string): string {
+  return SESSION_STATUS_LABELS[id] ?? id;
+}
+
+/** Terminal statuses — a session in one of these is closed. */
+export const SESSION_TERMINAL_STATUSES = ["successful", "failed", "abandoned"];
+
+export function isSessionClosed(status: string): boolean {
+  return status !== "in_progress";
 }

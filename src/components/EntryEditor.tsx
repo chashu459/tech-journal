@@ -15,6 +15,10 @@ import TagInput from "./TagInput";
 interface EntryEditorProps {
   /** Null for a new entry; a loaded detail for editing. */
   initial: JournalEntryDetail | null;
+  /** Pre-link a new entry to this session (set when the editor was
+   * opened from a session's detail view). Editing an existing entry
+   * never uses this — its stored session wins. */
+  presetSessionId?: string | null;
   devices: Device[];
   sessions: ExperimentSession[];
   allTags: Tag[];
@@ -62,6 +66,7 @@ const SECTION_LABELS: Record<Section, string> = {
  */
 export default function EntryEditor({
   initial,
+  presetSessionId,
   devices,
   sessions,
   allTags,
@@ -83,7 +88,7 @@ export default function EntryEditor({
   const [commands, setCommands] = useState(entry?.commands ?? "");
   const [filePathsText, setFilePathsText] = useState((entry?.file_paths ?? []).join("\n"));
   const [tags, setTags] = useState<string[]>((initial?.tags ?? []).map((t) => t.name));
-  const [sessionId, setSessionId] = useState(entry?.session_id ?? "");
+  const [sessionId, setSessionId] = useState(entry?.session_id ?? presetSessionId ?? "");
   const [occurredAt, setOccurredAt] = useState(toDatetimeLocalValue(entry?.occurred_at));
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [manualPath, setManualPath] = useState("");
@@ -104,7 +109,10 @@ export default function EntryEditor({
       (entry?.file_paths ?? []).length > 0 ||
       (initial?.tags ?? []).length > 0 ||
       entry?.session_id ||
-      entry?.occurred_at
+      entry?.occurred_at ||
+      // A pre-linked session (opened from a session's detail view)
+      // must be visible, not hidden behind collapsed "More options".
+      presetSessionId
     ) {
       open.add("more");
     }
@@ -130,7 +138,7 @@ export default function EntryEditor({
         commands: entry?.commands ?? "",
         filePathsText: (entry?.file_paths ?? []).join("\n"),
         tags: (initial?.tags ?? []).map((t) => t.name),
-        sessionId: entry?.session_id ?? "",
+        sessionId: entry?.session_id ?? presetSessionId ?? "",
         occurredAt: toDatetimeLocalValue(entry?.occurred_at),
       }),
     [entry, initial],
@@ -639,12 +647,18 @@ export default function EntryEditor({
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.title} ({s.status})
+                    {s.status !== "in_progress" ? " — closed" : ""}
                   </option>
                 ))}
               </select>
               <span className="field-hint">
-                Link this entry to an existing experiment session. Sessions themselves are
-                managed in a later milestone.
+                Link this entry to an existing experiment session, or leave it standalone.
+                {(() => {
+                  const picked = sessions.find((s) => s.id === sessionId);
+                  return picked && picked.status !== "in_progress"
+                    ? " This session is closed — the entry will still link to it, but the work is finished."
+                    : "";
+                })()}
               </span>
             </div>
             <div className="qe-field">

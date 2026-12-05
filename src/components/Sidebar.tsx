@@ -31,8 +31,8 @@ interface SidebarProps {
   dbPath: string;
 }
 
-const WORKING: Section[] = ["journal", "devices"];
-const PLACEHOLDERS: Section[] = ["experiments", "configurations", "software", "knowledge", "settings"];
+const WORKING: Section[] = ["journal", "experiments", "devices"];
+const PLACEHOLDERS: Section[] = ["configurations", "software", "knowledge", "settings"];
 
 export default function Sidebar({
   section,

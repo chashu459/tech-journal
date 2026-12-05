@@ -36,12 +36,13 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_journal_editor_fields.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_recovery_instructions.sql");
+const MIGRATION_0004: &str = include_str!("../migrations/0004_session_outcome.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -219,6 +220,11 @@ fn validate_journal_entry_patch(patch: &UpdateJournalEntry) -> Result<()> {
     Ok(())
 }
 
+/// SELECT list for experiment sessions. Every query that maps through
+/// [`row_session`] MUST use this exact list, in this order.
+const SESSION_COLUMNS: &str = "id, device_id, title, objective, description, status, \
+    started_at, completed_at, outcome, created_at, updated_at";
+
 fn row_session(row: &Row) -> rusqlite::Result<ExperimentSession> {
     Ok(ExperimentSession {
         id: row.get(0)?,
@@ -229,8 +235,11 @@ fn row_session(row: &Row) -> rusqlite::Result<ExperimentSession> {
         status: row.get(5)?,
         started_at: row.get(6)?,
         completed_at: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        // `outcome` is migration 0004, appended before created_at so
+        // the 0001 column order — and every index above — stays untouched.
+        outcome: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
@@ -399,6 +408,7 @@ impl Db {
             (1, MIGRATION_0001),
             (2, MIGRATION_0002),
             (3, MIGRATION_0003),
+            (4, MIGRATION_0004),
         ];
         for (version, sql) in migrations {
             if applied.contains(version) {
@@ -914,9 +924,18 @@ impl Db {
 
     pub fn get_experiment_session(&self, id: &str) -> Result<Option<ExperimentSession>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
+        Self::get_experiment_session_conn(&conn, id)
+    }
+
+    /// Read one session on a caller-owned connection, so code already
+    /// inside a transaction can re-read without taking the database
+    /// mutex a second time.
+    fn get_experiment_session_conn(
+        conn: &Connection,
+        id: &str,
+    ) -> Result<Option<ExperimentSession>> {
         conn.query_row(
-            "SELECT id, device_id, title, objective, description, status, started_at, completed_at, created_at, updated_at
-             FROM experiment_sessions WHERE id = ?1",
+            &format!("SELECT {SESSION_COLUMNS} FROM experiment_sessions WHERE id = ?1"),
             params![id],
             row_session,
         )
@@ -924,18 +943,263 @@ impl Db {
         .map_err(DbError::from)
     }
 
+    /// Default list order: in-progress sessions first (the ones still
+    /// needing attention), then most recently updated — closed sessions
+    /// sink below active work instead of interleaving with it.
     pub fn list_experiment_sessions(&self) -> Result<Vec<ExperimentSession>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, device_id, title, objective, description, status, started_at, completed_at, created_at, updated_at
-             FROM experiment_sessions ORDER BY COALESCE(started_at, created_at) DESC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM experiment_sessions \
+             ORDER BY CASE WHEN status = 'in_progress' THEN 0 ELSE 1 END, updated_at DESC"
+        ))?;
         let rows = stmt.query_map([], row_session)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Full detail for one session: the session itself plus its
+    /// entries in timeline order (see
+    /// [`Db::list_journal_entries_for_session`]).
+    pub fn get_experiment_session_detail(
+        &self,
+        id: &str,
+    ) -> Result<Option<ExperimentSessionDetail>> {
+        let session = match self.get_experiment_session(id)? {
+            None => return Ok(None),
+            Some(s) => s,
+        };
+        let entries = self.list_journal_entries_for_session(id)?;
+        let entry_count = entries.len() as i64;
+        Ok(Some(ExperimentSessionDetail {
+            session,
+            entries,
+            entry_count,
+        }))
+    }
+
+    /// Update a session. Only the fields present in the patch are
+    /// validated and changed; `None` leaves a field untouched, with
+    /// the lifecycle exceptions in `UpdateExperimentSession`'s docs.
+    ///
+    /// Lifecycle rules, applied from the session's *current* status
+    /// (not from whatever the caller assumes it is). Closing
+    /// (`in_progress` -> a terminal status) sets `completed_at` to
+    /// now, preserves `started_at`, and records a supplied outcome.
+    /// Reopening (terminal -> `in_progress`) clears `completed_at`
+    /// and the previous outcome, unless the patch supplies a revised
+    /// one. Moving between two terminal statuses keeps the existing
+    /// `completed_at` — the session was already closed, only its
+    /// verdict changed. With no status change, `completed_at` and
+    /// `started_at` are untouched. Entry statuses are never touched
+    /// here: a session's lifecycle and its entries' editorial states
+    /// are independent (see docs/DECISIONS.md).
+    pub fn update_experiment_session(
+        &self,
+        id: &str,
+        patch: &UpdateExperimentSession,
+    ) -> Result<ExperimentSession> {
+        if let Some(title) = &patch.title {
+            validate_session_title(title)?;
+        }
+        if let Some(status) = &patch.status {
+            validate_session_status(status)?;
+        }
+        // A bogus device id must be a readable validation error, not a
+        // raw SQLite foreign-key failure. (Checked before the
+        // transaction: the device lookup takes the mutex itself.)
+        if let Some(device_id) = &patch.device_id {
+            if self.get_device(device_id)?.is_none() {
+                return Err(DbError::InvalidInput(format!(
+                    "unknown device '{device_id}'"
+                )));
+            }
+        }
+        self.in_transaction(|tx| {
+            let current = Self::get_experiment_session_conn(tx, id)?
+                .ok_or_else(|| DbError::NotFound(format!("experiment session {id}")))?;
+            let now = now_utc();
+            let new_status = patch
+                .status
+                .clone()
+                .unwrap_or_else(|| current.status.clone());
+            let closing = current.status == "in_progress" && new_status != "in_progress";
+            let reopening = current.status != "in_progress" && new_status == "in_progress";
+            let completed_at = if closing {
+                Some(now.clone())
+            } else if reopening {
+                None
+            } else {
+                current.completed_at.clone()
+            };
+            // Outcome: an explicitly supplied (non-empty) value wins;
+            // an empty string or clear_outcome clears it; with neither,
+            // reopening clears the previous outcome and any other
+            // update leaves it alone.
+            let outcome = match &patch.outcome {
+                Some(s) if !s.trim().is_empty() => Some(s.clone()),
+                Some(_) => None,
+                None => {
+                    if patch.clear_outcome || reopening {
+                        None
+                    } else {
+                        current.outcome.clone()
+                    }
+                }
+            };
+            let title = patch.title.clone().unwrap_or(current.title);
+            let objective = match &patch.objective {
+                Some(s) => {
+                    if s.trim().is_empty() {
+                        None
+                    } else {
+                        Some(s.clone())
+                    }
+                }
+                None => current.objective,
+            };
+            let description = match &patch.description {
+                Some(s) => {
+                    if s.trim().is_empty() {
+                        None
+                    } else {
+                        Some(s.clone())
+                    }
+                }
+                None => current.description,
+            };
+            let device_id = if patch.clear_device_id {
+                None
+            } else {
+                patch.device_id.clone().or(current.device_id)
+            };
+            tx.execute(
+                "UPDATE experiment_sessions
+                 SET device_id = ?1, title = ?2, objective = ?3, description = ?4,
+                     status = ?5, completed_at = ?6, outcome = ?7, updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    device_id,
+                    title,
+                    objective,
+                    description,
+                    new_status,
+                    completed_at,
+                    outcome,
+                    now,
+                    id,
+                ],
+            )?;
+            Self::get_experiment_session_conn(tx, id)?
+                .ok_or_else(|| DbError::NotFound(format!("experiment session {id}")))
+        })
+    }
+
+    /// Delete a session. Its journal entries are preserved: the schema
+    /// gives `journal_entries.session_id` (and
+    /// `change_records.session_id`) `ON DELETE SET NULL`, so deleting
+    /// the session only unlinks them. Nothing else is cascade-deleted.
+    pub fn delete_experiment_session(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute("DELETE FROM experiment_sessions WHERE id = ?1", params![id])? > 0)
+    }
+
+    /// The session timeline: every entry linked to this session,
+    /// oldest first by when it happened (`occurred_at`, falling back
+    /// to `created_at`), then by creation time, then by id — so
+    /// entries with identical timestamps still come back in a
+    /// deterministic order. Drafts and archived entries are included;
+    /// their statuses are on the rows for the UI to show. No device
+    /// filter is applied: a session may hold entries from different
+    /// devices, and each entry keeps its own device association.
+    pub fn list_journal_entries_for_session(&self, session_id: &str) -> Result<Vec<JournalEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {JOURNAL_ENTRY_COLUMNS} FROM journal_entries \
+             WHERE session_id = ?1 \
+             ORDER BY COALESCE(occurred_at, created_at) ASC, created_at ASC, id ASC"
+        ))?;
+        let rows = stmt.query_map(params![session_id], row_journal_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Journal-entry counts per session, for the Experiments list.
+    /// Sessions with no entries are absent; callers treat a missing
+    /// session as 0.
+    pub fn session_entry_counts(&self) -> Result<Vec<SessionEntryCount>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT session_id, COUNT(*) FROM journal_entries \
+             WHERE session_id IS NOT NULL GROUP BY session_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SessionEntryCount {
+                session_id: r.get(0)?,
+                entry_count: r.get(1)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Link an existing entry to a session — the explicit
+    /// reassignment operation. If the entry already belongs to a
+    /// different session, this still performs the move, but only
+    /// because the caller asked for it by name: the UI confirms
+    /// with the user first (naming the other session), and the
+    /// backend never moves an entry as a side effect of another
+    /// operation. Linking the entry to the session it already has
+    /// is a no-op (no rewrite, no `updated_at` bump), so duplicate
+    /// associations cannot arise. Nothing about the entry — content,
+    /// publication status, device — is changed.
+    pub fn link_entry_to_session(&self, entry_id: &str, session_id: &str) -> Result<JournalEntry> {
+        let entry = self
+            .get_journal_entry(entry_id)?
+            .ok_or_else(|| DbError::NotFound(format!("journal entry {entry_id}")))?;
+        if self.get_experiment_session(session_id)?.is_none() {
+            return Err(DbError::NotFound(format!(
+                "experiment session {session_id}"
+            )));
+        }
+        if entry.session_id.as_deref() == Some(session_id) {
+            return Ok(entry);
+        }
+        self.update_journal_entry(
+            entry_id,
+            &UpdateJournalEntry {
+                session_id: Some(session_id.to_string()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Remove an entry from its session without deleting it. The
+    /// entry keeps its content, publication status, and device; only
+    /// `session_id` is cleared. Unlinking an already-standalone
+    /// entry is a no-op.
+    pub fn unlink_entry_from_session(&self, entry_id: &str) -> Result<JournalEntry> {
+        let entry = self
+            .get_journal_entry(entry_id)?
+            .ok_or_else(|| DbError::NotFound(format!("journal entry {entry_id}")))?;
+        if entry.session_id.is_none() {
+            return Ok(entry);
+        }
+        self.update_journal_entry(
+            entry_id,
+            &UpdateJournalEntry {
+                clear_session_id: true,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn list_changes_for_session(&self, session_id: &str) -> Result<Vec<ChangeRecord>> {
@@ -1477,10 +1741,14 @@ pub(crate) fn insert_session(
     let id = new_uuid();
     let now = now_utc();
     let status = input.status.clone().unwrap_or_else(|| "in_progress".into());
+    // A new session starts now unless the caller says otherwise (the
+    // seed backfills a historical start). `started_at` is never left
+    // NULL for a session created through this path.
+    let started_at = input.started_at.clone().unwrap_or_else(|| now.clone());
     conn.execute(
         "INSERT INTO experiment_sessions (id, device_id, title, objective, description, status,
-                                         started_at, completed_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                         started_at, completed_at, outcome, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             id,
             input.device_id,
@@ -1488,8 +1756,9 @@ pub(crate) fn insert_session(
             input.objective,
             input.description,
             status,
-            input.started_at,
+            started_at,
             input.completed_at,
+            input.outcome,
             now,
             now,
         ],
@@ -1501,8 +1770,9 @@ pub(crate) fn insert_session(
         objective: input.objective.clone(),
         description: input.description.clone(),
         status,
-        started_at: input.started_at.clone(),
+        started_at: Some(started_at),
         completed_at: input.completed_at.clone(),
+        outcome: input.outcome.clone(),
         created_at: now.clone(),
         updated_at: now,
     })

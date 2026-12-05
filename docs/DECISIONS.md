@@ -464,6 +464,98 @@ in debug builds; `cargo test --release` will not compile the seed
 tests, by design. Verified by building both profiles and checking
 the binaries (see `docs/DEVELOPMENT.md`).
 
+## Decisions made in the Experiment Sessions milestone
+
+### Migration 0004: `outcome` is the only new session column
+
+The spec's field table lists an Outcome the 0001 schema did not
+have, so migration 0004 adds `outcome TEXT` to
+`experiment_sessions` — nothing else. `objective` (the seed's
+one-line aim) and `description` (the longer "what are you trying to
+accomplish") both stay; the editor edits `description`, and the
+detail view shows `objective` only when it differs. No archived
+session state was introduced, and the four statuses are unchanged.
+Two indexes come with the migration: `(status, updated_at)` for the
+list order (in-progress first, then most recently updated) and
+`(session_id, occurred_at, created_at)` for the timeline sort.
+
+### Session update: one patch, lifecycle derived from current status
+
+`UpdateExperimentSession` follows the `UpdateJournalEntry`
+convention (`None` = unchanged, explicit `clear_device_id` /
+`clear_outcome` flags, empty text clears). The lifecycle is computed
+inside `Db::update_experiment_session` from the session's *current*
+status, never from what the caller assumes: closing
+(`in_progress` → terminal) stamps `completed_at` and preserves
+`started_at`; reopening (terminal → `in_progress`) clears
+`completed_at` and the outcome unless the patch supplies a revised
+one; moving between two terminal statuses keeps the existing
+`completed_at`. `started_at` is not patchable at all, and
+`completed_at` is never set directly by the caller — the frontend
+never computes it. A new session's `started_at` defaults to now
+(`insert_session` fills it when the caller passes none); the seed
+still backfills its historical start. Creating with an explicit
+terminal status is still possible at the DB layer (the seed does
+it, and the earlier validation test expects it) — the frontend
+always creates `in_progress`. An unknown `device_id` in a patch is
+a readable validation error, not a raw SQLite foreign-key failure.
+
+### Link / unlink are explicit operations, not side effects
+
+`link_entry_to_session` and `unlink_entry_from_session` are the only
+ways to change an entry's session outside the entry editor's own
+save, and they change nothing else about the entry — content,
+publication status, and device are untouched. Linking an entry to
+the session it already has is a no-op (no rewrite, no
+`updated_at` bump), so duplicate associations cannot arise. Moving
+an entry from another session is a deliberate call: the backend
+performs it, but only the session detail UI asks, with a confirm
+dialog naming the other session. Deleting a session relies on the
+existing `ON DELETE SET NULL` — entries (and change records) are
+unlinked, never deleted — and the list/detail delete confirms name
+the entry count so the user sees what is kept.
+
+### Timeline order: occurred_at, then created_at, then id
+
+The timeline sorts by `COALESCE(occurred_at, created_at)` ascending,
+then `created_at`, then `id`. The `id` tiebreak matters because
+timestamps have one-second resolution: three entries created in the
+same second would otherwise come back in arbitrary order. Drafts
+and archived entries are included, with their status chips shown —
+the timeline is the owner's view of the work, not a published-only
+feed. Each row shows its own device; the session's primary device
+is never substituted.
+
+### Session editor vs. lifecycle actions are separate UI
+
+The create/edit form has only title, description, and primary
+device. Status and outcome are changed from the detail view via
+"Close session" (pick a terminal status + optional outcome) and
+"Reopen" (optional revised outcome, blank clears it) — so closing
+is a deliberate act, not a form field the user might change by
+accident. The journal editor's session picker labels closed
+sessions "(closed)" and warns inline when one is picked; creating
+an entry from a session pre-links it and opens the editor's "More
+options" section so the link is visible, and the editor returns to
+that session on save or Cancel.
+
+**How this was verified (2026-12-05).** Backend: `cargo test` 86
+passed, 0 failed (20 new tests in
+`src-tauri/tests/session_lifecycle.rs`: CRUD, lifecycle, cross-device
+associations, timeline ordering, migration 0004 on a hand-built
+0003 database); `cargo clippy --all-targets` clean; `npm run build`
+clean. GUI: a stubbed-backend smoke test (`/tmp/tj-shot/sessions-smoke.js`,
+playwright-core + cached Chromium against the production `dist/`
+build) drove the real frontend — 19/19 checks passed: list order
+and counts, timeline with draft + cross-device entries, associate,
+close with outcome, reopen clearing it, create session with empty
+timeline, new entry pre-linked, closed-session warning, dark-mode
+text colour. Screenshots in `docs/screenshots-sessions/`. One real
+bug found by the smoke test and fixed: a pre-linked session was
+hidden behind the editor's collapsed "More options" — it now opens
+that section. As before, this is frontend-only verification; the
+real Tauri webview on macOS is still unverified.
+
 ## Outstanding decisions (not decided in Milestone 1)
 
 1. **Encryption / SQLCipher.** The database file is currently plaintext

@@ -21,6 +21,7 @@ fn session(title: &str, status: Option<&str>) -> NewExperimentSession {
         status: status.map(|s| s.to_string()),
         started_at: None,
         completed_at: None,
+        outcome: None,
     }
 }
 

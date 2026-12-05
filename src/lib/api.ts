@@ -10,14 +10,17 @@ import type {
   DeviceEntryCount,
   EntryFilters,
   ExperimentSession,
+  ExperimentSessionDetail,
   JournalEntry,
   JournalEntryDetail,
   NewDevice,
   NewExperimentSession,
   NewJournalEntry,
   SeedReport,
+  SessionEntryCount,
   Tag,
   UpdateDevice,
+  UpdateExperimentSession,
   UpdateJournalEntry,
 } from "./types";
 
@@ -63,6 +66,18 @@ export const api = {
     invoke<ExperimentSession | null>("get_experiment_session", { id }),
   createSession: (input: NewExperimentSession) =>
     invoke<ExperimentSession>("create_experiment_session", { input }),
+  updateSession: (id: string, patch: UpdateExperimentSession) =>
+    invoke<ExperimentSession>("update_experiment_session", { id, patch }),
+  deleteSession: (id: string) => invoke<boolean>("delete_experiment_session", { id }),
+  getSessionDetail: (id: string) =>
+    invoke<ExperimentSessionDetail | null>("get_experiment_session_detail", { id }),
+  listEntriesForSession: (sessionId: string) =>
+    invoke<JournalEntry[]>("list_journal_entries_for_session", { sessionId }),
+  sessionEntryCounts: () => invoke<SessionEntryCount[]>("session_entry_counts"),
+  linkEntryToSession: (entryId: string, sessionId: string) =>
+    invoke<JournalEntry>("link_entry_to_session", { entryId, sessionId }),
+  unlinkEntryFromSession: (entryId: string) =>
+    invoke<JournalEntry>("unlink_entry_from_session", { entryId }),
 
   // --- attachments
   pickAttachmentFile: () => invoke<string | null>("pick_attachment_file"),

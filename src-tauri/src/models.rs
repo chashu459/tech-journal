@@ -208,6 +208,10 @@ pub struct ExperimentSession {
     pub status: String,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// Summary of the final result (migration 0004). NULL while a
+    /// session is in progress; set when it closes, cleared on reopen
+    /// unless a revised outcome is supplied with the reopen.
+    pub outcome: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -222,6 +226,48 @@ pub struct NewExperimentSession {
     pub status: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
+    /// Normally None on creation — a new session has no outcome yet.
+    pub outcome: Option<String>,
+}
+
+/// All-`Option` patch struct for sessions: `None` means "leave this
+/// field unchanged", following the `UpdateJournalEntry` convention.
+/// Two exceptions, both lifecycle-driven and documented on
+/// [`crate::db::Db::update_experiment_session`]: `clear_device_id`
+/// sets the primary device to NULL, and `clear_outcome` sets the
+/// outcome to NULL (sending an empty outcome string does the same).
+/// `started_at` is deliberately NOT patchable: closing preserves it
+/// and reopening never touches it. `completed_at` is derived from
+/// the status transition, never set directly by the caller.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateExperimentSession {
+    pub device_id: Option<String>,
+    pub title: Option<String>,
+    pub objective: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<String>,
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub clear_device_id: bool,
+    #[serde(default)]
+    pub clear_outcome: bool,
+}
+
+/// Everything the session-detail view needs in one call: the session
+/// plus its entries in timeline order (see
+/// [`crate::db::Db::list_journal_entries_for_session`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExperimentSessionDetail {
+    pub session: ExperimentSession,
+    pub entries: Vec<JournalEntry>,
+    pub entry_count: i64,
+}
+
+/// Journal-entry count for one session, for the Experiments list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionEntryCount {
+    pub session_id: String,
+    pub entry_count: i64,
 }
 
 // -------------------------------------------------------------- ChangeRecord

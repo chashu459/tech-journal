@@ -50,7 +50,7 @@ fn entry(title: &str, entry_type: &str) -> NewJournalEntry {
 fn fresh_db_is_schema_version_3() {
     let (_dir, db) = open_test_db();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
 }
 
 #[test]
@@ -76,9 +76,9 @@ fn migration_0002_applies_to_a_0001_database_and_keeps_old_data() {
     }
     // Opening through Db must migrate 1 -> 2, idempotently.
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 3);
+    assert_eq!(db.schema_version().unwrap(), 4);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 3);
+    assert_eq!(db2.schema_version().unwrap(), 4);
 
     // The old row survives, with the new columns NULL.
     let old = db
@@ -117,6 +117,7 @@ fn filtered_list_covers_device_type_status_tag_date_and_search() {
             status: None,
             started_at: None,
             completed_at: None,
+            outcome: None,
         })
         .unwrap();
 
@@ -273,6 +274,7 @@ fn create_update_archive_delete_entry_round_trip() {
             status: None,
             started_at: None,
             completed_at: None,
+            outcome: None,
         })
         .unwrap();
 
@@ -495,6 +497,7 @@ fn sessions_list_and_tags_list() {
         status: None,
         started_at: Some("2026-12-01T00:00:00Z".to_string()),
         completed_at: None,
+        outcome: None,
     })
     .unwrap();
     db.create_experiment_session(&NewExperimentSession {
@@ -505,11 +508,16 @@ fn sessions_list_and_tags_list() {
         status: Some("successful".to_string()),
         started_at: Some("2026-12-02T00:00:00Z".to_string()),
         completed_at: None,
+        outcome: None,
     })
     .unwrap();
     let sessions = db.list_experiment_sessions().unwrap();
     assert_eq!(sessions.len(), 2);
-    assert_eq!(sessions[0].title, "S2", "newest first");
+    // Sessions milestone ordering: in-progress first, then most
+    // recently updated — so S1 (in progress, started earlier) comes
+    // before S2 (closed, started later).
+    assert_eq!(sessions[0].title, "S1", "in-progress first");
+    assert_eq!(sessions[1].title, "S2");
     db.get_or_create_tag("icloud").unwrap();
     db.get_or_create_tag("Windows").unwrap();
     let tags = db.list_tags().unwrap();
@@ -534,7 +542,7 @@ fn data_survives_reopening_the_same_database_file() {
     let path = dir.path().join("database").join("techjournal.db");
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 3);
+    assert_eq!(db2.schema_version().unwrap(), 4);
     let again = db2.get_journal_entry_detail(&created.id).unwrap().unwrap();
     assert_eq!(again.entry.title, "Persistent entry");
     assert_eq!(again.entry.commands.as_deref(), Some("defaults write x y"));
@@ -547,5 +555,5 @@ fn data_survives_reopening_the_same_database_file() {
     assert_eq!(db2.list_devices().unwrap().len(), 1);
     // And migrations on reopen are a no-op.
     let db3 = Db::open(&path).unwrap();
-    assert_eq!(db3.schema_version().unwrap(), 3);
+    assert_eq!(db3.schema_version().unwrap(), 4);
 }
