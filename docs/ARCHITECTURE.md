@@ -27,19 +27,61 @@ Rules:
    encrypted-database swap (SQLCipher) a contained change instead of a
    rewrite.
 4. **Platform-specific code is isolated** in `paths.rs` (data-directory
-   resolution) and in Tauri's platform layer. The data model has no
-   platform-specific tables or columns — a Windows device is a row with
+   resolution), `device_detect.rs` (current-machine detection), and in
+   Tauri's platform layer. The data model has no platform-specific
+   tables or columns — a Windows device is a row with
    `platform = 'windows'`, nothing more.
+
+## Frontend structure (Milestone 2)
+
+```text
+src/
+  App.tsx            # shell: sidebar + section routing + theme + shared data
+  styles.css         # CSS variables; light/dark via [data-theme] on <html>
+  lib/
+    api.ts           # the ONLY place that calls invoke() — one wrapper per command
+    types.ts         # mirrors of the Rust models (field-for-field)
+    dates.ts         # the ONE date strategy: UTC ISO-8601 stored, local time displayed
+  components/
+    Sidebar.tsx      # nav, New Entry, device filter, theme toggle
+    JournalPage.tsx  # header + search + FilterBar + EntryList + empty states
+    EntryList.tsx    # chronological groups: Today / Yesterday / Earlier This Week / Earlier
+    EntryCard.tsx    # one row: title, preview, type, device, date, tags, experiment badge
+    EntryEditor.tsx  # create/edit; collapsible "More details"; dirty protection
+    EntryDetail.tsx  # read-only sections, shown only when they have content
+    DevicesPage.tsx  # device list + counts + register/edit/retire/delete + form
+    FilterBar.tsx    # device / type / status / tag / date-range filters
+    TagInput.tsx     # free-form tags, Enter/comma to add
+    EmptyState.tsx / PlaceholderPage.tsx
+```
+
+Rules:
+
+- The frontend never touches SQLite and never calls `invoke()` outside
+  `lib/api.ts`.
+- No state-management library: `App` holds the shared lists (devices,
+  sessions, tags, counts) and each page holds its own list state.
+- Entry text is rendered as plain text with preserved line breaks
+  (`white-space: pre-wrap`). There is no Markdown rendering — see
+  `docs/DECISIONS.md`.
 
 ## Data model
 
-Schema: `src-tauri/migrations/0001_initial.sql`. Entities:
+Schema: `src-tauri/migrations/0001_initial.sql` plus
+`0002_journal_editor_fields.sql` (below). Entities:
 
 - `devices` — one row per computer. Identity is the UUID; the optional
   `device_identifier` is opaque and never trusted as identity, because
   an OS reinstall can change OS-issued identifiers.
 - `journal_entries` — deliberately documented information; `device_id`
-  is nullable for general knowledge.
+  is nullable for general knowledge. Migration 0002 added `commands`
+  (multiline text, never executed), `file_paths` (JSON array of
+  strings), and `session_id` (direct link to an experiment session —
+  0001 had no way for an entry to link a session except via a change
+  record). `entry_type` is validated in Rust against six ids
+  (`system_change`, `troubleshooting`, `software_discovery`,
+  `configuration`, `technical_knowledge`, `general_note`); the seed's
+  old free-form `'note'` became `'general_note'`.
 - `experiment_sessions` — groups related troubleshooting attempts.
 - `change_records` — individual attempted modifications. `outcome`
   (what happened when attempted) and `disposition` (what is true now)
@@ -107,6 +149,45 @@ Deleting an entry cascades its link rows, never the attachment row
 itself. Files live on disk under `attachments/`; the database stores a
 `relative_path` (UNIQUE) and never a blob or an absolute path.
 
+### Patch semantics (UpdateJournalEntry)
+
+`Update*` structs are all-`Option`: `None` means "leave unchanged".
+That means a patch cannot clear a field to NULL by omission. The two
+nullable links an editor must be able to clear — `device_id` and
+`session_id` — have explicit flags instead (`clear_device_id`,
+`clear_session_id`); text fields are cleared by sending an empty string
+(stored as `""`, treated as absent by the detail view) and `file_paths`
+by sending an empty array. This keeps `null` from meaning both
+"unchanged" and "clear" at once.
+
+### Journal list, detail, and attachments (Milestone 2)
+
+- `Db::list_journal_entries_filtered` takes an `EntryFilters` struct
+  (device, type, status, tag, date range, FTS query — all optional) and
+  builds one SQL query; the FTS branch reuses the same safe tokeniser
+  as search, and an empty query means no FTS filter. Results are
+  newest-first by `COALESCE(occurred_at, created_at)`.
+- `Db::get_journal_entry_detail` returns entry + tags + linked session
+  + attachments + related entries in both directions, resolved to
+  titles — one call for the detail view.
+- Entry creation links tags in the same transaction as the insert
+  (`create_journal_entry_with_tags`); updates replace tag links in the
+  same transaction as the update. There is no path where an entry is
+  saved with half its tags.
+- `Db::add_attachment_for_entry` copies the picked file into
+  `attachments/` under `<uuid>_<sanitised name>`, computes a real
+  SHA-256 of the copied bytes (sha2 crate), and inserts the attachment
+  row + junction link in one transaction; a failed DB write removes
+  the copied file again, so there are no orphaned files. The file
+  picker is the OS picker via tauri-plugin-dialog (`pick_attachment_file`
+  command); the frontend also offers a manual path field as a fallback.
+- `register_current_device` (in `commands.rs`, detection in
+  `device_detect.rs`) maps `std::env::consts::OS` to the schema's
+  platform enum, reads the hostname from `hostname` (macOS fallback:
+  `scutil --get LocalHostName`), and is idempotent on
+  `device_identifier = hostname`. On any OS other than macOS/Windows
+  it fails with a clear message and registers nothing.
+
 ## Migrations
 
 - One SQL file per version in `src-tauri/migrations/`, named
@@ -119,6 +200,17 @@ itself. Files live on disk under `attachments/`; the database stores a
   migration is the entire mechanism, and it keeps the dependency list
   minimal. When migration 0002 is added, append its constant and extend
   the version list in `db.rs`.
+
+Migration 0002 (`0002_journal_editor_fields.sql`) adds `commands`,
+`file_paths`, and `session_id` to `journal_entries` (see above) and an
+index on `session_id`. It deliberately does NOT add `commands` to the
+FTS index: external-content FTS5 tables cannot gain a column via ALTER
+TABLE, so that would mean dropping and rebuilding the FTS table and its
+triggers on existing databases. Commands remain findable through the
+entry's title/description/procedure text; a dedicated rebuild
+migration with a test is the way to add command search later, if
+wanted. `CURRENT_SCHEMA_VERSION` is 2; a test migrates a hand-built
+0001 database to 2 and verifies old rows and their FTS index survive.
 
 ## Full-text search (FTS5)
 

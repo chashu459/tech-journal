@@ -36,10 +36,11 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_journal_editor_fields.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -82,6 +83,15 @@ fn row_device(row: &Row) -> rusqlite::Result<Device> {
 }
 
 fn row_journal_entry(row: &Row) -> rusqlite::Result<JournalEntry> {
+    // Column order matches JOURNAL_ENTRY_COLUMNS (below) exactly.
+    let file_paths_text: Option<String> = row.get(9)?;
+    let file_paths = match file_paths_text {
+        None => None,
+        Some(text) => Some(
+            serde_json::from_str(&text)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        ),
+    };
     Ok(JournalEntry {
         id: row.get(0)?,
         device_id: row.get(1)?,
@@ -91,12 +101,60 @@ fn row_journal_entry(row: &Row) -> rusqlite::Result<JournalEntry> {
         reason: row.get(5)?,
         procedure: row.get(6)?,
         outcome: row.get(7)?,
-        source: row.get(8)?,
-        status: row.get(9)?,
-        occurred_at: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        commands: row.get(8)?,
+        file_paths,
+        session_id: row.get(10)?,
+        source: row.get(11)?,
+        status: row.get(12)?,
+        occurred_at: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
+}
+
+/// SELECT list for journal entries. Every query that maps through
+/// [`row_journal_entry`] MUST use this exact list, in this order.
+const JOURNAL_ENTRY_COLUMNS: &str = "id, device_id, title, entry_type, description, reason, \
+    procedure, outcome, commands, file_paths, session_id, source, status, occurred_at, \
+    created_at, updated_at";
+
+/// Same list, qualified with the `e` table alias, for queries that join
+/// other tables (FTS search, filtered list).
+const JOURNAL_ENTRY_COLUMNS_E: &str = "e.id, e.device_id, e.title, e.entry_type, e.description, \
+    e.reason, e.procedure, e.outcome, e.commands, e.file_paths, e.session_id, e.source, \
+    e.status, e.occurred_at, e.created_at, e.updated_at";
+
+/// Validate a journal entry's type against the six standard ids.
+pub fn validate_entry_type(entry_type: &str) -> Result<()> {
+    if ENTRY_TYPES.contains(&entry_type) {
+        Ok(())
+    } else {
+        Err(DbError::InvalidInput(format!(
+            "invalid entry_type '{entry_type}'; expected one of: {}",
+            ENTRY_TYPES.join(", ")
+        )))
+    }
+}
+
+/// Validate a journal entry's status.
+pub fn validate_entry_status(status: &str) -> Result<()> {
+    if ENTRY_STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        Err(DbError::InvalidInput(format!(
+            "invalid status '{status}'; expected one of: {}",
+            ENTRY_STATUSES.join(", ")
+        )))
+    }
+}
+
+/// Validate a journal entry title: non-empty after trimming.
+pub fn validate_entry_title(title: &str) -> Result<()> {
+    if title.trim().is_empty() {
+        Err(DbError::InvalidInput("title must not be empty".to_string()))
+    } else {
+        Ok(())
+    }
 }
 
 fn row_session(row: &Row) -> rusqlite::Result<ExperimentSession> {
@@ -274,7 +332,7 @@ impl Db {
             let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        let migrations: &[(i64, &str)] = &[(1, MIGRATION_0001)];
+        let migrations: &[(i64, &str)] = &[(1, MIGRATION_0001), (2, MIGRATION_0002)];
         for (version, sql) in migrations {
             if applied.contains(version) {
                 continue;
@@ -435,9 +493,7 @@ impl Db {
     pub fn get_journal_entry(&self, id: &str) -> Result<Option<JournalEntry>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.query_row(
-            "SELECT id, device_id, title, entry_type, description, reason, procedure, outcome,
-                    source, status, occurred_at, created_at, updated_at
-             FROM journal_entries WHERE id = ?1",
+            &format!("SELECT {JOURNAL_ENTRY_COLUMNS} FROM journal_entries WHERE id = ?1"),
             params![id],
             row_journal_entry,
         )
@@ -447,11 +503,10 @@ impl Db {
 
     pub fn list_journal_entries(&self) -> Result<Vec<JournalEntry>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, device_id, title, entry_type, description, reason, procedure, outcome,
-                    source, status, occurred_at, created_at, updated_at
-             FROM journal_entries ORDER BY COALESCE(occurred_at, created_at) DESC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {JOURNAL_ENTRY_COLUMNS} FROM journal_entries \
+             ORDER BY COALESCE(occurred_at, created_at) DESC"
+        ))?;
         let rows = stmt.query_map([], row_journal_entry)?;
         let mut out = Vec::new();
         for row in rows {
@@ -460,11 +515,178 @@ impl Db {
         Ok(out)
     }
 
+    /// Filtered journal list. Every filter is optional; an absent (or
+    /// empty) filter does not restrict. `query` uses the same safe FTS
+    /// tokeniser as [`Db::search_journal_entries`]; an empty query means
+    /// no full-text filter. Dates compare against
+    /// `COALESCE(occurred_at, created_at)`, i.e. the date the list is
+    /// sorted by. Results are newest first.
+    pub fn list_journal_entries_filtered(
+        &self,
+        filters: &EntryFilters,
+    ) -> Result<Vec<JournalEntry>> {
+        let fts = filters
+            .query
+            .as_deref()
+            .map(fts_query)
+            .filter(|s| !s.is_empty());
+        let mut sql = format!("SELECT {JOURNAL_ENTRY_COLUMNS_E} FROM journal_entries e");
+        let mut wheres: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(fts) = fts {
+            sql.push_str(" JOIN journal_entries_fts f ON f.rowid = e.rowid");
+            wheres.push("f.journal_entries_fts MATCH ?".to_string());
+            values.push(fts.into());
+        }
+        let tag = filters.tag.as_deref().filter(|t| !t.trim().is_empty());
+        if let Some(tag) = tag {
+            sql.push_str(
+                " JOIN journal_entry_tags jt ON jt.journal_entry_id = e.id \
+                 JOIN tags t ON t.id = jt.tag_id",
+            );
+            wheres.push("t.name = ? COLLATE NOCASE".to_string());
+            values.push(tag.trim().to_string().into());
+        }
+        let eq = |wheres: &mut Vec<String>,
+                  values: &mut Vec<rusqlite::types::Value>,
+                  col: &str,
+                  v: &Option<String>| {
+            if let Some(v) = v.as_deref().filter(|s| !s.is_empty()) {
+                wheres.push(format!("e.{col} = ?"));
+                values.push(v.to_string().into());
+            }
+        };
+        eq(&mut wheres, &mut values, "device_id", &filters.device_id);
+        eq(&mut wheres, &mut values, "entry_type", &filters.entry_type);
+        eq(&mut wheres, &mut values, "status", &filters.status);
+        if let Some(from) = filters.date_from.as_deref().filter(|s| !s.is_empty()) {
+            wheres.push("COALESCE(e.occurred_at, e.created_at) >= ?".to_string());
+            values.push(from.to_string().into());
+        }
+        if let Some(to) = filters.date_to.as_deref().filter(|s| !s.is_empty()) {
+            wheres.push("COALESCE(e.occurred_at, e.created_at) <= ?".to_string());
+            values.push(to.to_string().into());
+        }
+        if !wheres.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&wheres.join(" AND "));
+        }
+        sql.push_str(" ORDER BY COALESCE(e.occurred_at, e.created_at) DESC");
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::types::ToSql> = values
+            .iter()
+            .map(|v| v as &dyn rusqlite::types::ToSql)
+            .collect();
+        let rows = stmt.query_map(params_refs.as_slice(), row_journal_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Full detail for one entry: the entry itself, its tags, the linked
+    /// experiment session (if any), its attachments, and related entries
+    /// in both directions (relationships this entry starts, and ones
+    /// that point at it), resolved to titles.
+    pub fn get_journal_entry_detail(&self, id: &str) -> Result<Option<JournalEntryDetail>> {
+        let entry = match self.get_journal_entry(id)? {
+            None => return Ok(None),
+            Some(e) => e,
+        };
+        let tags = self.tags_for_journal_entry(id)?;
+        let session = match &entry.session_id {
+            Some(session_id) => self.get_experiment_session(session_id)?,
+            None => None,
+        };
+        let attachments = self.attachments_for_journal_entry(id)?;
+        let mut related: Vec<RelatedEntry> = Vec::new();
+        for rel in self.relationships_from(id)? {
+            if let Some(other) = self.get_journal_entry(&rel.to_entry_id)? {
+                related.push(RelatedEntry {
+                    entry_id: other.id,
+                    title: other.title,
+                    relationship_type: rel.relationship_type,
+                    direction: "from".to_string(),
+                });
+            }
+        }
+        for rel in self.relationships_to(id)? {
+            if let Some(other) = self.get_journal_entry(&rel.from_entry_id)? {
+                related.push(RelatedEntry {
+                    entry_id: other.id,
+                    title: other.title,
+                    relationship_type: rel.relationship_type,
+                    direction: "to".to_string(),
+                });
+            }
+        }
+        related.sort_by(|a, b| a.title.cmp(&b.title));
+        Ok(Some(JournalEntryDetail {
+            entry,
+            tags,
+            session,
+            attachments,
+            related,
+        }))
+    }
+
+    /// Create an entry and link its tags in the same transaction, so a
+    /// failure can never leave an entry with half its tags.
+    pub fn create_journal_entry_with_tags(
+        &self,
+        input: &NewJournalEntry,
+        tags: &[String],
+    ) -> Result<JournalEntry> {
+        // Validation happens in insert_journal_entry; this wrapper only
+        // adds the atomic tag linking.
+        self.in_transaction(|tx| {
+            let entry = insert_journal_entry(tx, input)?;
+            link_tags_tx(tx, &entry.id, tags)?;
+            Ok(entry)
+        })
+    }
+
+    /// Update an entry; when `tags` is `Some`, the entry's tag links are
+    /// replaced wholesale (in the same transaction as the update).
+    /// `None` leaves the existing tags untouched.
+    pub fn update_journal_entry_with_tags(
+        &self,
+        id: &str,
+        patch: &UpdateJournalEntry,
+        tags: Option<&[String]>,
+    ) -> Result<JournalEntry> {
+        let updated = self.update_journal_entry(id, patch)?;
+        if let Some(tags) = tags {
+            let tags: Vec<String> = tags.to_vec();
+            self.in_transaction(|tx| {
+                tx.execute(
+                    "DELETE FROM journal_entry_tags WHERE journal_entry_id = ?1",
+                    params![id],
+                )?;
+                link_tags_tx(tx, id, &tags)?;
+                Ok(())
+            })?;
+        }
+        Ok(updated)
+    }
+
     pub fn update_journal_entry(
         &self,
         id: &str,
         patch: &UpdateJournalEntry,
     ) -> Result<JournalEntry> {
+        // Validate what is being set. Unset fields are untouched.
+        if let Some(title) = &patch.title {
+            validate_entry_title(title)?;
+        }
+        if let Some(entry_type) = &patch.entry_type {
+            validate_entry_type(entry_type)?;
+        }
+        if let Some(status) = &patch.status {
+            validate_entry_status(status)?;
+        }
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut sets: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -475,8 +697,18 @@ impl Db {
             sets.push(format!("{col} = ?"));
             values.push(v.clone().into());
         };
-        if let Some(v) = &patch.device_id {
+        // device_id / session_id are the two nullable links a patch must
+        // be able to CLEAR: None means "unchanged", so clearing needs
+        // the explicit clear_* flag (see UpdateJournalEntry docs).
+        if patch.clear_device_id {
+            sets.push("device_id = NULL".into());
+        } else if let Some(v) = &patch.device_id {
             push(&mut sets, &mut values, "device_id", v);
+        }
+        if patch.clear_session_id {
+            sets.push("session_id = NULL".into());
+        } else if let Some(v) = &patch.session_id {
+            push(&mut sets, &mut values, "session_id", v);
         }
         if let Some(v) = &patch.title {
             push(&mut sets, &mut values, "title", v);
@@ -495,6 +727,14 @@ impl Db {
         }
         if let Some(v) = &patch.outcome {
             push(&mut sets, &mut values, "outcome", v);
+        }
+        if let Some(v) = &patch.commands {
+            push(&mut sets, &mut values, "commands", v);
+        }
+        if let Some(paths) = &patch.file_paths {
+            let json = serde_json::to_string(paths).map_err(DbError::Json)?;
+            sets.push("file_paths = ?".into());
+            values.push(json.into());
         }
         if let Some(v) = &patch.source {
             push(&mut sets, &mut values, "source", v);
@@ -546,14 +786,13 @@ impl Db {
             return Ok(Vec::new());
         }
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT e.id, e.device_id, e.title, e.entry_type, e.description, e.reason,
-                    e.procedure, e.outcome, e.source, e.status, e.occurred_at, e.created_at, e.updated_at
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {JOURNAL_ENTRY_COLUMNS_E}
              FROM journal_entries e
              JOIN journal_entries_fts f ON f.rowid = e.rowid
              WHERE f.journal_entries_fts MATCH ?1
-             ORDER BY rank",
-        )?;
+             ORDER BY rank"
+        ))?;
         let rows = stmt.query_map(params![fts], row_journal_entry)?;
         let mut out = Vec::new();
         for row in rows {
@@ -602,6 +841,20 @@ impl Db {
         )
         .optional()
         .map_err(DbError::from)
+    }
+
+    pub fn list_experiment_sessions(&self) -> Result<Vec<ExperimentSession>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, device_id, title, objective, description, status, started_at, completed_at, created_at, updated_at
+             FROM experiment_sessions ORDER BY COALESCE(started_at, created_at) DESC",
+        )?;
+        let rows = stmt.query_map([], row_session)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn list_changes_for_session(&self, session_id: &str) -> Result<Vec<ChangeRecord>> {
@@ -873,6 +1126,123 @@ impl Db {
         Ok(out)
     }
 
+    pub fn list_tags(&self) -> Result<Vec<Tag>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt =
+            conn.prepare("SELECT id, name, created_at, updated_at FROM tags ORDER BY name")?;
+        let rows = stmt.query_map([], row_tag)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Journal-entry counts per device, for the Devices page. Devices
+    /// with no entries are absent; callers treat a missing device as 0.
+    pub fn device_entry_counts(&self) -> Result<Vec<DeviceEntryCount>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT device_id, COUNT(*) FROM journal_entries \
+             WHERE device_id IS NOT NULL GROUP BY device_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DeviceEntryCount {
+                device_id: r.get(0)?,
+                entry_count: r.get(1)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Look a device up by its (opaque, unique) `device_identifier` —
+    /// used by `register_current_device` for idempotency.
+    pub fn get_device_by_identifier(&self, identifier: &str) -> Result<Option<Device>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, nickname, platform, os_version, hardware_info, device_identifier,
+                    first_observed_at, last_observed_at, status, created_at, updated_at
+             FROM devices WHERE device_identifier = ?1",
+            params![identifier],
+            row_device,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    /// Copy a file from `source_path` into `attachments_dir` under a
+    /// unique name, record its metadata (size + real SHA-256) and link
+    /// it to the entry — the DB insert and the link happen in one
+    /// transaction. The copied file is removed again if the DB write
+    /// fails, so a failed attach never leaves an orphaned file.
+    /// `sha256` is a genuine SHA-256 of the copied bytes (sha2 crate),
+    /// never a placeholder.
+    pub fn add_attachment_for_entry(
+        &self,
+        entry_id: &str,
+        source_path: &Path,
+        attachments_dir: &Path,
+    ) -> Result<Attachment> {
+        if self.get_journal_entry(entry_id)?.is_none() {
+            return Err(DbError::NotFound(format!("journal entry {entry_id}")));
+        }
+        let metadata = std::fs::metadata(source_path)?;
+        if !metadata.is_file() {
+            return Err(DbError::InvalidInput(format!(
+                "attachment source is not a file: {}",
+                source_path.display()
+            )));
+        }
+        let original_filename = source_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| {
+                DbError::InvalidInput("attachment source has no file name".to_string())
+            })?;
+        std::fs::create_dir_all(attachments_dir)?;
+        let relative_path = format!("{}_{}", new_uuid(), sanitise_filename(&original_filename));
+        let dest = attachments_dir.join(&relative_path);
+        std::fs::copy(source_path, &dest)?;
+        let size_bytes = metadata.len() as i64;
+        let sha256 = match sha256_of_file(&dest) {
+            Ok(hash) => Some(hash),
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e);
+            }
+        };
+        let mime_type = guess_mime_type(&original_filename);
+        let inserted = self.in_transaction(|tx| {
+            let attachment = insert_attachment(
+                tx,
+                &NewAttachment {
+                    original_filename: original_filename.clone(),
+                    relative_path: relative_path.clone(),
+                    mime_type,
+                    size_bytes: Some(size_bytes),
+                    sha256,
+                },
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO journal_entry_attachments (journal_entry_id, attachment_id) VALUES (?1, ?2)",
+                params![entry_id, attachment.id],
+            )?;
+            Ok(attachment)
+        });
+        match inserted {
+            Ok(attachment) => Ok(attachment),
+            Err(e) => {
+                let _ = std::fs::remove_file(&dest);
+                Err(e)
+            }
+        }
+    }
+
     // ------------------------------------------------------- entry relationships
     pub fn create_entry_relationship(
         &self,
@@ -887,6 +1257,22 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, from_entry_id, to_entry_id, relationship_type, created_at, updated_at
              FROM entry_relationships WHERE from_entry_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![entry_id], row_relationship)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Relationships that point AT this entry (the other direction from
+    /// [`Db::relationships_from`]); needed for the detail view.
+    pub fn relationships_to(&self, entry_id: &str) -> Result<Vec<EntryRelationship>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, from_entry_id, to_entry_id, relationship_type, created_at, updated_at
+             FROM entry_relationships WHERE to_entry_id = ?1",
         )?;
         let rows = stmt.query_map(params![entry_id], row_relationship)?;
         let mut out = Vec::new();
@@ -941,14 +1327,24 @@ pub(crate) fn insert_journal_entry(
     conn: &Connection,
     input: &NewJournalEntry,
 ) -> Result<JournalEntry> {
+    validate_entry_title(&input.title)?;
+    validate_entry_type(&input.entry_type)?;
+    if let Some(status) = &input.status {
+        validate_entry_status(status)?;
+    }
     let id = new_uuid();
     let now = now_utc();
     let source = input.source.clone().unwrap_or_else(|| "manual".into());
     let status = input.status.clone().unwrap_or_else(|| "draft".into());
+    let file_paths_json = match &input.file_paths {
+        None => None,
+        Some(paths) => Some(serde_json::to_string(paths).map_err(DbError::Json)?),
+    };
     conn.execute(
         "INSERT INTO journal_entries (id, device_id, title, entry_type, description, reason, procedure,
-                                     outcome, source, status, occurred_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                     outcome, commands, file_paths, session_id, source, status, occurred_at,
+                                     created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             id,
             input.device_id,
@@ -958,6 +1354,9 @@ pub(crate) fn insert_journal_entry(
             input.reason,
             input.procedure,
             input.outcome,
+            input.commands,
+            file_paths_json,
+            input.session_id,
             source,
             status,
             input.occurred_at,
@@ -974,6 +1373,9 @@ pub(crate) fn insert_journal_entry(
         reason: input.reason.clone(),
         procedure: input.procedure.clone(),
         outcome: input.outcome.clone(),
+        commands: input.commands.clone(),
+        file_paths: input.file_paths.clone(),
+        session_id: input.session_id.clone(),
         source,
         status,
         occurred_at: input.occurred_at.clone(),
@@ -1291,6 +1693,96 @@ pub(crate) fn insert_relationship(
         created_at: now.clone(),
         updated_at: now,
     })
+}
+
+/// Link an entry to each named tag (creating tags that do not exist
+/// yet). Names are trimmed; empty names are skipped; duplicates are
+/// harmless (`INSERT OR IGNORE` on the link, case-insensitive lookup on
+/// the tag). Takes a `Connection` so callers can run it inside a
+/// transaction with the entry insert/update.
+fn link_tags_tx(conn: &Connection, entry_id: &str, tags: &[String]) -> Result<()> {
+    for name in tags {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let tag = get_or_create_tag_conn(conn, name)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO journal_entry_tags (journal_entry_id, tag_id) VALUES (?1, ?2)",
+            params![entry_id, tag.id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Make a user-supplied file name safe to use as one path component:
+/// keep letters, digits, `.`, `-`, `_`; replace anything else with `_`.
+/// The stored name is always prefixed with a UUID (see
+/// [`Db::add_attachment_for_entry`]), so collisions are impossible even
+/// if two different originals sanitise to the same string.
+fn sanitise_filename(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // Avoid hidden files / dot-only names and overlong components.
+    while out.starts_with('.') {
+        out.remove(0);
+    }
+    if out.is_empty() {
+        out.push_str("file");
+    }
+    if out.len() > 100 {
+        out.truncate(100);
+    }
+    out
+}
+
+/// Real SHA-256 of a file's bytes, hex-encoded, streamed so large
+/// attachments do not have to fit in memory.
+fn sha256_of_file(path: &Path) -> Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hash = hasher.finalize();
+    Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Best-effort MIME type from a file extension. Unknown extensions get
+/// `None` rather than a guessed `application/octet-stream`, so the UI
+/// never claims to know more than it does.
+fn guess_mime_type(filename: &str) -> Option<String> {
+    let ext = filename.rsplit('.').next()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "zip" => "application/zip",
+        _ => return None,
+    };
+    Some(mime.to_string())
 }
 
 /// Build a safe FTS5 MATCH expression: split the query into word tokens and

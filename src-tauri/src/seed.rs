@@ -92,6 +92,26 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
             },
         )?;
 
+        // --- Experiment session grouping the attempts.
+        // Created before the main entry so the entry can link it directly
+        // via session_id (migration 0002).
+        let session = insert_session(
+            tx,
+            &NewExperimentSession {
+                device_id: Some(device.id.clone()),
+                title: "Relocate iCloud Photos to D:".to_string(),
+                objective: Some(
+                    "Relocate iCloud Photos storage from C: to D: without breaking sync, \
+                     and keep a working undo path."
+                        .to_string(),
+                ),
+                description: Some("Investigated supported options, tried a manual move, then used a directory junction.".to_string()),
+                status: Some("successful".to_string()),
+                started_at: Some("2026-11-15T13:00:00Z".to_string()),
+                completed_at: Some("2026-11-15T15:00:00Z".to_string()),
+            },
+        )?;
+
         // --- Journal entry: the problem, the why, and the outcome.
         let entry = insert_journal_entry(
             tx,
@@ -124,6 +144,16 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
                      through the junction, and C: has its space back."
                         .to_string(),
                 ),
+                // The junction command, stored as text only — never executed.
+                commands: Some(
+                    "mklink /J \"%USERPROFILE%\\Pictures\\iCloud Photos\" \"D:\\iCloud Photos\""
+                        .to_string(),
+                ),
+                file_paths: Some(vec![
+                    "%USERPROFILE%\\Pictures\\iCloud Photos".to_string(),
+                    "D:\\iCloud Photos".to_string(),
+                ]),
+                session_id: Some(session.id.clone()),
                 source: Some("manual".to_string()),
                 status: Some("published".to_string()),
                 occurred_at: Some(OCCURRED.to_string()),
@@ -136,7 +166,7 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
             &NewJournalEntry {
                 device_id: Some(device.id.clone()),
                 title: "Directory junctions vs shortcuts on Windows".to_string(),
-                entry_type: "note".to_string(),
+                entry_type: "general_note".to_string(),
                 description: Some(
                     "A shortcut is just a .lnk file that Explorer understands; most programs see \
                      it as a file, not a folder. A directory junction is a filesystem-level \
@@ -148,6 +178,9 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
                 reason: None,
                 procedure: None,
                 outcome: None,
+                commands: None,
+                file_paths: None,
+                session_id: None,
                 source: Some("manual".to_string()),
                 status: Some("published".to_string()),
                 occurred_at: Some(OCCURRED.to_string()),
@@ -159,24 +192,6 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
                 from_entry_id: follow_up.id.clone(),
                 to_entry_id: entry.id.clone(),
                 relationship_type: "explains".to_string(),
-            },
-        )?;
-
-        // --- Experiment session grouping the attempts.
-        let session = insert_session(
-            tx,
-            &NewExperimentSession {
-                device_id: Some(device.id.clone()),
-                title: "Relocate iCloud Photos to D:".to_string(),
-                objective: Some(
-                    "Relocate iCloud Photos storage from C: to D: without breaking sync, \
-                     and keep a working undo path."
-                        .to_string(),
-                ),
-                description: Some("Investigated supported options, tried a manual move, then used a directory junction.".to_string()),
-                status: Some("successful".to_string()),
-                started_at: Some("2026-11-15T13:00:00Z".to_string()),
-                completed_at: Some("2026-11-15T15:00:00Z".to_string()),
             },
         )?;
 

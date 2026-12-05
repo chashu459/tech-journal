@@ -7,6 +7,7 @@
 
 pub mod commands;
 pub mod db;
+pub mod device_detect;
 pub mod models;
 pub mod paths;
 pub mod seed;
@@ -33,6 +34,7 @@ pub fn run() {
         }
     };
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(db)
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -40,10 +42,27 @@ pub fn run() {
             commands::list_devices,
             commands::get_device,
             commands::update_device,
+            commands::delete_device,
+            commands::retire_device,
+            commands::device_entry_counts,
+            commands::register_current_device,
             commands::create_journal_entry,
             commands::list_journal_entries,
+            commands::list_journal_entries_filtered,
             commands::get_journal_entry,
+            commands::get_journal_entry_detail,
+            commands::update_journal_entry,
+            commands::archive_journal_entry,
+            commands::delete_journal_entry,
             commands::search_journal_entries,
+            commands::list_tags,
+            commands::tags_for_entry,
+            commands::list_experiment_sessions,
+            commands::get_experiment_session,
+            commands::create_experiment_session,
+            commands::pick_attachment_file,
+            commands::add_attachment,
+            commands::list_attachments,
             commands::seed_icloud_scenario,
         ])
         .run(tauri::generate_context!())

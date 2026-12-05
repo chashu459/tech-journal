@@ -1,0 +1,211 @@
+// Mirror of the Rust structs in src-tauri/src/models.rs. Field names and
+// shapes must match exactly — Tauri passes these as JSON. If the Rust
+// side changes, change this file in the same commit.
+
+export interface Device {
+  id: string;
+  nickname: string;
+  platform: string; // "windows" | "macos"
+  os_version: string | null;
+  hardware_info: unknown | null; // JSON value
+  device_identifier: string | null;
+  first_observed_at: string | null;
+  last_observed_at: string | null;
+  status: string; // "active" | "retired"
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewDevice {
+  nickname: string;
+  platform: string;
+  os_version: string | null;
+  hardware_info: unknown | null;
+  device_identifier: string | null;
+  first_observed_at: string | null;
+  last_observed_at: string | null;
+  status: string | null;
+}
+
+export interface UpdateDevice {
+  nickname?: string | null;
+  platform?: string | null;
+  os_version?: string | null;
+  hardware_info?: unknown | null;
+  device_identifier?: string | null;
+  first_observed_at?: string | null;
+  last_observed_at?: string | null;
+  status?: string | null;
+}
+
+export interface JournalEntry {
+  id: string;
+  device_id: string | null;
+  title: string;
+  entry_type: string;
+  description: string | null;
+  reason: string | null;
+  procedure: string | null;
+  outcome: string | null;
+  /** Multiline text, stored only — never executed. */
+  commands: string | null;
+  /** File paths as a JSON array of strings. */
+  file_paths: string[] | null;
+  session_id: string | null;
+  source: string;
+  status: string; // "draft" | "published" | "archived"
+  occurred_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewJournalEntry {
+  device_id: string | null;
+  title: string;
+  entry_type: string;
+  description: string | null;
+  reason: string | null;
+  procedure: string | null;
+  outcome: string | null;
+  commands: string | null;
+  file_paths: string[] | null;
+  session_id: string | null;
+  source: string | null;
+  status: string | null;
+  occurred_at: string | null;
+}
+
+/**
+ * Patch struct. `undefined` means "leave unchanged" — a patch cannot
+ * clear a field by omission. Use `clear_device_id` / `clear_session_id`
+ * to set those links to null; send an empty string to clear a text
+ * field, an empty array to clear file_paths.
+ */
+export interface UpdateJournalEntry {
+  device_id?: string | null;
+  title?: string | null;
+  entry_type?: string | null;
+  description?: string | null;
+  reason?: string | null;
+  procedure?: string | null;
+  outcome?: string | null;
+  commands?: string | null;
+  file_paths?: string[] | null;
+  session_id?: string | null;
+  source?: string | null;
+  status?: string | null;
+  occurred_at?: string | null;
+  clear_device_id?: boolean;
+  clear_session_id?: boolean;
+}
+
+export interface Tag {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExperimentSession {
+  id: string;
+  device_id: string | null;
+  title: string;
+  objective: string | null;
+  description: string | null;
+  status: string; // "in_progress" | "successful" | "failed" | "abandoned"
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewExperimentSession {
+  device_id: string | null;
+  title: string;
+  objective: string | null;
+  description: string | null;
+  status: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface Attachment {
+  id: string;
+  original_filename: string;
+  /** Path relative to the attachments/ directory. Never absolute. */
+  relative_path: string;
+  mime_type: string | null;
+  size_bytes: number | null;
+  sha256: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RelatedEntry {
+  entry_id: string;
+  title: string;
+  relationship_type: string;
+  /** "from" = this entry points at the related entry; "to" = reverse. */
+  direction: string;
+}
+
+export interface JournalEntryDetail {
+  entry: JournalEntry;
+  tags: Tag[];
+  session: ExperimentSession | null;
+  attachments: Attachment[];
+  related: RelatedEntry[];
+}
+
+export interface EntryFilters {
+  device_id?: string | null;
+  entry_type?: string | null;
+  status?: string | null;
+  tag?: string | null;
+  date_from?: string | null;
+  date_to?: string | null;
+  query?: string | null;
+}
+
+export interface DeviceEntryCount {
+  device_id: string;
+  entry_count: number;
+}
+
+export interface AppInfo {
+  db_path: string;
+  schema_version: number;
+  app_data_dir: string;
+}
+
+export interface SeedReport {
+  device_id: string;
+  software_id: string;
+  installation_id: string;
+  journal_entry_id: string;
+  follow_up_entry_id: string;
+  session_id: string;
+  change_ids: string[];
+  configuration_id: string;
+  knowledge_item_id: string;
+  tag_ids: string[];
+  relationship_id: string;
+}
+
+/** The six standard entry types (stable ids; labels are frontend-only). */
+export const ENTRY_TYPES: { id: string; label: string }[] = [
+  { id: "system_change", label: "System Change" },
+  { id: "troubleshooting", label: "Troubleshooting" },
+  { id: "software_discovery", label: "Software Discovery" },
+  { id: "configuration", label: "Configuration" },
+  { id: "technical_knowledge", label: "Technical Knowledge" },
+  { id: "general_note", label: "General Note" },
+];
+
+export const ENTRY_TYPE_LABELS: Record<string, string> = Object.fromEntries(
+  ENTRY_TYPES.map((t) => [t.id, t.label]),
+);
+
+export function entryTypeLabel(id: string): string {
+  return ENTRY_TYPE_LABELS[id] ?? id;
+}

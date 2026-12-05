@@ -29,6 +29,11 @@ point it somewhere else during development:
 TECHJOURNAL_DATA_DIR=/tmp/tj-dev npm run tauri dev
 ```
 
+On macOS no extra system libraries are needed. On Linux, run
+`npm run tauri dev` from a desktop session; on a headless Linux VM the
+window cannot open (no display, no browser binary) — verify with
+`cargo test` and `npm run build` instead (see "Linux notes" below).
+
 ## Running tests
 
 ```sh
@@ -70,13 +75,16 @@ manual act.
 
 ## Seeding the iCloud scenario
 
-- In the dev UI: click **Seed iCloud scenario**.
+- In the UI: click **Seed example data (dev)** in the Journal empty
+  state or the Devices page footer.
 - From Rust: `tech_journal::seed::seed_icloud_scenario(&db)`.
 
 It builds the Windows-desktop / iCloud Photos / directory-junction
 scenario in one transaction and refuses to run unless the database is
 empty, so it can never duplicate or pollute real data. See
-`src-tauri/src/seed.rs` for exactly what it creates.
+`src-tauri/src/seed.rs` for exactly what it creates. Since Milestone 2
+the main entry also links its experiment session directly
+(`session_id`) and carries the junction command and file paths.
 
 ## Linux notes (this VM)
 
@@ -90,6 +98,31 @@ sudo apt-get install libwebkit2gtk-4.1-dev libgtk-3-dev \
 ```
 
 macOS needs no extra system libraries for Tauri.
+
+**This VM, December 2026:** the image ships the WebKitGTK/GTK
+*runtime* libraries but not the `-dev` packages, and `libzstd-dev`
+cannot install because the image pins `libzstd1` to a `+hatch2`
+rebuild that conflicts with `libzstd-dev`'s exact version dependency
+(`apt-get update` also stalls on this VM's mirror). `cargo test` and
+`cargo clippy` were verified with minimal local pkg-config shims and
+linker symlinks that live outside the repo — `/tmp/tj-pc/*.pc`
+(`gtk+-3.0`, `gdk-3.0`, `gdk-x11-3.0`, `gdk-pixbuf-2.0`,
+`webkit2gtk-4.1`, `ayatana-appindicator3-0.1`) and
+`/tmp/tj-link-libs/*.so` (symlinks to the installed runtime `.so.0`
+files) — invoked as:
+
+```sh
+PKG_CONFIG_PATH=/tmp/tj-pc RUSTFLAGS="-L /tmp/tj-link-libs" \
+  cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+The `-sys` crates only use pkg-config for link flags; no C is
+compiled, so the shims are sufficient. Recreate them from
+docs/DECISIONS.md if `/tmp` is cleared. In Milestone 2 the GUI was run
+under Xvfb on this VM and 7 real screenshots were obtained in
+`docs/screenshots-m2/`; the built frontend was also verified by serving
+`dist/` with `vite preview` and fetching the HTML/JS with `curl`. macOS launch
+remains untested — run the app on a Mac before release.
 
 ## Adding a migration
 

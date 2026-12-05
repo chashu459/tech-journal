@@ -24,6 +24,8 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 thiserror = "2"
 dirs = "6"
+sha2 = "0.11.3"
+tauri-plugin-dialog = "2.9.0"
 
 [dev-dependencies]
 tempfile = "3"

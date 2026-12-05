@@ -1,0 +1,75 @@
+// Centralised Tauri invoke() wrappers. The frontend never calls invoke()
+// directly outside this file, so a command rename or signature change
+// has exactly one place to fix.
+
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AppInfo,
+  Attachment,
+  Device,
+  DeviceEntryCount,
+  EntryFilters,
+  ExperimentSession,
+  JournalEntry,
+  JournalEntryDetail,
+  NewDevice,
+  NewExperimentSession,
+  NewJournalEntry,
+  SeedReport,
+  Tag,
+  UpdateDevice,
+  UpdateJournalEntry,
+} from "./types";
+
+export const api = {
+  appInfo: () => invoke<AppInfo>("app_info"),
+
+  // --- devices
+  listDevices: () => invoke<Device[]>("list_devices"),
+  getDevice: (id: string) => invoke<Device | null>("get_device", { id }),
+  createDevice: (input: NewDevice) => invoke<Device>("create_device", { input }),
+  updateDevice: (id: string, patch: UpdateDevice) =>
+    invoke<Device>("update_device", { id, patch }),
+  deleteDevice: (id: string) => invoke<boolean>("delete_device", { id }),
+  retireDevice: (id: string) => invoke<Device>("retire_device", { id }),
+  deviceEntryCounts: () => invoke<DeviceEntryCount[]>("device_entry_counts"),
+  registerCurrentDevice: () => invoke<Device>("register_current_device"),
+
+  // --- journal entries
+  listEntries: () => invoke<JournalEntry[]>("list_journal_entries"),
+  listEntriesFiltered: (filters: EntryFilters) =>
+    invoke<JournalEntry[]>("list_journal_entries_filtered", { filters }),
+  getEntry: (id: string) => invoke<JournalEntry | null>("get_journal_entry", { id }),
+  getEntryDetail: (id: string) =>
+    invoke<JournalEntryDetail | null>("get_journal_entry_detail", { id }),
+  createEntry: (input: NewJournalEntry, tags: string[]) =>
+    invoke<JournalEntry>("create_journal_entry", { input, tags }),
+  updateEntry: (id: string, patch: UpdateJournalEntry, tags: string[] | null) =>
+    invoke<JournalEntry>("update_journal_entry", { id, patch, tags }),
+  archiveEntry: (id: string) => invoke<JournalEntry>("archive_journal_entry", { id }),
+  deleteEntry: (id: string) => invoke<boolean>("delete_journal_entry", { id }),
+  searchEntries: (query: string) =>
+    invoke<JournalEntry[]>("search_journal_entries", { query }),
+
+  // --- tags
+  listTags: () => invoke<Tag[]>("list_tags"),
+  tagsForEntry: (entryId: string) =>
+    invoke<Tag[]>("tags_for_entry", { entryId }),
+
+  // --- experiment sessions
+  listSessions: () => invoke<ExperimentSession[]>("list_experiment_sessions"),
+  getSession: (id: string) =>
+    invoke<ExperimentSession | null>("get_experiment_session", { id }),
+  createSession: (input: NewExperimentSession) =>
+    invoke<ExperimentSession>("create_experiment_session", { input }),
+
+  // --- attachments
+  pickAttachmentFile: () => invoke<string | null>("pick_attachment_file"),
+  addAttachment: (entryId: string, sourcePath: string) =>
+    invoke<Attachment>("add_attachment", { entryId, sourcePath }),
+  listAttachments: (entryId: string) =>
+    invoke<Attachment[]>("list_attachments", { entryId }),
+
+  // --- seed (dev only; refuses unless the database is empty)
+  seedIcloud: () => invoke<SeedReport>("seed_icloud_scenario"),
+};

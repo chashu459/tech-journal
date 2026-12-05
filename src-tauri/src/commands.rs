@@ -1,15 +1,19 @@
 //! Tauri commands: the only bridge between the React frontend and the
-//! database. Commands are thin wrappers over [`Db`]: they validate nothing
-//! beyond what the database enforces, and they never contain SQL.
+//! database. Commands are thin wrappers over [`Db`]: they validate
+//! through the database layer (see `db::validate_entry_*`), and they
+//! never contain SQL.
 //!
 //! All commands return `Result<T, String>` so failures surface to the
-//! frontend as plain error strings.
+//! frontend as plain error strings. A command only reports success
+//! after the database confirms the write.
 
-use crate::db::Db;
+use crate::db::{now_utc, Db};
+use crate::device_detect::detect_current_device;
 use crate::models::*;
 use crate::paths;
 use crate::seed::{seed_icloud_scenario as run_seed_icloud_scenario, SeedReport};
 use serde::Serialize;
+use std::path::PathBuf;
 use tauri::State;
 
 #[derive(Debug, Serialize)]
@@ -49,13 +53,81 @@ pub fn update_device(db: State<'_, Db>, id: String, patch: UpdateDevice) -> Resu
     db.update_device(&id, &patch).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub fn delete_device(db: State<'_, Db>, id: String) -> Result<bool, String> {
+    db.delete_device(&id).map_err(|e| e.to_string())
+}
+
+/// Retire a device: status becomes `retired`, the device and its history
+/// stay in the database. Implemented via `update_device` so there is
+/// exactly one status-update path.
+#[tauri::command]
+pub fn retire_device(db: State<'_, Db>, id: String) -> Result<Device, String> {
+    db.update_device(
+        &id,
+        &UpdateDevice {
+            status: Some("retired".to_string()),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Journal-entry counts per device, for the Devices page.
+#[tauri::command]
+pub fn device_entry_counts(db: State<'_, Db>) -> Result<Vec<DeviceEntryCount>, String> {
+    db.device_entry_counts().map_err(|e| e.to_string())
+}
+
+/// Detect this machine and register it as a device. Idempotent: a device
+/// whose `device_identifier` is already this machine's hostname is
+/// returned as-is (with `last_observed_at` refreshed) instead of
+/// creating a duplicate row. On macOS this registers the Mac; on
+/// Windows the PC. On any other OS (including this Linux VM) it fails
+/// with a clear message and registers nothing — see
+/// `device_detect::detect_current_device`.
+#[tauri::command]
+pub fn register_current_device(db: State<'_, Db>) -> Result<Device, String> {
+    let info = detect_current_device()?;
+    if let Some(existing) = db
+        .get_device_by_identifier(&info.hostname)
+        .map_err(|e| e.to_string())?
+    {
+        let now = now_utc();
+        return db
+            .update_device(
+                &existing.id,
+                &UpdateDevice {
+                    last_observed_at: Some(now),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string());
+    }
+    db.create_device(&NewDevice {
+        nickname: info.hostname.clone(),
+        platform: info.platform.clone(),
+        os_version: info.os_version.clone(),
+        hardware_info: None,
+        device_identifier: Some(info.hostname),
+        first_observed_at: Some(now_utc()),
+        last_observed_at: Some(now_utc()),
+        status: Some("active".to_string()),
+    })
+    .map_err(|e| e.to_string())
+}
+
 // ------------------------------------------------------- journal entries
+/// Create an entry and link its tags atomically (see
+/// `Db::create_journal_entry_with_tags`). `tags` may be empty.
 #[tauri::command]
 pub fn create_journal_entry(
     db: State<'_, Db>,
     input: NewJournalEntry,
+    tags: Vec<String>,
 ) -> Result<JournalEntry, String> {
-    db.create_journal_entry(&input).map_err(|e| e.to_string())
+    db.create_journal_entry_with_tags(&input, &tags)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -63,9 +135,62 @@ pub fn list_journal_entries(db: State<'_, Db>) -> Result<Vec<JournalEntry>, Stri
     db.list_journal_entries().map_err(|e| e.to_string())
 }
 
+/// Filtered list for the Journal view. All filters are optional; see
+/// `EntryFilters` in models.rs.
+#[tauri::command]
+pub fn list_journal_entries_filtered(
+    db: State<'_, Db>,
+    filters: EntryFilters,
+) -> Result<Vec<JournalEntry>, String> {
+    db.list_journal_entries_filtered(&filters)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn get_journal_entry(db: State<'_, Db>, id: String) -> Result<Option<JournalEntry>, String> {
     db.get_journal_entry(&id).map_err(|e| e.to_string())
+}
+
+/// Full detail for the entry-detail view: entry + tags + linked session
+/// + attachments + related entries.
+#[tauri::command]
+pub fn get_journal_entry_detail(
+    db: State<'_, Db>,
+    id: String,
+) -> Result<Option<JournalEntryDetail>, String> {
+    db.get_journal_entry_detail(&id).map_err(|e| e.to_string())
+}
+
+/// Update an entry. When `tags` is `Some`, the entry's tag links are
+/// replaced with exactly those tags; `None` leaves tags untouched.
+#[tauri::command]
+pub fn update_journal_entry(
+    db: State<'_, Db>,
+    id: String,
+    patch: UpdateJournalEntry,
+    tags: Option<Vec<String>>,
+) -> Result<JournalEntry, String> {
+    db.update_journal_entry_with_tags(&id, &patch, tags.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Archive an entry: status becomes `archived`. Archiving is reversible
+/// by updating the status back; deleting is not.
+#[tauri::command]
+pub fn archive_journal_entry(db: State<'_, Db>, id: String) -> Result<JournalEntry, String> {
+    db.update_journal_entry(
+        &id,
+        &UpdateJournalEntry {
+            status: Some("archived".to_string()),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_journal_entry(db: State<'_, Db>, id: String) -> Result<bool, String> {
+    db.delete_journal_entry(&id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -74,6 +199,76 @@ pub fn search_journal_entries(
     query: String,
 ) -> Result<Vec<JournalEntry>, String> {
     db.search_journal_entries(&query).map_err(|e| e.to_string())
+}
+
+// --------------------------------------------------------------------- tags
+#[tauri::command]
+pub fn list_tags(db: State<'_, Db>) -> Result<Vec<Tag>, String> {
+    db.list_tags().map_err(|e| e.to_string())
+}
+
+/// Tags linked to one entry, for the journal list rows.
+#[tauri::command]
+pub fn tags_for_entry(db: State<'_, Db>, entry_id: String) -> Result<Vec<Tag>, String> {
+    db.tags_for_journal_entry(&entry_id)
+        .map_err(|e| e.to_string())
+}
+
+// --------------------------------------------------- experiment sessions
+#[tauri::command]
+pub fn list_experiment_sessions(db: State<'_, Db>) -> Result<Vec<ExperimentSession>, String> {
+    db.list_experiment_sessions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_experiment_session(
+    db: State<'_, Db>,
+    id: String,
+) -> Result<Option<ExperimentSession>, String> {
+    db.get_experiment_session(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_experiment_session(
+    db: State<'_, Db>,
+    input: NewExperimentSession,
+) -> Result<ExperimentSession, String> {
+    db.create_experiment_session(&input)
+        .map_err(|e| e.to_string())
+}
+
+// -------------------------------------------------------------- attachments
+/// Open the OS file picker and return the chosen file's path, or `None`
+/// when the user cancels. The path is handed to `add_attachment` — the
+/// file itself is only copied into `attachments/` by that command.
+/// Uses tauri-plugin-dialog (see docs/DECISIONS.md).
+#[tauri::command]
+pub fn pick_attachment_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app.dialog().file().blocking_pick_file();
+    Ok(picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())))
+}
+
+/// Copy a file into `attachments/` and link it to the entry. Returns the
+/// created attachment (with its relative path, size, and SHA-256).
+#[tauri::command]
+pub fn add_attachment(
+    db: State<'_, Db>,
+    entry_id: String,
+    source_path: String,
+) -> Result<Attachment, String> {
+    db.add_attachment_for_entry(
+        &entry_id,
+        PathBuf::from(source_path).as_path(),
+        &paths::attachments_dir(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_attachments(db: State<'_, Db>, entry_id: String) -> Result<Vec<Attachment>, String> {
+    db.attachments_for_journal_entry(&entry_id)
+        .map_err(|e| e.to_string())
 }
 
 // --------------------------------------------------------------------- seed

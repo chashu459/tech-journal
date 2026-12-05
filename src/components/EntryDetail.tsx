@@ -1,0 +1,248 @@
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../lib/api";
+import { formatBytes, formatDateTime } from "../lib/dates";
+import { entryTypeLabel, type Device, type JournalEntryDetail } from "../lib/types";
+
+interface EntryDetailProps {
+  entryId: string;
+  devicesById: Map<string, Device>;
+  onBack: () => void;
+  onEdit: (id: string) => void;
+  onOpenEntry: (id: string) => void;
+  /** Called after archive/delete so the parent can refresh + navigate. */
+  onChanged: () => void;
+}
+
+/**
+ * Read-only detail view. A section is only rendered when it has content.
+ * Description / procedure / outcome render as plain text with preserved
+ * line breaks (white-space: pre-wrap) — there is no Markdown rendering
+ * in Milestone 2, by design (see docs/DECISIONS.md).
+ */
+export default function EntryDetail({
+  entryId,
+  devicesById,
+  onBack,
+  onEdit,
+  onOpenEntry,
+  onChanged,
+}: EntryDetailProps) {
+  const [detail, setDetail] = useState<JournalEntryDetail | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const d = await api.getEntryDetail(entryId);
+      if (!d) {
+        setError("This entry no longer exists.");
+        setDetail(null);
+      } else {
+        setDetail(d);
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [entryId]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // Esc goes back to the journal list.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onBack();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onBack]);
+
+  async function archive() {
+    setBusy(true);
+    try {
+      await api.archiveEntry(entryId);
+      onChanged();
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    // The one allowed confirmation dialog: deletion is deliberate.
+    if (!window.confirm("Delete this entry permanently? This cannot be undone.")) return;
+    setBusy(true);
+    try {
+      await api.deleteEntry(entryId);
+      onChanged();
+      onBack();
+    } catch (e) {
+      setError(String(e));
+      setBusy(false);
+    }
+  }
+
+  if (loading) return <p className="status-line">Loading entry…</p>;
+  if (error || !detail) {
+    return (
+      <div>
+        <button type="button" className="back-link" onClick={onBack}>
+          ← Back to Journal
+        </button>
+        <div className="error-box">
+          <p>{error ?? "Entry not found."}</p>
+          <button type="button" className="btn" onClick={load}>
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const { entry, tags, session, attachments, related } = detail;
+  const device = entry.device_id ? devicesById.get(entry.device_id) : undefined;
+  const has = (v: string | null | undefined) => v != null && v.trim() !== "";
+
+  return (
+    <div className="detail">
+      <button type="button" className="back-link" onClick={onBack}>
+        ← Back to Journal
+      </button>
+      <div className="page-header">
+        <div>
+          <h2>{entry.title}</h2>
+          <div className="meta-row">
+            <span className="chip chip-type">{entryTypeLabel(entry.entry_type)}</span>
+            <span>{device ? device.nickname : "General knowledge"}</span>
+            <span className="dot-sep">{formatDateTime(entry.occurred_at ?? entry.created_at)}</span>
+            <span className="chip dot-sep">{entry.status}</span>
+            {tags.map((t) => (
+              <span key={t.id} className="chip">
+                #{t.name}
+              </span>
+            ))}
+          </div>
+        </div>
+        <div className="btn-row">
+          <button type="button" className="btn" onClick={() => onEdit(entry.id)} disabled={busy}>
+            Edit
+          </button>
+          {entry.status !== "archived" && (
+            <button type="button" className="btn" onClick={archive} disabled={busy}>
+              Archive
+            </button>
+          )}
+          <button type="button" className="btn btn-danger" onClick={remove} disabled={busy}>
+            Delete
+          </button>
+        </div>
+      </div>
+
+      {has(entry.description) && (
+        <section>
+          <h3>Description</h3>
+          <p>{entry.description}</p>
+        </section>
+      )}
+      {has(entry.reason) && (
+        <section>
+          <h3>Why</h3>
+          <p>{entry.reason}</p>
+        </section>
+      )}
+      {has(entry.procedure) && (
+        <section>
+          <h3>Procedure</h3>
+          <p>{entry.procedure}</p>
+        </section>
+      )}
+      {has(entry.outcome) && (
+        <section>
+          <h3>Outcome</h3>
+          <p>{entry.outcome}</p>
+        </section>
+      )}
+      {has(entry.commands) && (
+        <section>
+          <h3>Commands</h3>
+          <p className="field-hint">Stored as text only — never executed by the app.</p>
+          <pre>
+            <code>{entry.commands}</code>
+          </pre>
+        </section>
+      )}
+      {entry.file_paths && entry.file_paths.length > 0 && (
+        <section>
+          <h3>File paths</h3>
+          <ul className="file-list">
+            {entry.file_paths.map((p) => (
+              <li key={p}>
+                <code>{p}</code>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {attachments.length > 0 && (
+        <section>
+          <h3>Attachments</h3>
+          <ul className="file-list">
+            {attachments.map((a) => (
+              <li key={a.id}>
+                {a.original_filename} · {formatBytes(a.size_bytes)}
+                <span className="path">{a.relative_path}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {session && (
+        <section>
+          <h3>Related experiment</h3>
+          <p>
+            {session.title} · {session.status}
+            {session.objective ? ` — ${session.objective}` : ""}
+          </p>
+        </section>
+      )}
+      {related.length > 0 && (
+        <section>
+          <h3>Related entries</h3>
+          <ul className="related-list">
+            {related.map((r) => (
+              <li key={r.entry_id + r.relationship_type + r.direction}>
+                <button type="button" onClick={() => onOpenEntry(r.entry_id)}>
+                  {r.title} ({r.relationship_type}
+                  {r.direction === "to" ? ", links here" : ""})
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      <section>
+        <h3>Metadata</h3>
+        <dl className="meta-table">
+          <dt>Created</dt>
+          <dd>{formatDateTime(entry.created_at)}</dd>
+          <dt>Updated</dt>
+          <dd>{formatDateTime(entry.updated_at)}</dd>
+          <dt>Occurred</dt>
+          <dd>{formatDateTime(entry.occurred_at)}</dd>
+          <dt>Source</dt>
+          <dd>{entry.source}</dd>
+          <dt>Status</dt>
+          <dd>{entry.status}</dd>
+        </dl>
+      </section>
+    </div>
+  );
+}

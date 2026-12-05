@@ -10,7 +10,10 @@ fn entry(title: &str, description: &str) -> NewJournalEntry {
     NewJournalEntry {
         device_id: None,
         title: title.to_string(),
-        entry_type: "note".to_string(),
+        entry_type: "general_note".to_string(),
+        commands: None,
+        file_paths: None,
+        session_id: None,
         description: Some(description.to_string()),
         reason: None,
         procedure: None,

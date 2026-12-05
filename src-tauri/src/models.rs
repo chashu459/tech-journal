@@ -63,6 +63,13 @@ pub struct JournalEntry {
     pub reason: Option<String>,
     pub procedure: Option<String>,
     pub outcome: Option<String>,
+    /// Multiline text, stored only — the application NEVER executes it.
+    pub commands: Option<String>,
+    /// File paths the user recorded, as a JSON array of strings.
+    pub file_paths: Option<Vec<String>>,
+    /// Direct link to an experiment session (migration 0002). Null means
+    /// the entry is not tied to any session.
+    pub session_id: Option<String>,
     pub source: String,
     pub status: String,
     pub occurred_at: Option<String>,
@@ -79,6 +86,9 @@ pub struct NewJournalEntry {
     pub reason: Option<String>,
     pub procedure: Option<String>,
     pub outcome: Option<String>,
+    pub commands: Option<String>,
+    pub file_paths: Option<Vec<String>>,
+    pub session_id: Option<String>,
     /// Defaults to "manual" when None.
     pub source: Option<String>,
     /// Defaults to "draft" when None.
@@ -86,6 +96,15 @@ pub struct NewJournalEntry {
     pub occurred_at: Option<String>,
 }
 
+/// All-`Option` patch struct: `None` means "leave this field unchanged".
+/// That means a patch CANNOT clear a field to NULL by omission. The two
+/// exceptions are the explicit clear flags below: setting
+/// `clear_device_id` / `clear_session_id` to `true` sets that column to
+/// NULL. Text fields are cleared by sending an empty string (stored as
+/// `""`, which the detail view treats the same as absent); `file_paths`
+/// is cleared by sending an empty array. This keeps the patch semantics
+/// simple and explicit instead of overloading `null` to mean both
+/// "unchanged" and "clear".
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateJournalEntry {
     pub device_id: Option<String>,
@@ -95,9 +114,75 @@ pub struct UpdateJournalEntry {
     pub reason: Option<String>,
     pub procedure: Option<String>,
     pub outcome: Option<String>,
+    pub commands: Option<String>,
+    pub file_paths: Option<Vec<String>>,
+    pub session_id: Option<String>,
     pub source: Option<String>,
     pub status: Option<String>,
     pub occurred_at: Option<String>,
+    #[serde(default)]
+    pub clear_device_id: bool,
+    #[serde(default)]
+    pub clear_session_id: bool,
+}
+
+/// The six standard entry types (stable ids; labels live in the frontend).
+/// `entry_type` is validated against this list on create/update.
+pub const ENTRY_TYPES: [&str; 6] = [
+    "system_change",
+    "troubleshooting",
+    "software_discovery",
+    "configuration",
+    "technical_knowledge",
+    "general_note",
+];
+
+pub const ENTRY_STATUSES: [&str; 3] = ["draft", "published", "archived"];
+
+/// One related entry, as returned by the detail view: the other entry's
+/// id and title, the relationship type, and which direction it runs in
+/// relative to the entry being viewed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedEntry {
+    pub entry_id: String,
+    pub title: String,
+    pub relationship_type: String,
+    /// "from" = this entry points at the related entry;
+    /// "to" = the related entry points at this entry.
+    pub direction: String,
+}
+
+/// Everything the entry-detail view needs in one call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalEntryDetail {
+    pub entry: JournalEntry,
+    pub tags: Vec<Tag>,
+    pub session: Option<ExperimentSession>,
+    pub attachments: Vec<Attachment>,
+    pub related: Vec<RelatedEntry>,
+}
+
+/// Optional filters for the journal list. Every field is optional; an
+/// absent (or empty) field does not filter. `query` is full-text search
+/// (same tokeniser as `search_journal_entries`); an empty query means no
+/// FTS filter. Dates are ISO-8601 strings compared against
+/// `COALESCE(occurred_at, created_at)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EntryFilters {
+    pub device_id: Option<String>,
+    pub entry_type: Option<String>,
+    pub status: Option<String>,
+    pub tag: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub query: Option<String>,
+}
+
+/// Journal-entry count for one device, for the Devices page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceEntryCount {
+    pub device_id: String,
+    pub entry_count: i64,
 }
 
 // --------------------------------------------------------- ExperimentSession

@@ -1,183 +1,260 @@
-import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import DevicesPage from "./components/DevicesPage";
+import EntryDetail from "./components/EntryDetail";
+import EntryEditor from "./components/EntryEditor";
+import JournalPage from "./components/JournalPage";
+import PlaceholderPage from "./components/PlaceholderPage";
+import Sidebar, { SECTION_LABELS, type Section } from "./components/Sidebar";
+import { api } from "./lib/api";
+import type {
+  AppInfo,
+  Device,
+  EntryFilters,
+  ExperimentSession,
+  JournalEntry,
+  JournalEntryDetail,
+  Tag,
+} from "./lib/types";
+import "./styles.css";
 
-// Minimal development interface for Milestone 1. Its only job is to prove
-// the Rust backend works through Tauri commands. No styling polish, no
-// direct database access from the frontend — everything goes via invoke().
+type View =
+  | { kind: "list" }
+  | { kind: "detail"; id: string }
+  | { kind: "editor-new" }
+  | { kind: "editor-edit"; id: string };
 
-interface AppInfo {
-  db_path: string;
-  schema_version: number;
-  app_data_dir: string;
-}
+const PLACEHOLDER_COPY: Record<string, string> = {
+  experiments:
+    "Group related changes into sessions with an objective, attempts, and an outcome.",
+  configurations:
+    "The settings that resulted from your changes, with verification state and history.",
+  software: "The software you use, why you use it, and where it is installed.",
+  knowledge: "Reusable notes, commands, and how-tos distilled from journal entries.",
+  settings: "App preferences and data management.",
+};
 
-interface Device {
-  id: string;
-  nickname: string;
-  platform: string;
-  os_version: string | null;
-  status: string;
-}
-
-interface JournalEntry {
-  id: string;
-  device_id: string | null;
-  title: string;
-  entry_type: string;
-  status: string;
-  occurred_at: string | null;
+function initialTheme(): "light" | "dark" {
+  const stored = window.localStorage.getItem("techjournal-theme");
+  if (stored === "light" || stored === "dark") return stored;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
 export default function App() {
-  const [info, setInfo] = useState<AppInfo | null>(null);
+  const [theme, setTheme] = useState<"light" | "dark">(initialTheme);
+  const [section, setSection] = useState<Section>("journal");
+  const [view, setView] = useState<View>({ kind: "list" });
   const [devices, setDevices] = useState<Device[]>([]);
-  const [entries, setEntries] = useState<JournalEntry[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const [deviceName, setDeviceName] = useState("");
-  const [devicePlatform, setDevicePlatform] = useState("macos");
-  const [entryTitle, setEntryTitle] = useState("");
-  const [entryType, setEntryType] = useState("note");
-  const [query, setQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<JournalEntry[] | null>(null);
-
-  async function refresh() {
-    try {
-      setError(null);
-      setInfo(await invoke<AppInfo>("app_info"));
-      setDevices(await invoke<Device[]>("list_devices"));
-      setEntries(await invoke<JournalEntry[]>("list_journal_entries"));
-    } catch (e) {
-      setError(String(e));
-    }
-  }
+  const [sessions, setSessions] = useState<ExperimentSession[]>([]);
+  const [allTags, setAllTags] = useState<Tag[]>([]);
+  const [counts, setCounts] = useState<Map<string, number>>(new Map());
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [filters, setFilters] = useState<EntryFilters>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [editorDetail, setEditorDetail] = useState<JournalEntryDetail | null>(null);
+  const [editorLoading, setEditorLoading] = useState(false);
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [refreshToken, setRefreshToken] = useState(0);
 
   useEffect(() => {
-    refresh();
+    document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem("techjournal-theme", theme);
+  }, [theme]);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      setLoadError(null);
+      const [info, devs, sess, tags, countRows] = await Promise.all([
+        api.appInfo(),
+        api.listDevices(),
+        api.listSessions(),
+        api.listTags(),
+        api.deviceEntryCounts(),
+      ]);
+      setAppInfo(info);
+      setDevices(devs);
+      setSessions(sess);
+      setAllTags(tags);
+      setCounts(new Map(countRows.map((c) => [c.device_id, c.entry_count])));
+      setRefreshToken((t) => t + 1);
+    } catch (e) {
+      setLoadError(String(e));
+    }
   }, []);
 
-  async function createDevice() {
-    if (!deviceName.trim()) return;
+  useEffect(() => {
+    refreshAll();
+  }, [refreshAll]);
+
+  const devicesById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
+
+  function guardDirty(): boolean {
+    if (!editorDirty) return true;
+    return window.confirm("You have unsaved changes in the editor. Leave without saving?");
+  }
+
+  function navigate(next: Section) {
+    if (!guardDirty()) return;
+    setEditorDirty(false);
+    setSection(next);
+    setView({ kind: "list" });
+  }
+
+  function openDetail(id: string) {
+    if (!guardDirty()) return;
+    setEditorDirty(false);
+    setView({ kind: "detail", id });
+  }
+
+  function newEntry() {
+    if (!guardDirty()) return;
+    setEditorDirty(false);
+    setEditorDetail(null);
+    setSection("journal");
+    setView({ kind: "editor-new" });
+  }
+
+  async function editEntry(id: string) {
+    if (!guardDirty()) return;
+    setEditorDirty(false);
+    setEditorLoading(true);
+    setSection("journal");
+    setView({ kind: "editor-edit", id });
     try {
-      await invoke("create_device", {
-        input: {
-          nickname: deviceName.trim(),
-          platform: devicePlatform,
-          os_version: null,
-          hardware_info: null,
-          device_identifier: null,
-          first_observed_at: null,
-          last_observed_at: null,
-          status: null,
-        },
-      });
-      setDeviceName("");
-      await refresh();
+      setEditorDetail(await api.getEntryDetail(id));
     } catch (e) {
-      setError(String(e));
+      setLoadError(String(e));
+      setEditorDetail(null);
+    } finally {
+      setEditorLoading(false);
     }
   }
 
-  async function createEntry() {
-    if (!entryTitle.trim()) return;
-    try {
-      await invoke("create_journal_entry", {
-        input: {
-          device_id: null,
-          title: entryTitle.trim(),
-          entry_type: entryType,
-          description: null,
-          reason: null,
-          procedure: null,
-          outcome: null,
-          source: null,
-          status: null,
-          occurred_at: null,
-        },
-      });
-      setEntryTitle("");
-      await refresh();
-    } catch (e) {
-      setError(String(e));
-    }
+  function showDeviceEntries(deviceId: string) {
+    if (!guardDirty()) return;
+    setEditorDirty(false);
+    setFilters((f) => ({ ...f, device_id: deviceId }));
+    setSection("journal");
+    setView({ kind: "list" });
   }
 
-  async function search() {
-    try {
-      setSearchResults(await invoke<JournalEntry[]>("search_journal_entries", { query }));
-    } catch (e) {
-      setError(String(e));
-    }
-  }
-
-  async function seed() {
-    try {
-      await invoke("seed_icloud_scenario");
-      await refresh();
-    } catch (e) {
-      setError(String(e));
-    }
+  function onSaved(_entry: JournalEntry) {
+    // Re-fetch lists/tags/counts in the background; the editor stays open.
+    refreshAll();
   }
 
   return (
-    <main style={{ fontFamily: "system-ui, sans-serif", maxWidth: 800, margin: "0 auto", padding: 24 }}>
-      <h1>TechJournal — dev interface</h1>
-      <p>Local-first only. No network, no telemetry. All data lives in SQLite via the Rust backend.</p>
-      {error && <p style={{ color: "red" }}>Error: {error}</p>}
-      {info && (
-        <section>
-          <h2>App info</h2>
-          <p>Database: <code>{info.db_path}</code></p>
-          <p>Schema version: {info.schema_version}</p>
-          <p>Data dir: <code>{info.app_data_dir}</code></p>
-        </section>
-      )}
-
-      <section>
-        <h2>Devices ({devices.length})</h2>
-        <ul>
-          {devices.map((d) => (
-            <li key={d.id}>{d.nickname} — {d.platform} ({d.status})</li>
-          ))}
-        </ul>
-        <input value={deviceName} onChange={(e) => setDeviceName(e.target.value)} placeholder="Device nickname" />
-        <select value={devicePlatform} onChange={(e) => setDevicePlatform(e.target.value)}>
-          <option value="macos">macOS</option>
-          <option value="windows">Windows</option>
-        </select>
-        <button onClick={createDevice}>Add device</button>
-      </section>
-
-      <section>
-        <h2>Journal entries ({entries.length})</h2>
-        <ul>
-          {entries.map((e) => (
-            <li key={e.id}>{e.title} — {e.entry_type} ({e.status})</li>
-          ))}
-        </ul>
-        <input value={entryTitle} onChange={(e) => setEntryTitle(e.target.value)} placeholder="Entry title" />
-        <input value={entryType} onChange={(e) => setEntryType(e.target.value)} placeholder="Type (e.g. note)" />
-        <button onClick={createEntry}>Add entry</button>
-      </section>
-
-      <section>
-        <h2>Search (FTS5)</h2>
-        <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search entries…" />
-        <button onClick={search}>Search</button>
-        {searchResults !== null && (
-          <ul>
-            {searchResults.map((e) => (
-              <li key={e.id}>{e.title}</li>
-            ))}
-            {searchResults.length === 0 && <li>No matches.</li>}
-          </ul>
+    <div className="app">
+      <Sidebar
+        section={section}
+        onNavigate={navigate}
+        onNewEntry={newEntry}
+        devices={devices}
+        deviceFilter={filters.device_id ?? ""}
+        onDeviceFilter={(deviceId) => {
+          setFilters((f) => ({ ...f, device_id: deviceId || null }));
+          if (section !== "journal") navigate("journal");
+        }}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        dbPath={appInfo?.db_path ?? ""}
+      />
+      <main className="main">
+        {loadError && (
+          <div className="error-box">
+            <p>{loadError}</p>
+            <button type="button" className="btn" onClick={refreshAll}>
+              Retry
+            </button>
+          </div>
         )}
-      </section>
-
-      <section>
-        <h2>Seed data (dev only)</h2>
-        <p>Seeds the iCloud Photos / directory-junction scenario. Refuses to run unless the database is empty.</p>
-        <button onClick={seed}>Seed iCloud scenario</button>
-      </section>
-    </main>
+        {section === "journal" && view.kind === "list" && (
+          <JournalPage
+            devices={devices}
+            devicesById={devicesById}
+            allTags={allTags}
+            filters={filters}
+            onFiltersChange={setFilters}
+            onOpenEntry={openDetail}
+            onNewEntry={newEntry}
+            onSeeded={refreshAll}
+            refreshToken={refreshToken}
+          />
+        )}
+        {section === "journal" && view.kind === "detail" && (
+          <EntryDetail
+            entryId={view.id}
+            devicesById={devicesById}
+            onBack={() => setView({ kind: "list" })}
+            onEdit={editEntry}
+            onOpenEntry={openDetail}
+            onChanged={refreshAll}
+          />
+        )}
+        {section === "journal" && view.kind === "editor-new" && (
+          <EntryEditor
+            initial={null}
+            devices={devices}
+            sessions={sessions}
+            allTags={allTags}
+            onSaved={onSaved}
+            onDone={(entryId) => {
+              setEditorDirty(false);
+              if (entryId) {
+                setView({ kind: "detail", id: entryId });
+              } else {
+                setView({ kind: "list" });
+              }
+            }}
+            onDirtyChange={setEditorDirty}
+          />
+        )}
+        {section === "journal" && view.kind === "editor-edit" && (
+          <>
+            {editorLoading ? (
+              <p className="status-line">Loading entry…</p>
+            ) : editorDetail ? (
+              <EntryEditor
+                initial={editorDetail}
+                devices={devices}
+                sessions={sessions}
+                allTags={allTags}
+                onSaved={onSaved}
+                onDone={(entryId) => {
+                  setEditorDirty(false);
+                  if (entryId) {
+                    setView({ kind: "detail", id: entryId });
+                  } else {
+                    setView({ kind: "list" });
+                  }
+                }}
+                onDirtyChange={setEditorDirty}
+              />
+            ) : (
+              <div className="error-box">
+                <p>Could not load this entry for editing.</p>
+                <button type="button" className="btn" onClick={() => setView({ kind: "list" })}>
+                  Back to Journal
+                </button>
+              </div>
+            )}
+          </>
+        )}
+        {section === "devices" && (
+          <DevicesPage
+            devices={devices}
+            counts={counts}
+            onShowEntries={showDeviceEntries}
+            onChanged={refreshAll}
+            onSeeded={refreshAll}
+          />
+        )}
+        {section !== "journal" && section !== "devices" && (
+          <PlaceholderPage
+            title={SECTION_LABELS[section]}
+            description={PLACEHOLDER_COPY[section]}
+          />
+        )}
+      </main>
+    </div>
   );
 }

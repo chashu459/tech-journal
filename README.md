@@ -6,9 +6,16 @@ changed it, how you did it, what didn't work, and how to undo it — plus
 the software you've discovered and the technical knowledge you've picked
 up along the way.
 
-**Milestone 1** (this repo state): project skeleton, SQLite data model,
-Rust backend with Tauri commands, tests, seed data, and docs. No polished
-frontend yet, no sync, no AI, no monitoring, no server.
+**Milestone 2** (this repo state): the Journal interface — a real app
+shell (sidebar navigation, Journal + Devices working, the other sections
+as clearly-marked placeholders), a journal editor with tags, experiment
+sessions, commands, file paths and attachments, filtered/searchable
+chronological journal list, entry detail view, device management with
+"Register this Mac", and migration 0002. No sync, no AI, no monitoring,
+no server.
+
+Milestone 1 delivered the project skeleton, SQLite data model, Rust
+backend with Tauri commands, tests, seed data, and docs.
 
 ## Principles
 
@@ -34,7 +41,9 @@ frontend yet, no sync, no AI, no monitoring, no server.
 | Backend | Rust |
 | Database | SQLite (rusqlite, bundled SQLite with FTS5) |
 | Search | SQLite FTS5 |
-| Attachments | Local filesystem, metadata in SQLite |
+| Attachments | Local filesystem, metadata in SQLite (real SHA-256) |
+| File picker | tauri-plugin-dialog (OS file picker) |
+| Hashing | sha2 crate (real SHA-256 of attachment bytes) |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the layering and
 [docs/DECISIONS.md](docs/DECISIONS.md) for why rusqlite was chosen over
@@ -92,19 +101,29 @@ machine never runs them.
 
 ```text
 .
-├── src/                    # React + TypeScript frontend (minimal dev UI)
+├── src/                    # React + TypeScript frontend (M2 app shell)
+│   ├── App.tsx             # shell: sidebar + section routing + theme
+│   ├── styles.css          # CSS variables, light/dark themes
+│   ├── lib/
+│   │   ├── api.ts          # centralised Tauri invoke() wrappers
+│   │   ├── types.ts        # mirrors of the Rust models
+│   │   └── dates.ts        # the one date-formatting strategy (UTC stored, local displayed)
+│   └── components/         # Sidebar, JournalPage, EntryList/Card/Editor/Detail,
+│                           # DevicesPage, FilterBar, TagInput, EmptyState, PlaceholderPage
 ├── src-tauri/
 │   ├── Cargo.toml
 │   ├── tauri.conf.json     # bundle id: com.chashu.techjournal
-│   ├── capabilities/       # Tauri 2 capability sets
+│   ├── capabilities/       # Tauri 2 capability sets (incl. dialog:default)
 │   ├── migrations/
-│   │   └── 0001_initial.sql
+│   │   ├── 0001_initial.sql
+│   │   └── 0002_journal_editor_fields.sql
 │   ├── src/
 │   │   ├── main.rs         # binary entry point
-│   │   ├── lib.rs          # Tauri app wiring
+│   │   ├── lib.rs          # Tauri app wiring (+ dialog plugin)
 │   │   ├── db.rs           # all SQLite access + migrations runner
 │   │   ├── models.rs       # domain structs
 │   │   ├── commands.rs     # Tauri commands (thin wrappers over Db)
+│   │   ├── device_detect.rs # "Register this Mac" detection (macOS/Windows only)
 │   │   ├── paths.rs        # portable data-directory resolution
 │   │   └── seed.rs         # iCloud scenario seed data
 │   └── tests/              # integration tests (real temp-file SQLite)
@@ -115,11 +134,14 @@ machine never runs them.
 └── package.json
 ```
 
-## What is NOT in Milestone 1
+## What is NOT in Milestone 2
 
-- A polished frontend (the UI is a dev harness).
+- Experiments, Configurations, Software, Knowledge, and Settings pages
+  (placeholders in the sidebar; coming in later milestones).
 - Synchronization, a server, or any network feature.
 - Encryption at rest (FileVault is the interim protection; see
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#encryption)).
 - AI integration or automatic activity monitoring (both explicitly out
   of scope, permanently for monitoring).
+- Markdown rendering: entry text renders as plain text with preserved
+  line breaks (see [docs/DECISIONS.md](docs/DECISIONS.md)).
