@@ -450,6 +450,151 @@ pub struct Tag {
     pub updated_at: String,
 }
 
+// ------------------------------------------------------- CommandActivity
+/// One captured interactive terminal command: an observation that
+/// something was executed — not a journal entry, not a change record
+/// (see docs/DECISIONS.md, "Command capture"). Terminal output is
+/// never stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandActivity {
+    pub id: String,
+    /// Resolved device row, if the reporting machine is registered.
+    /// NULL when it is not (yet) — see `device_identifier`.
+    pub device_id: Option<String>,
+    /// Raw hostname the hook reported. Kept even when `device_id` is
+    /// NULL so the origin is still visible and debuggable.
+    pub device_identifier: Option<String>,
+    pub command_text: String,
+    /// When the command finished, UTC ISO-8601.
+    pub occurred_at: String,
+    /// Milliseconds the command ran, when the shell can measure it
+    /// (zsh only — bash/PowerShell hooks see the finish, not the start).
+    pub duration_ms: Option<i64>,
+    pub working_directory: Option<String>,
+    /// "zsh" | "bash" | "powershell" | "cmd".
+    pub shell: String,
+    pub shell_version: Option<String>,
+    /// Process exit code, when the shell reports one.
+    pub exit_code: Option<i64>,
+    /// "success" | "failed" | "unknown". "unknown" means the shell
+    /// could not determine an outcome (e.g. a PowerShell cmdlet,
+    /// which does not set $LASTEXITCODE).
+    pub status: String,
+    /// Groups commands from one shell process; plain text, no FK.
+    pub terminal_session_id: Option<String>,
+    /// Which integration wrote the record, e.g. "zsh-hook/1".
+    pub source: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// The shells a hook can report. "cmd" is listed because the schema
+/// allows it; no CMD integration ships in Phase 1 (it has no hook
+/// mechanism — see docs/DECISIONS.md).
+pub const COMMAND_SHELLS: [&str; 4] = ["zsh", "bash", "powershell", "cmd"];
+
+/// Command outcome statuses.
+pub const COMMAND_STATUSES: [&str; 3] = ["success", "failed", "unknown"];
+
+/// One line of the queue file (`activity-queue/commands.jsonl`), as a
+/// shell hook writes it. Field names are snake_case in JSON, matching
+/// the queue format the hooks produce. `id` is a UUID the hook
+/// generates; the drain rejects a line whose id is not a UUID, so a
+/// duplicate or malformed line can never create a second row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedCommand {
+    pub id: String,
+    pub device_identifier: Option<String>,
+    pub command_text: String,
+    pub occurred_at: String,
+    pub duration_ms: Option<i64>,
+    pub working_directory: Option<String>,
+    pub shell: String,
+    pub shell_version: Option<String>,
+    pub exit_code: Option<i64>,
+    pub status: String,
+    pub terminal_session_id: Option<String>,
+    pub source: String,
+}
+
+/// Optional filters for the Activity list. Every field is optional;
+/// an absent (or empty) field does not filter. `query` is a
+/// case-insensitive substring match on command text and working
+/// directory (LIKE, not FTS — the list is small and the query is
+/// user-typed). Dates are ISO-8601 strings compared against
+/// `occurred_at`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommandFilters {
+    pub device_id: Option<String>,
+    pub shell: Option<String>,
+    pub status: Option<String>,
+    pub query: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub terminal_session_id: Option<String>,
+    /// Max rows returned (default 500). `offset` pages through older rows.
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// Collection preferences, stored in `app_settings` as JSON values.
+/// Opt-in: `enabled` defaults to false, and the hooks check the
+/// state file the app writes from these settings before recording
+/// anything — so disabling/pausing works even while the app is closed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CollectionSettings {
+    pub enabled: bool,
+    pub paused: bool,
+    /// Substring patterns: a command containing any of these is not
+    /// recorded. Matched by the hook, so excluded text never reaches
+    /// the queue file.
+    pub exclude_commands: Vec<String>,
+    /// Directory prefixes: a command run under any of these is not
+    /// recorded.
+    pub exclude_directories: Vec<String>,
+}
+
+/// Result of draining the command queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueDrainReport {
+    /// Lines successfully stored as new rows.
+    pub ingested: i64,
+    /// Lines whose id already existed — skipped, not an error.
+    pub duplicates: i64,
+    /// Lines rejected (malformed JSON, failed validation) — skipped
+    /// and counted, never left to poison the queue.
+    pub invalid: i64,
+    /// Oldest lines dropped because the queue exceeded its cap.
+    pub dropped_overflow: i64,
+    /// Lines still in the file (appended while the drain was running).
+    pub remaining: i64,
+}
+
+/// Status of one shell integration, for the Settings view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShellIntegrationStatus {
+    /// "zsh" | "bash" | "powershell" | "cmd".
+    pub shell: String,
+    /// Human label, e.g. "Zsh (macOS)".
+    pub label: String,
+    /// Whether the integration is installed (script present AND the
+    /// shell's rc/profile sources it).
+    pub installed: bool,
+    /// Version of the installed script, when installed.
+    pub installed_version: Option<String>,
+    /// Version this build of the app ships.
+    pub bundled_version: String,
+    /// Where the integration script lives.
+    pub script_path: String,
+    /// rc/profile files the integration hooks into.
+    pub rc_paths: Vec<String>,
+    /// False when this shell cannot be integrated on this OS
+    /// (PowerShell on non-Windows, CMD everywhere in Phase 1).
+    pub supported: bool,
+    /// Why it is unsupported, when `supported` is false.
+    pub support_note: Option<String>,
+}
+
 // ---------------------------------------------------------- EntryRelationship
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntryRelationship {

@@ -55,6 +55,38 @@ pub fn config_dir() -> PathBuf {
     app_data_dir().join("config")
 }
 
+/// `.../TechJournal/activity-queue/` — the spool directory for the
+/// command-capture queue. Shell hooks append one JSON line per
+/// finished command to `commands.jsonl` here; the app drains it.
+/// The hooks never touch the database directly (see
+/// docs/DECISIONS.md, "Command capture").
+pub fn activity_queue_dir() -> PathBuf {
+    app_data_dir().join("activity-queue")
+}
+
+/// `.../TechJournal/activity-queue/commands.jsonl`
+pub fn command_queue_path() -> PathBuf {
+    activity_queue_dir().join("commands.jsonl")
+}
+
+/// `.../TechJournal/config/shell/` — installed shell-integration
+/// scripts and the collection-state files the hooks read.
+pub fn shell_integration_dir() -> PathBuf {
+    config_dir().join("shell")
+}
+
+/// `.../TechJournal/config/shell/collection-state.sh` — collection
+/// state for the zsh/bash hooks (sourced before each command).
+pub fn collection_state_sh_path() -> PathBuf {
+    shell_integration_dir().join("collection-state.sh")
+}
+
+/// `.../TechJournal/config/shell/collection-state.ps1` — collection
+/// state for the PowerShell hook.
+pub fn collection_state_ps1_path() -> PathBuf {
+    shell_integration_dir().join("collection-state.ps1")
+}
+
 /// Ensure the data-directory tree exists. Called at startup before the
 /// database is opened.
 pub fn ensure_data_dirs() -> std::io::Result<()> {
@@ -63,6 +95,8 @@ pub fn ensure_data_dirs() -> std::io::Result<()> {
         attachments_dir(),
         backups_dir(),
         config_dir(),
+        activity_queue_dir(),
+        shell_integration_dir(),
     ] {
         std::fs::create_dir_all(dir)?;
     }

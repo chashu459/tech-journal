@@ -13,6 +13,7 @@ use crate::models::*;
 use crate::paths;
 #[cfg(debug_assertions)]
 use crate::seed::{seed_icloud_scenario as run_seed_icloud_scenario, SeedReport};
+use crate::shell_integration;
 use serde::Serialize;
 use std::path::PathBuf;
 use tauri::State;
@@ -359,6 +360,139 @@ pub fn add_attachment(
 pub fn list_attachments(db: State<'_, Db>, entry_id: String) -> Result<Vec<Attachment>, String> {
     db.attachments_for_journal_entry(&entry_id)
         .map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------- command capture
+/// Rewrite the hook state files from the current settings, so the
+/// shell hooks see the latest enabled/paused/exclusion state. Called
+/// after every settings change (and on app startup, in `lib::run`).
+fn sync_collection_state_files(settings: &CollectionSettings) -> Result<(), String> {
+    shell_integration::write_collection_state_files(settings, &paths::shell_integration_dir())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_collection_settings(db: State<'_, Db>) -> Result<CollectionSettings, String> {
+    db.get_collection_settings().map_err(|e| e.to_string())
+}
+
+/// Enable or disable collection. Disabling stops the hooks (via the
+/// state file) — it does not delete already-captured commands.
+#[tauri::command]
+pub fn set_collection_enabled(
+    db: State<'_, Db>,
+    enabled: bool,
+) -> Result<CollectionSettings, String> {
+    let settings = db
+        .set_collection_enabled(enabled)
+        .map_err(|e| e.to_string())?;
+    sync_collection_state_files(&settings)?;
+    Ok(settings)
+}
+
+/// Pause or resume collection. Pausing stops the hooks temporarily;
+/// unlike disabling, it is meant to be flipped back on.
+#[tauri::command]
+pub fn set_collection_paused(
+    db: State<'_, Db>,
+    paused: bool,
+) -> Result<CollectionSettings, String> {
+    let settings = db
+        .set_collection_paused(paused)
+        .map_err(|e| e.to_string())?;
+    sync_collection_state_files(&settings)?;
+    Ok(settings)
+}
+
+/// Replace both exclusion lists (substring patterns for commands,
+/// directory prefixes). Validated in the database layer.
+#[tauri::command]
+pub fn set_collection_exclusions(
+    db: State<'_, Db>,
+    exclude_commands: Vec<String>,
+    exclude_directories: Vec<String>,
+) -> Result<CollectionSettings, String> {
+    let settings = db
+        .set_collection_exclusions(&exclude_commands, &exclude_directories)
+        .map_err(|e| e.to_string())?;
+    sync_collection_state_files(&settings)?;
+    Ok(settings)
+}
+
+/// Drain the command queue file into the database. Called on app
+/// start and periodically by the frontend; also backing the Activity
+/// view's refresh.
+#[tauri::command]
+pub fn drain_command_queue(db: State<'_, Db>) -> Result<QueueDrainReport, String> {
+    db.drain_command_queue(&paths::command_queue_path())
+        .map_err(|e| e.to_string())
+}
+
+/// How many commands are waiting in the queue file.
+#[tauri::command]
+pub fn queued_command_count(db: State<'_, Db>) -> Result<i64, String> {
+    db.queued_command_count(&paths::command_queue_path())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_command_activity(
+    db: State<'_, Db>,
+    filters: CommandFilters,
+) -> Result<Vec<CommandActivity>, String> {
+    db.list_command_activity(&filters)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_command_activity(
+    db: State<'_, Db>,
+    id: String,
+) -> Result<Option<CommandActivity>, String> {
+    db.get_command_activity(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_command_activity(db: State<'_, Db>, id: String) -> Result<bool, String> {
+    db.delete_command_activity(&id).map_err(|e| e.to_string())
+}
+
+/// Delete all captured commands. The queue file is untouched — lines
+/// still queued are ingested by the next drain.
+#[tauri::command]
+pub fn clear_command_activity(db: State<'_, Db>) -> Result<i64, String> {
+    db.clear_command_activity().map_err(|e| e.to_string())
+}
+
+fn home_dir_or_err() -> Result<PathBuf, String> {
+    dirs::home_dir().ok_or_else(|| "could not determine the home directory".to_string())
+}
+
+/// Status of every shell integration, for the Settings view.
+#[tauri::command]
+pub fn list_shell_integrations() -> Result<Vec<ShellIntegrationStatus>, String> {
+    let home = home_dir_or_err()?;
+    Ok(shell_integration::list_shell_integrations(
+        &home,
+        &paths::shell_integration_dir(),
+    ))
+}
+
+/// Install (or re-install, updating the script) one integration.
+/// Install does not enable collection — that is a separate setting.
+#[tauri::command]
+pub fn install_shell_integration(shell: String) -> Result<ShellIntegrationStatus, String> {
+    let home = home_dir_or_err()?;
+    shell_integration::install_shell_integration(&shell, &home, &paths::shell_integration_dir())
+}
+
+/// Uninstall one integration: the rc/profile block and the script
+/// are removed; the rest of the user's shell configuration is left
+/// untouched.
+#[tauri::command]
+pub fn uninstall_shell_integration(shell: String) -> Result<ShellIntegrationStatus, String> {
+    let home = home_dir_or_err()?;
+    shell_integration::uninstall_shell_integration(&shell, &home, &paths::shell_integration_dir())
 }
 
 // --------------------------------------------------------------------- seed

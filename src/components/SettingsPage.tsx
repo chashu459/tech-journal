@@ -1,0 +1,466 @@
+import { useEffect, useState } from "react";
+import { api } from "../lib/api";
+import type {
+  CollectionSettings,
+  QueueDrainReport,
+  ShellIntegrationStatus,
+} from "../lib/types";
+
+interface SettingsPageProps {
+  settings: CollectionSettings | null;
+  queuedCount: number;
+  onSettingsChanged: () => void;
+}
+
+function stateLabel(settings: CollectionSettings): string {
+  if (!settings.enabled) return "Off";
+  if (settings.paused) return "Paused";
+  return "Collecting";
+}
+
+/**
+ * Settings — command capture only for now. Collection is opt-in:
+ * nothing is recorded until it is enabled here AND a shell
+ * integration is installed. Pausing/disabling takes effect via the
+ * state file the hooks read, even while the app is closed.
+ */
+export default function SettingsPage({
+  settings,
+  queuedCount,
+  onSettingsChanged,
+}: SettingsPageProps) {
+  const [integrations, setIntegrations] = useState<ShellIntegrationStatus[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busyShell, setBusyShell] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [newCommandPattern, setNewCommandPattern] = useState("");
+  const [newDirectoryPattern, setNewDirectoryPattern] = useState("");
+  const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listShellIntegrations()
+      .then((rows) => {
+        if (!cancelled) setIntegrations(rows);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function refreshIntegrations() {
+    try {
+      setIntegrations(await api.listShellIntegrations());
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function toggleEnabled() {
+    if (!settings) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setCollectionEnabled(!settings.enabled);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function togglePaused() {
+    if (!settings) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setCollectionPaused(!settings.paused);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function install(shell: string) {
+    setBusyShell(shell);
+    setError(null);
+    try {
+      await api.installShellIntegration(shell);
+      await refreshIntegrations();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusyShell(null);
+    }
+  }
+
+  async function uninstall(shell: string) {
+    setBusyShell(shell);
+    setError(null);
+    try {
+      await api.uninstallShellIntegration(shell);
+      await refreshIntegrations();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusyShell(null);
+    }
+  }
+
+  async function saveExclusions(
+    excludeCommands: string[],
+    excludeDirectories: string[],
+  ) {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setCollectionExclusions(excludeCommands, excludeDirectories);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function addPattern(kind: "command" | "directory") {
+    if (!settings) return;
+    const value =
+      kind === "command" ? newCommandPattern.trim() : newDirectoryPattern.trim();
+    if (!value) return;
+    if (kind === "command") {
+      if (settings.exclude_commands.includes(value)) return;
+      saveExclusions([...settings.exclude_commands, value], settings.exclude_directories);
+      setNewCommandPattern("");
+    } else {
+      if (settings.exclude_directories.includes(value)) return;
+      saveExclusions(settings.exclude_commands, [...settings.exclude_directories, value]);
+      setNewDirectoryPattern("");
+    }
+  }
+
+  function removePattern(kind: "command" | "directory", value: string) {
+    if (!settings) return;
+    if (kind === "command") {
+      saveExclusions(
+        settings.exclude_commands.filter((p) => p !== value),
+        settings.exclude_directories,
+      );
+    } else {
+      saveExclusions(
+        settings.exclude_commands,
+        settings.exclude_directories.filter((p) => p !== value),
+      );
+    }
+  }
+
+  async function drainNow() {
+    setBusy(true);
+    setError(null);
+    try {
+      setDrainInfo(await api.drainCommandQueue());
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clearAll() {
+    if (
+      !window.confirm(
+        "Delete all captured commands? This cannot be undone. Commands still waiting in the queue file will be ingested by the next drain.",
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await api.clearCommandActivity();
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!settings) return <p className="status-line">Loading settings…</p>;
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2>Settings</h2>
+          <p>Command capture and app preferences.</p>
+        </div>
+      </div>
+
+      {error && (
+        <div className="error-box">
+          <p>{error}</p>
+          <button type="button" className="btn" onClick={() => setError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <section className="settings-section">
+        <h3>Command capture — {stateLabel(settings)}</h3>
+        <p>
+          When enabled, finished commands from your interactive terminal sessions are
+          recorded locally. Nothing is sent anywhere, and terminal output is never
+          collected.
+        </p>
+        <div className="btn-row">
+          <button
+            type="button"
+            className={`btn ${settings.enabled ? "" : "btn-primary"}`}
+            onClick={toggleEnabled}
+            disabled={busy}
+          >
+            {settings.enabled ? "Disable collection" : "Enable collection"}
+          </button>
+          {settings.enabled && (
+            <button type="button" className="btn" onClick={togglePaused} disabled={busy}>
+              {settings.paused ? "Resume collection" : "Pause collection"}
+            </button>
+          )}
+        </div>
+        {settings.paused && (
+          <p className="field-hint">
+            Collection is paused — the shell hooks are recording nothing until you resume.
+          </p>
+        )}
+      </section>
+
+      <section className="settings-section">
+        <h3>Shell integrations</h3>
+        <p>
+          An integration is a small hook in your shell configuration. Installing one
+          appends a marked block to the shell&apos;s startup file and never touches the
+          rest of it; removing one takes the block back out.
+        </p>
+        <ul className="integration-list">
+          {integrations.map((it) => (
+            <li key={it.shell} className="integration-row">
+              <div>
+                <strong>{it.label}</strong>
+                <span className="meta-row">
+                  {it.installed ? (
+                    <span className="chip chip-accent">Installed</span>
+                  ) : (
+                    <span className="chip">Not installed</span>
+                  )}
+                  {it.installed && it.installed_version !== it.bundled_version && (
+                    <span className="chip">Update available (v{it.bundled_version})</span>
+                  )}
+                  {it.installed && it.installed_version === it.bundled_version && (
+                    <span>v{it.installed_version}</span>
+                  )}
+                </span>
+                {!it.supported && it.support_note && (
+                  <p className="field-hint">{it.support_note}</p>
+                )}
+                {it.supported && (
+                  <p className="field-hint">
+                    Script: {it.script_path}
+                    <br />
+                    Hooks into: {it.rc_paths.join(", ")}
+                  </p>
+                )}
+              </div>
+              {it.supported && (
+                <span className="btn-row">
+                  {it.installed ? (
+                    <>
+                      {it.installed_version !== it.bundled_version && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => install(it.shell)}
+                          disabled={busyShell === it.shell}
+                        >
+                          Update
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={() => uninstall(it.shell)}
+                        disabled={busyShell === it.shell}
+                      >
+                        Remove
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => install(it.shell)}
+                      disabled={busyShell === it.shell}
+                    >
+                      Install
+                    </button>
+                  )}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section className="settings-section">
+        <h3>Exclusions</h3>
+        <p>
+          Commands containing one of these patterns, or run under one of these
+          directories, are never recorded — the hook skips them before anything is
+          written. Patterns are plain substrings, not regular expressions.
+        </p>
+        <div className="form-row">
+          <label htmlFor="exclude-command">Command contains</label>
+          <div className="tag-input-row">
+            <input
+              id="exclude-command"
+              type="text"
+              value={newCommandPattern}
+              onChange={(e) => setNewCommandPattern(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addPattern("command");
+                }
+              }}
+              placeholder="e.g. SECRET"
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={() => addPattern("command")}
+              disabled={busy || !newCommandPattern.trim()}
+            >
+              Add
+            </button>
+          </div>
+        </div>
+        <div className="exclusion-list">
+          {settings.exclude_commands.map((p) => (
+            <span key={p} className="tag-pill">
+              {p}
+              <button
+                type="button"
+                onClick={() => removePattern("command", p)}
+                aria-label={`Remove exclusion ${p}`}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          {settings.exclude_commands.length === 0 && (
+            <span className="field-hint">No command exclusions.</span>
+          )}
+        </div>
+        <div className="form-row">
+          <label htmlFor="exclude-directory">Directory prefix</label>
+          <div className="tag-input-row">
+            <input
+              id="exclude-directory"
+              type="text"
+              value={newDirectoryPattern}
+              onChange={(e) => setNewDirectoryPattern(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addPattern("directory");
+                }
+              }}
+              placeholder="e.g. /Users/you/secret-project"
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={() => addPattern("directory")}
+              disabled={busy || !newDirectoryPattern.trim()}
+            >
+              Add
+            </button>
+          </div>
+        </div>
+        <div className="exclusion-list">
+          {settings.exclude_directories.map((p) => (
+            <span key={p} className="tag-pill">
+              {p}
+              <button
+                type="button"
+                onClick={() => removePattern("directory", p)}
+                aria-label={`Remove exclusion ${p}`}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          {settings.exclude_directories.length === 0 && (
+            <span className="field-hint">No directory exclusions.</span>
+          )}
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <h3>Privacy — what is and isn&apos;t collected</h3>
+        <p>
+          Collected per command: the command text, when it finished, the working
+          directory, the shell and its version, the exit code and outcome, and the
+          device. Not collected: terminal output, keystrokes, clipboard contents, or
+          screen contents.
+        </p>
+        <p>
+          Sensitive-command handling is best-effort, not a guarantee: the hooks skip
+          a small list of credential-entry utilities (for example{" "}
+          <code>aws configure</code>, <code>gh auth</code>, <code>npm login</code>),
+          and a command typed with a leading space is never recorded. A secret typed
+          as part of any other command is stored like any other command text — use
+          exclusions above, pause collection, or delete the record afterwards.
+        </p>
+      </section>
+
+      <section className="settings-section">
+        <h3>Queue</h3>
+        <p>
+          Shell hooks append finished commands to a local queue file; the app drains
+          it into the database. The queue also holds commands from while the app was
+          closed.
+        </p>
+        <p className="status-line">
+          {queuedCount} {queuedCount === 1 ? "command" : "commands"} waiting in the
+          queue.
+        </p>
+        {drainInfo && (
+          <p className="status-line">
+            Last drain: {drainInfo.ingested} new
+            {drainInfo.invalid > 0 && `, ${drainInfo.invalid} invalid lines skipped`}
+            {drainInfo.dropped_overflow > 0 &&
+              `, ${drainInfo.dropped_overflow} dropped (queue was over its cap)`}
+            {drainInfo.remaining > 0 && `, ${drainInfo.remaining} still queued`}.
+          </p>
+        )}
+        <div className="btn-row">
+          <button type="button" className="btn" onClick={drainNow} disabled={busy}>
+            Drain now
+          </button>
+          <button type="button" className="btn btn-danger" onClick={clearAll} disabled={busy}>
+            Delete all captured commands
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}

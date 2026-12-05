@@ -248,6 +248,99 @@ export function entryTypeLabel(id: string): string {
   return ENTRY_TYPE_LABELS[id] ?? id;
 }
 
+/**
+ * One captured interactive terminal command: an observation that
+ * something was executed — not a journal entry, not a change record.
+ * Terminal output is never stored.
+ */
+export interface CommandActivity {
+  id: string;
+  /** Resolved device row, if the reporting machine is registered. */
+  device_id: string | null;
+  /** Raw hostname the hook reported. */
+  device_identifier: string | null;
+  command_text: string;
+  /** When the command finished, UTC ISO-8601. */
+  occurred_at: string;
+  /** Milliseconds the command ran, when the shell can measure it (zsh only). */
+  duration_ms: number | null;
+  working_directory: string | null;
+  /** "zsh" | "bash" | "powershell" | "cmd". */
+  shell: string;
+  shell_version: string | null;
+  /** Process exit code, when the shell reports one. */
+  exit_code: number | null;
+  /** "success" | "failed" | "unknown". */
+  status: string;
+  /** Groups commands from one shell process; plain text, no FK. */
+  terminal_session_id: string | null;
+  /** Which integration wrote the record, e.g. "zsh-hook/1". */
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CommandFilters {
+  device_id?: string | null;
+  shell?: string | null;
+  status?: string | null;
+  query?: string | null;
+  date_from?: string | null;
+  date_to?: string | null;
+  terminal_session_id?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+}
+
+/** Collection preferences (stored in app_settings). Opt-in: disabled by default. */
+export interface CollectionSettings {
+  enabled: boolean;
+  paused: boolean;
+  /** Substring patterns: a command containing any of these is not recorded. */
+  exclude_commands: string[];
+  /** Directory prefixes: a command run under any of these is not recorded. */
+  exclude_directories: string[];
+}
+
+export interface QueueDrainReport {
+  ingested: number;
+  duplicates: number;
+  invalid: number;
+  dropped_overflow: number;
+  remaining: number;
+}
+
+export interface ShellIntegrationStatus {
+  /** "zsh" | "bash" | "powershell" | "cmd". */
+  shell: string;
+  label: string;
+  installed: boolean;
+  installed_version: string | null;
+  bundled_version: string;
+  script_path: string;
+  rc_paths: string[];
+  supported: boolean;
+  support_note: string | null;
+}
+
+/** Shells with an integration (stable ids; labels are frontend-only). */
+export const COMMAND_SHELLS: { id: string; label: string }[] = [
+  { id: "zsh", label: "Zsh" },
+  { id: "bash", label: "Bash" },
+  { id: "powershell", label: "PowerShell" },
+  { id: "cmd", label: "Command Prompt" },
+];
+
+export const COMMAND_STATUS_LABELS: Record<string, string> = {
+  success: "Success",
+  failed: "Failed",
+  unknown: "Unknown",
+};
+
+export function commandStatusLabel(status: string): string {
+  return COMMAND_STATUS_LABELS[status] ?? status;
+}
+
 /** The four session lifecycle statuses (stable ids; labels are frontend-only). */
 export const SESSION_STATUSES: { id: string; label: string }[] = [
   { id: "in_progress", label: "In progress" },

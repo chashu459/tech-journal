@@ -10,6 +10,7 @@ pub mod db;
 pub mod device_detect;
 pub mod models;
 pub mod paths;
+pub mod shell_integration;
 // Debug-only: the seed scenario (and its Tauri command) must not ship
 // in release builds. Integration tests run in debug, so they still
 // see this module; `cargo test --release` would not compile the seed
@@ -38,6 +39,23 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+    // Sync the hook state files from the stored collection settings,
+    // so the shell integrations see the latest enabled/paused state
+    // even if settings changed while the app was closed. A failure
+    // here is not fatal: the hooks fail closed (no state file means
+    // no capture), and the files are rewritten on the next settings
+    // change.
+    match db.get_collection_settings() {
+        Ok(settings) => {
+            if let Err(e) = shell_integration::write_collection_state_files(
+                &settings,
+                &paths::shell_integration_dir(),
+            ) {
+                eprintln!("techjournal: could not write collection state files: {e}");
+            }
+        }
+        Err(e) => eprintln!("techjournal: could not read collection settings: {e}"),
+    }
     // The command list is written out twice, once per build profile:
     // `generate_handler!` takes a literal list, so the debug-only seed
     // command cannot be conditionally included in a single list. The
@@ -83,6 +101,19 @@ pub fn run() {
             commands::pick_attachment_file,
             commands::add_attachment,
             commands::list_attachments,
+            commands::get_collection_settings,
+            commands::set_collection_enabled,
+            commands::set_collection_paused,
+            commands::set_collection_exclusions,
+            commands::drain_command_queue,
+            commands::queued_command_count,
+            commands::list_command_activity,
+            commands::get_command_activity,
+            commands::delete_command_activity,
+            commands::clear_command_activity,
+            commands::list_shell_integrations,
+            commands::install_shell_integration,
+            commands::uninstall_shell_integration,
             commands::seed_icloud_scenario,
         ])
         .run(tauri::generate_context!())
@@ -126,6 +157,19 @@ pub fn run() {
             commands::pick_attachment_file,
             commands::add_attachment,
             commands::list_attachments,
+            commands::get_collection_settings,
+            commands::set_collection_enabled,
+            commands::set_collection_paused,
+            commands::set_collection_exclusions,
+            commands::drain_command_queue,
+            commands::queued_command_count,
+            commands::list_command_activity,
+            commands::get_command_activity,
+            commands::delete_command_activity,
+            commands::clear_command_activity,
+            commands::list_shell_integrations,
+            commands::install_shell_integration,
+            commands::uninstall_shell_integration,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

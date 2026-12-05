@@ -6,13 +6,21 @@ changed it, how you did it, what didn't work, and how to undo it — plus
 the software you've discovered and the technical knowledge you've picked
 up along the way.
 
-**Milestone 2** (this repo state): the Journal interface — a real app
-shell (sidebar navigation, Journal + Devices working, the other sections
-as clearly-marked placeholders), a journal editor with tags, experiment
-sessions, commands, file paths and attachments, filtered/searchable
-chronological journal list, entry detail view, device management with
-"Register this Mac", and migration 0002. No sync, no AI, no monitoring,
-no server.
+**Terminal Command Capture** (this repo state): opt-in capture of
+finished interactive terminal commands (zsh, bash, PowerShell;
+CMD unsupported) via shell hooks that spool JSON lines to a queue
+file the app drains — Activity list with filters and detail view,
+Settings for enable/pause, shell-integration install/remove, and
+exclusions, migration 0005. See `docs/COMMAND_CAPTURE.md`. No sync,
+no AI, no server, and no other monitoring: filesystem, registry,
+service, and system monitoring are still out of scope.
+
+Milestone 2 delivered the Journal interface — a real app shell
+(sidebar navigation, Journal + Devices working, the other sections
+as clearly-marked placeholders), a journal editor with tags,
+experiment sessions, commands, file paths and attachments,
+filtered/searchable chronological journal list, entry detail view,
+device management with "Register this Mac", and migration 0002.
 
 Milestone 1 delivered the project skeleton, SQLite data model, Rust
 backend with Tauri commands, tests, seed data, and docs.
@@ -22,10 +30,14 @@ backend with Tauri commands, tests, seed data, and docs.
 - **Local-first.** Works completely offline. No server, no network, no
   external service is required — or used.
 - **Privacy-first.** No telemetry, no background monitoring, no data
-  transmission. Nothing is collected automatically; every record is
-  entered or imported by you.
-- **Manual documentation.** The app never watches your shell history,
-  keystrokes, clipboard, filesystem, registry, or system configuration.
+  transmission. Nothing is collected automatically except terminal
+  commands, and only when you explicitly enable command capture —
+  every other record is entered or imported by you.
+- **Manual documentation, with one opt-in exception.** The app never
+  watches your keystrokes, clipboard, filesystem, registry, or
+  system configuration. Terminal command capture is the single
+  exception: opt-in, pausable, and limited to finished commands
+  (never output). See `docs/COMMAND_CAPTURE.md`.
 - **Durable identity.** Domain records use UUIDs, not integer IDs, so
   records keep their identity across devices and a future sync.
 - **Historical integrity.** History is preserved, not overwritten:

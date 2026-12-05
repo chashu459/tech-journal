@@ -36,13 +36,14 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_journal_editor_fields.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_recovery_instructions.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_session_outcome.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_command_activity.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -403,6 +404,266 @@ fn row_relationship(row: &Row) -> rusqlite::Result<EntryRelationship> {
     })
 }
 
+// ------------------------------------------------- command activity
+// Terminal command capture (Phase 1). The hooks never write to this
+// database: they append JSON lines to the queue file and
+// [`Db::drain_command_queue`] ingests them. See docs/DECISIONS.md,
+// "Command capture". The `&self` methods live in `impl Db` below;
+// these are the module-level pieces they use.
+
+/// Max lines the queue file may hold. The drain drops the oldest
+/// lines past this cap and reports how many it dropped, so a runaway
+/// queue cannot grow without bound — and the loss is visible, not
+/// silent.
+pub const MAX_QUEUE_LINES: usize = 5000;
+
+/// Max command text the drain accepts, in characters. A single
+/// command should never be megabytes; longer lines are rejected and
+/// counted as invalid rather than stored.
+pub const MAX_COMMAND_TEXT_CHARS: usize = 8000;
+
+/// Max exclusion patterns of each kind. A cap keeps the state file
+/// the hooks source on every command small.
+pub const MAX_EXCLUSION_PATTERNS: usize = 100;
+
+const SETTING_COLLECTION_ENABLED: &str = "collection.enabled";
+const SETTING_COLLECTION_PAUSED: &str = "collection.paused";
+const SETTING_EXCLUDE_COMMANDS: &str = "collection.exclude_commands";
+const SETTING_EXCLUDE_DIRECTORIES: &str = "collection.exclude_directories";
+
+/// SELECT list for command activity. Every query that maps through
+/// [`row_command_activity`] MUST use this exact list, in this order.
+const COMMAND_ACTIVITY_COLUMNS: &str = "id, device_id, device_identifier, command_text, \
+    occurred_at, duration_ms, working_directory, shell, shell_version, exit_code, status, \
+    terminal_session_id, source, created_at, updated_at";
+
+fn row_command_activity(row: &Row) -> rusqlite::Result<CommandActivity> {
+    Ok(CommandActivity {
+        id: row.get(0)?,
+        device_id: row.get(1)?,
+        device_identifier: row.get(2)?,
+        command_text: row.get(3)?,
+        occurred_at: row.get(4)?,
+        duration_ms: row.get(5)?,
+        working_directory: row.get(6)?,
+        shell: row.get(7)?,
+        shell_version: row.get(8)?,
+        exit_code: row.get(9)?,
+        status: row.get(10)?,
+        terminal_session_id: row.get(11)?,
+        source: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+    })
+}
+
+/// Validate one queued command before it is stored. Pure (no
+/// database access), so the drain can reject a bad line without
+/// touching the database. Returns a human-readable error.
+pub fn validate_queued_command(q: &QueuedCommand) -> Result<()> {
+    if uuid::Uuid::parse_str(&q.id).is_err() {
+        return Err(DbError::InvalidInput(format!(
+            "invalid command id '{}': not a UUID",
+            q.id
+        )));
+    }
+    if q.command_text.trim().is_empty() {
+        return Err(DbError::InvalidInput(
+            "command_text must not be empty".to_string(),
+        ));
+    }
+    if q.command_text.chars().count() > MAX_COMMAND_TEXT_CHARS {
+        return Err(DbError::InvalidInput(format!(
+            "command_text exceeds {MAX_COMMAND_TEXT_CHARS} characters"
+        )));
+    }
+    if !COMMAND_SHELLS.contains(&q.shell.as_str()) {
+        return Err(DbError::InvalidInput(format!(
+            "invalid shell '{}'; expected one of: {}",
+            q.shell,
+            COMMAND_SHELLS.join(", ")
+        )));
+    }
+    if !COMMAND_STATUSES.contains(&q.status.as_str()) {
+        return Err(DbError::InvalidInput(format!(
+            "invalid status '{}'; expected one of: {}",
+            q.status,
+            COMMAND_STATUSES.join(", ")
+        )));
+    }
+    if q.source.trim().is_empty() {
+        return Err(DbError::InvalidInput(
+            "source must not be empty".to_string(),
+        ));
+    }
+    if chrono::DateTime::parse_from_rfc3339(&q.occurred_at).is_err() {
+        return Err(DbError::InvalidInput(format!(
+            "invalid occurred_at '{}': expected ISO-8601 UTC",
+            q.occurred_at
+        )));
+    }
+    if let Some(ms) = q.duration_ms {
+        if ms < 0 {
+            return Err(DbError::InvalidInput(
+                "duration_ms must not be negative".to_string(),
+            ));
+        }
+    }
+    // A failed command cannot have exit code 0; anything else is
+    // left to the hook (an unknown status with an exit code is fine
+    // — the hook reports what the shell gave it).
+    if q.status == "failed" && q.exit_code == Some(0) {
+        return Err(DbError::InvalidInput(
+            "a failed command cannot have exit code 0".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate exclusion patterns: non-empty, bounded length and count.
+/// Patterns are substring matches (commands) and prefixes
+/// (directories) — not regexes — so there is nothing to compile and
+/// no pattern can break matching.
+pub fn validate_exclusion_patterns(patterns: &[String]) -> Result<()> {
+    if patterns.len() > MAX_EXCLUSION_PATTERNS {
+        return Err(DbError::InvalidInput(format!(
+            "at most {MAX_EXCLUSION_PATTERNS} exclusion patterns"
+        )));
+    }
+    for p in patterns {
+        if p.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "exclusion patterns must not be empty".to_string(),
+            ));
+        }
+        if p.chars().count() > 500 {
+            return Err(DbError::InvalidInput(
+                "exclusion patterns must be at most 500 characters".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now_utc()],
+    )?;
+    Ok(())
+}
+
+fn setting_bool(conn: &Connection, key: &str, default: bool) -> Result<bool> {
+    match get_setting(conn, key)? {
+        None => Ok(default),
+        Some(v) => serde_json::from_str(&v)
+            .map_err(|_| DbError::InvalidInput(format!("stored setting '{key}' is not a boolean"))),
+    }
+}
+
+fn setting_string_list(conn: &Connection, key: &str) -> Result<Vec<String>> {
+    match get_setting(conn, key)? {
+        None => Ok(Vec::new()),
+        Some(v) => serde_json::from_str(&v).map_err(|_| {
+            DbError::InvalidInput(format!("stored setting '{key}' is not a string list"))
+        }),
+    }
+}
+
+fn store_collection_settings(conn: &Connection, settings: &CollectionSettings) -> Result<()> {
+    set_setting(
+        conn,
+        SETTING_COLLECTION_ENABLED,
+        &serde_json::to_string(&settings.enabled)?,
+    )?;
+    set_setting(
+        conn,
+        SETTING_COLLECTION_PAUSED,
+        &serde_json::to_string(&settings.paused)?,
+    )?;
+    set_setting(
+        conn,
+        SETTING_EXCLUDE_COMMANDS,
+        &serde_json::to_string(&settings.exclude_commands)?,
+    )?;
+    set_setting(
+        conn,
+        SETTING_EXCLUDE_DIRECTORIES,
+        &serde_json::to_string(&settings.exclude_directories)?,
+    )?;
+    Ok(())
+}
+
+/// What storing one queued command produced. A duplicate id is not
+/// an error: the same line can be drained twice (e.g. after a crash
+/// between insert and truncation), and it must not create a second
+/// row.
+enum IngestOutcome {
+    Inserted,
+    Duplicate,
+}
+
+/// Store one validated queued command. Resolves
+/// `device_identifier` to a device row when one is registered under
+/// that identifier; otherwise the command is stored with a NULL
+/// `device_id` and its raw identifier kept. Must be called with the
+/// line already validated — `INSERT OR IGNORE` would otherwise
+/// swallow CHECK failures as well as PK conflicts, so validation
+/// happens in [`validate_queued_command`] first.
+fn ingest_queued_command_conn(conn: &Connection, q: &QueuedCommand) -> Result<IngestOutcome> {
+    let device_id: Option<String> = match &q.device_identifier {
+        Some(identifier) => conn
+            .query_row(
+                "SELECT id FROM devices WHERE device_identifier = ?1",
+                params![identifier],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let now = now_utc();
+    let rows = conn.execute(
+        "INSERT OR IGNORE INTO command_activity
+            (id, device_id, device_identifier, command_text, occurred_at, duration_ms,
+             working_directory, shell, shell_version, exit_code, status,
+             terminal_session_id, source, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            q.id,
+            device_id,
+            q.device_identifier,
+            q.command_text,
+            q.occurred_at,
+            q.duration_ms,
+            q.working_directory,
+            q.shell,
+            q.shell_version,
+            q.exit_code,
+            q.status,
+            q.terminal_session_id,
+            q.source,
+            now,
+            now,
+        ],
+    )?;
+    Ok(if rows == 1 {
+        IngestOutcome::Inserted
+    } else {
+        IngestOutcome::Duplicate
+    })
+}
+
 // ------------------------------------------------------------------ Db struct
 pub struct Db {
     conn: Mutex<Connection>,
@@ -455,6 +716,7 @@ impl Db {
             (2, MIGRATION_0002),
             (3, MIGRATION_0003),
             (4, MIGRATION_0004),
+            (5, MIGRATION_0005),
         ];
         for (version, sql) in migrations {
             if applied.contains(version) {
@@ -1744,6 +2006,285 @@ impl Db {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    // ------------------------------------------------- command activity
+    // Terminal command capture (Phase 1). The hooks never write to
+    // this database: they append JSON lines to the queue file and
+    // [`Db::drain_command_queue`] ingests them. See
+    // docs/DECISIONS.md, "Command capture".
+
+    /// Current collection preferences (defaults when nothing is
+    /// stored: disabled, not paused, no exclusions).
+    pub fn get_collection_settings(&self) -> Result<CollectionSettings> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(CollectionSettings {
+            enabled: setting_bool(&conn, SETTING_COLLECTION_ENABLED, false)?,
+            paused: setting_bool(&conn, SETTING_COLLECTION_PAUSED, false)?,
+            exclude_commands: setting_string_list(&conn, SETTING_EXCLUDE_COMMANDS)?,
+            exclude_directories: setting_string_list(&conn, SETTING_EXCLUDE_DIRECTORIES)?,
+        })
+    }
+
+    /// Enable or disable collection. Returns the updated settings.
+    /// The caller (a Tauri command) rewrites the hook state files
+    /// afterwards; the database alone does not stop the hooks.
+    pub fn set_collection_enabled(&self, enabled: bool) -> Result<CollectionSettings> {
+        let mut settings = self.get_collection_settings()?;
+        settings.enabled = enabled;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        store_collection_settings(&conn, &settings)?;
+        Ok(settings)
+    }
+
+    /// Pause or resume collection. Returns the updated settings.
+    pub fn set_collection_paused(&self, paused: bool) -> Result<CollectionSettings> {
+        let mut settings = self.get_collection_settings()?;
+        settings.paused = paused;
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        store_collection_settings(&conn, &settings)?;
+        Ok(settings)
+    }
+
+    /// Replace both exclusion lists. Returns the updated settings.
+    pub fn set_collection_exclusions(
+        &self,
+        exclude_commands: &[String],
+        exclude_directories: &[String],
+    ) -> Result<CollectionSettings> {
+        validate_exclusion_patterns(exclude_commands)?;
+        validate_exclusion_patterns(exclude_directories)?;
+        let mut settings = self.get_collection_settings()?;
+        settings.exclude_commands = exclude_commands.to_vec();
+        settings.exclude_directories = exclude_directories.to_vec();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        store_collection_settings(&conn, &settings)?;
+        Ok(settings)
+    }
+
+    /// Drain the command queue file into the database.
+    ///
+    /// Only complete lines are consumed: the snapshot is cut at its
+    /// last newline, so a line a hook is still appending stays in the
+    /// file for the next drain instead of being read torn. After the
+    /// batch is stored, the consumed prefix is removed while any
+    /// bytes appended during the drain are preserved. A missing queue
+    /// file is an empty drain, not an error.
+    ///
+    /// Invalid lines (malformed JSON, failed validation) are counted
+    /// and skipped — they are consumed, never left to poison the
+    /// queue. Duplicate ids are counted and skipped. Lines past the
+    /// cap are dropped oldest-first and counted as overflow.
+    /// Ingestion does not depend on collection being enabled: lines
+    /// in the queue were captured while it was, and the hooks are the
+    /// ones that stop writing when disabled or paused.
+    pub fn drain_command_queue(&self, queue_path: &Path) -> Result<QueueDrainReport> {
+        let bytes = match std::fs::read(queue_path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(QueueDrainReport {
+                    ingested: 0,
+                    duplicates: 0,
+                    invalid: 0,
+                    dropped_overflow: 0,
+                    remaining: 0,
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        // Consume only up to the last newline: a final partial line is
+        // a hook mid-append and stays for the next drain.
+        let consumed_len = match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(i) => i + 1,
+            None => 0,
+        };
+        if consumed_len == 0 {
+            return Ok(QueueDrainReport {
+                ingested: 0,
+                duplicates: 0,
+                invalid: 0,
+                dropped_overflow: 0,
+                remaining: 0,
+            });
+        }
+        let text = String::from_utf8_lossy(&bytes[..consumed_len]);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let total = lines.len() as i64;
+        let (kept, dropped_overflow) = if total > MAX_QUEUE_LINES as i64 {
+            (
+                &lines[(total as usize - MAX_QUEUE_LINES)..],
+                total - MAX_QUEUE_LINES as i64,
+            )
+        } else {
+            (&lines[..], 0)
+        };
+        let (ingested, duplicates, invalid) = self.in_transaction(|tx| {
+            let mut ingested = 0i64;
+            let mut duplicates = 0i64;
+            let mut invalid = 0i64;
+            for line in kept {
+                let parsed: std::result::Result<QueuedCommand, _> = serde_json::from_str(line);
+                match parsed {
+                    Err(_) => invalid += 1,
+                    Ok(q) => match validate_queued_command(&q) {
+                        Err(_) => invalid += 1,
+                        Ok(()) => match ingest_queued_command_conn(tx, &q)? {
+                            IngestOutcome::Inserted => ingested += 1,
+                            IngestOutcome::Duplicate => duplicates += 1,
+                        },
+                    },
+                }
+            }
+            Ok((ingested, duplicates, invalid))
+        })?;
+        // Remove the consumed prefix, preserving anything appended
+        // while the drain was running.
+        let rest = std::fs::read(queue_path).unwrap_or_default();
+        if rest.len() <= consumed_len {
+            std::fs::write(queue_path, b"")?;
+        } else {
+            std::fs::write(queue_path, &rest[consumed_len..])?;
+        }
+        let remaining = match std::fs::read(queue_path) {
+            Ok(b) => String::from_utf8_lossy(&b)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count() as i64,
+            Err(_) => 0,
+        };
+        Ok(QueueDrainReport {
+            ingested,
+            duplicates,
+            invalid,
+            dropped_overflow,
+            remaining,
+        })
+    }
+
+    /// Chronological Activity list, newest first. All filters are
+    /// optional; `query` is a case-insensitive substring match on
+    /// command text and working directory. `limit` defaults to 500
+    /// and is clamped to 1..=1000; `offset` defaults to 0.
+    pub fn list_command_activity(&self, filters: &CommandFilters) -> Result<Vec<CommandActivity>> {
+        let mut conditions: Vec<String> = Vec::new();
+        let mut values: Vec<String> = Vec::new();
+        if let Some(device_id) = &filters.device_id {
+            if !device_id.is_empty() {
+                conditions.push("device_id = ?".to_string());
+                values.push(device_id.clone());
+            }
+        }
+        if let Some(shell) = &filters.shell {
+            if !shell.is_empty() {
+                conditions.push("shell = ?".to_string());
+                values.push(shell.clone());
+            }
+        }
+        if let Some(status) = &filters.status {
+            if !status.is_empty() {
+                conditions.push("status = ?".to_string());
+                values.push(status.clone());
+            }
+        }
+        if let Some(session) = &filters.terminal_session_id {
+            if !session.is_empty() {
+                conditions.push("terminal_session_id = ?".to_string());
+                values.push(session.clone());
+            }
+        }
+        if let Some(from) = &filters.date_from {
+            if !from.is_empty() {
+                conditions.push("occurred_at >= ?".to_string());
+                values.push(from.clone());
+            }
+        }
+        if let Some(to) = &filters.date_to {
+            if !to.is_empty() {
+                conditions.push("occurred_at <= ?".to_string());
+                values.push(to.clone());
+            }
+        }
+        if let Some(query) = &filters.query {
+            if !query.trim().is_empty() {
+                conditions.push(
+                    "(command_text LIKE ? ESCAPE '\\' OR working_directory LIKE ? ESCAPE '\\')"
+                        .to_string(),
+                );
+                // Escape LIKE wildcards first (backslash, then %
+                // and _) so user input can only match literally.
+                let escaped = query
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("%{escaped}%");
+                values.push(pattern.clone());
+                values.push(pattern);
+            }
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conditions.join(" AND "))
+        };
+        let limit = filters.limit.unwrap_or(500).clamp(1, 1000);
+        let offset = filters.offset.unwrap_or(0).max(0);
+        let sql = format!(
+            "SELECT {COMMAND_ACTIVITY_COLUMNS} FROM command_activity
+             {where_clause} ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?"
+        );
+        values.push(limit.to_string());
+        values.push(offset.to_string());
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(values.iter()),
+            row_command_activity,
+        )?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
+    }
+
+    pub fn get_command_activity(&self, id: &str) -> Result<Option<CommandActivity>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn
+            .query_row(
+                &format!("SELECT {COMMAND_ACTIVITY_COLUMNS} FROM command_activity WHERE id = ?1"),
+                params![id],
+                row_command_activity,
+            )
+            .optional()?)
+    }
+
+    /// Delete one captured command. Returns false when the id does
+    /// not exist.
+    pub fn delete_command_activity(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let rows = conn.execute("DELETE FROM command_activity WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    /// Delete all captured commands. Returns how many rows were
+    /// removed. The queue file is untouched — lines still queued are
+    /// ingested by the next drain.
+    pub fn clear_command_activity(&self) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM command_activity", [], |r| r.get(0))?;
+        conn.execute("DELETE FROM command_activity", [])?;
+        Ok(count)
+    }
+
+    /// How many commands are waiting in the queue file (complete
+    /// lines). A missing file counts as zero.
+    pub fn queued_command_count(&self, queue_path: &Path) -> Result<i64> {
+        match std::fs::read(queue_path) {
+            Ok(b) => Ok(String::from_utf8_lossy(&b)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .count() as i64),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

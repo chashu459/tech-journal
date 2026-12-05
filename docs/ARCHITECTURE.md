@@ -13,6 +13,10 @@ Db (src-tauri/src/db.rs) — all SQLite access, migrations, transactions
       │
       ▼
 SQLite file (rusqlite, bundled) + filesystem attachments (paths.rs)
+
+Shell hooks (src-tauri/shell/*.zsh|*.bash|*.ps1) — NOT part of the
+invoke path: they append JSON lines to activity-queue/commands.jsonl,
+and Db::drain_command_queue ingests them. See docs/COMMAND_CAPTURE.md.
 ```
 
 Rules:
@@ -53,7 +57,17 @@ src/
     FilterBar.tsx    # device / type / status / tag / date-range filters
     TagInput.tsx     # free-form tags, Enter/comma to add
     EmptyState.tsx / PlaceholderPage.tsx
+    ActivityPage.tsx # captured commands: filters, list, drain status, clear-all
+    CommandDetail.tsx # one command: full metadata, delete
+    SettingsPage.tsx # collection on/off/pause, integrations, exclusions, queue
 ```
+
+`App` also owns the collection settings (for the sidebar's collecting
+dot) and drains the command queue on launch and every 30s while open,
+so commands captured while the app was closed appear without a manual
+refresh. A failed drain is silent there — the Activity view's Refresh
+button surfaces errors, and the queue file keeps the lines for the
+next attempt.
 
 Rules:
 
@@ -234,9 +248,17 @@ notes; also left out of FTS, same reasoning).
 Migration 0004 (`0004_session_outcome.sql`) adds `outcome` to
 `experiment_sessions` and two indexes: `(status, updated_at)` for the
 list order, and `(session_id, occurred_at, created_at)` for the
-timeline sort. `CURRENT_SCHEMA_VERSION` is 4; tests migrate hand-built 0001, 0002,
-and 0003 databases to 4 and verify old rows and their FTS index
-survive.
+timeline sort.
+
+Migration 0005 (`0005_command_activity.sql`) adds `command_activity`
+(one row per finished terminal command — see
+`docs/COMMAND_CAPTURE.md`) and `app_settings` (key/value application
+preferences, currently collection settings). Indexes:
+`(occurred_at DESC)` for the Activity list,
+`(device_id, occurred_at DESC)` for per-device browsing, and
+`(terminal_session_id, occurred_at ASC)` for terminal-session
+grouping. `CURRENT_SCHEMA_VERSION` is 5; tests migrate a hand-built
+0004 database to 5 and verify old rows survive.
 
 ## Full-text search (FTS5)
 
@@ -272,6 +294,9 @@ Every connection is opened with:
   attachments/
   backups/
   config/
+    shell/               # installed hook scripts + collection-state files
+  activity-queue/
+    commands.jsonl       # spool: one JSON line per finished command
 ```
 
 Resolved in `paths.rs` from the OS application-data directory

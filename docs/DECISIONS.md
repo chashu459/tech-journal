@@ -649,3 +649,173 @@ real Tauri webview on macOS is still unverified.
 - **Single writer.** The app assumes one process owns the database.
   WAL + `busy_timeout` tolerates brief contention but is not a
   multi-writer design.
+
+## Decisions made in the Terminal Command Capture milestone
+
+### An explicit, opt-in exception to "no automatic monitoring"
+
+Milestone 1 decided the app never watches shell history, keystrokes,
+clipboard, filesystem, registry, or system configuration — manual
+documentation only. This milestone is a deliberate, narrow exception
+to that decision, made at the owner's explicit request: **interactive
+terminal command capture only, opt-in, default off**. Everything else
+in the original prohibition still stands (no filesystem/registry/
+service monitoring, no keystrokes, no clipboard, no output capture).
+The exception is recorded here rather than silently editing the
+Milestone 1 text, so the reversal is visible and its guard (opt-in)
+is part of the decision, not an afterthought.
+
+### A command is an observation, not a change
+
+Captured commands live in their own table (`command_activity`) and
+are never auto-promoted to journal entries or change records. The
+distinction the spec draws is kept in the data model:
+
+- **Command activity:** something was executed.
+- **Attempted change:** an action intended to modify something
+  (`change_records`, manual).
+- **Confirmed change:** a modification whose result was verified
+  (`change_records` with `disposition`, manual).
+- **Current configuration:** the actual observed state
+  (`configurations`, manual).
+
+A command may eventually be associated with an entry, a change
+record, or a session by the user, but no such link exists in this
+milestone — not even a nullable foreign key. Adding one later is a
+small migration, not a redesign.
+
+### Queue file, not a listener: hooks never touch the database
+
+The shell hooks append one JSON line per finished command to
+`activity-queue/commands.jsonl`; the app drains it into SQLite
+(`Db::drain_command_queue`, on launch and every 30s while open).
+Alternatives considered and rejected:
+
+- **Local HTTP/Unix-socket listener in the app:** commands would be
+  lost whenever the app is closed, and it adds a port/socket, a
+  protocol, and firewall prompts for no benefit.
+- **Direct SQLite writes from the hook:** breaks the "Rust backend
+  owns all DB access" rule, couples shell scripts to the schema, and
+  risks WAL lock contention from a shell.
+
+The queue is what makes the lifecycle work: app closed, crashed, or
+DB busy — commands wait in the file. The drain consumes only
+complete lines (cut at the last newline, so a line a hook is still
+appending stays for the next drain), validates each line in Rust
+before storing it, counts invalid lines and duplicate ids instead of
+failing the batch, and removes the consumed prefix while preserving
+bytes appended during the drain. The queue is capped at 5,000 lines;
+past the cap the oldest lines are dropped and the count is reported,
+so the loss is visible, not silent.
+
+### State files, not a database read, gate the hooks
+
+The hooks check `config/shell/collection-state.sh` (zsh/bash) or
+`collection-state.ps1` (PowerShell) before recording anything. The
+app rewrites both files on startup and after every settings change,
+so disabling or pausing works even while the app is closed. The
+state file also carries the exclusion patterns, so excluded text
+never reaches the queue file. Defaults are fail-closed: no state
+file, no capture. The state files are plain assignments (no logic)
+so both POSIX shells parse the same file identically.
+
+### Settings live in a key/value table, not `configurations`
+
+`app_settings(key, value, updated_at)` holds collection preferences
+as JSON. The `configurations` table is for observed system
+configuration states, not app preferences, so it was not reused.
+Settings are read by `Db::get_collection_settings` (defaults:
+disabled, not paused, no exclusions) and written by the three
+`set_collection_*` methods; the Tauri commands rewrite the hook
+state files afterwards, since the database alone cannot stop a hook.
+
+### Hooks: native mechanisms, no history scraping
+
+- **zsh:** `preexec` (command + start time) and `precmd` (exit code
+  + end time) via `add-zsh-hook`, so multiple hooks coexist.
+  Duration comes from `EPOCHREALTIME` (`zmodload zsh/datetime`,
+  with a whole-second fallback when the module is unavailable).
+- **bash:** `PROMPT_COMMAND` (runs first, so `$?` is still the
+  finished command's status) + `history 1`. The history number is
+  the dedupe key: pressing Enter on an empty line adds no history
+  entry, so nothing is recorded twice. Bash cannot see when a
+  command started, so `duration_ms` is always NULL.
+- **PowerShell:** the `prompt` function is wrapped (the user's
+  existing prompt is renamed and called), reading the last history
+  entry and `$LASTEXITCODE`. Exit codes are approximate:
+  `$LASTEXITCODE` is only set by native commands and can be stale
+  after a cmdlet, so a cmdlet's outcome comes from `$?` with no exit
+  code. JSON escaping is `ConvertTo-Json`, and the queue append uses
+  `[System.IO.File]::AppendAllText` with UTF-8 no-BOM (Add-Content
+  writes a BOM on Windows PowerShell 5.1).
+- **CMD:** no integration. CMD has no hook mechanism short of a
+  console-hook binary, so Phase 1 documents it as unsupported
+  rather than shipping a fragile workaround. PowerShell is the
+  Windows path.
+
+JSON escaping in the POSIX hooks is a shell function (backslash,
+quote, newline, tab, CR) — no `jq` or Python dependency. A command
+containing any other raw control character is written as-is and the
+drain rejects the line (counted invalid). Commands are recorded when
+they finish, never while being typed; partially typed commands and
+keystrokes are never seen by the hook.
+
+### Install is explicit, marked, and reversible
+
+Installing writes the rendered script to `config/shell/` (with the
+real data directory and version substituted) and appends one marked
+block (`# >>> TechJournal command capture >>>` … `<<<`) to the
+shell's startup file — `~/.zshrc`, `~/.bash_profile` on macOS
+(login shells read that, not `~/.bashrc`), `~/.bashrc` on Linux,
+both PowerShell profile paths on Windows. Re-installing rewrites the
+script (an update) but never duplicates the block. Uninstall removes
+the block and the script and leaves the rest of the file
+byte-for-byte identical (verified by test). Install does not enable
+collection — that is a separate setting.
+
+### Sensitive-command handling is best-effort, stated as such
+
+The hooks skip a small built-in denylist (first-word / first-two-word
+matches for credential-entry utilities: `passwd`, `aws configure`,
+`gcloud auth`, `az login`, `vault login`, `gh auth`, `npm login`,
+`docker login`, `security`), skip commands typed with a leading
+space, and skip user exclusion patterns (substring on the command,
+prefix on the directory). None of this guarantees a secret is never
+stored — a token typed as part of any other command is stored like
+any other command text — and the docs and the Settings page say so
+plainly. No redaction engine was built: silently altering stored
+command text would make the record unreliable, and a generic secret
+detector cannot be trusted to catch everything. Per-command delete
+and clear-all are the correction mechanism.
+
+### UUIDs even without uuidgen
+
+The drain rejects a non-UUID command id, so the hooks must produce
+real UUIDs. `uuidgen` is preferred when present; the fallback builds
+a UUIDv4 from `/dev/urandom` via `od` (both exist on macOS and
+Linux), with a time+pid fallback if even that fails. An early
+version fell back to a `tj-$$-...` string, which the drain would
+have counted invalid on every machine without uuidgen — caught by
+the live-shell tests on this VM, which has no uuidgen.
+
+### Terminal sessions are a plain-text group, not a table
+
+`terminal_session_id` is a UUID the hook generates once per shell
+process and attaches to every command from that process. It is
+plain text with no foreign key: there is no terminal-session table
+in this milestone, and grouping is a filter in the Activity list,
+not a hierarchy.
+
+### Verification status of each shell (2026-12-05)
+
+- **zsh, bash:** verified with real interactive shell processes on
+  this Linux VM (success/failure exit codes, working directory,
+  multiline commands, quotes/backslashes, disabled/paused, denylist,
+  exclusions, rc preservation). The hooks are the same scripts that
+  ship on macOS; only the install paths and the macOS `scutil`
+  hostname lookup are macOS-specific and untested live.
+- **PowerShell:** implemented and code-reviewed, but **not verified
+  live** — there is no PowerShell or Windows on this VM. Manual
+  verification steps are in `docs/COMMAND_CAPTURE.md`. It must not
+  be called supported until that pass is done on Windows.
+- **CMD:** unsupported by design (see above).

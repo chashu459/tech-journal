@@ -4,6 +4,7 @@ export type Section =
   | "journal"
   | "devices"
   | "experiments"
+  | "activity"
   | "configurations"
   | "software"
   | "knowledge"
@@ -13,6 +14,7 @@ export const SECTION_LABELS: Record<Section, string> = {
   journal: "Journal",
   devices: "Devices",
   experiments: "Experiments",
+  activity: "Activity",
   configurations: "Configurations",
   software: "Software",
   knowledge: "Knowledge",
@@ -29,10 +31,12 @@ interface SidebarProps {
   theme: "light" | "dark";
   onToggleTheme: () => void;
   dbPath: string;
+  /** True when command collection is enabled and not paused. */
+  collectionActive: boolean;
 }
 
-const WORKING: Section[] = ["journal", "experiments", "devices"];
-const PLACEHOLDERS: Section[] = ["configurations", "software", "knowledge", "settings"];
+const WORKING: Section[] = ["journal", "experiments", "devices", "activity", "settings"];
+const PLACEHOLDERS: Section[] = ["configurations", "software", "knowledge"];
 
 export default function Sidebar({
   section,
@@ -44,6 +48,7 @@ export default function Sidebar({
   theme,
   onToggleTheme,
   dbPath,
+  collectionActive,
 }: SidebarProps) {
   return (
     <aside className="sidebar">
@@ -64,6 +69,9 @@ export default function Sidebar({
             aria-current={section === s ? "page" : undefined}
           >
             {SECTION_LABELS[s]}
+            {s === "activity" && collectionActive && (
+              <span className="collecting-dot" title="Command collection is active" />
+            )}
           </button>
         ))}
         <div className="nav-label">Later milestones</div>

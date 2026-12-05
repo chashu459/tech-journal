@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import ActivityPage from "./components/ActivityPage";
 import DevicesPage from "./components/DevicesPage";
 import EntryDetail from "./components/EntryDetail";
 import EntryEditor from "./components/EntryEditor";
@@ -7,11 +8,13 @@ import PlaceholderPage from "./components/PlaceholderPage";
 import SessionDetail from "./components/SessionDetail";
 import SessionEditor from "./components/SessionEditor";
 import SessionsPage from "./components/SessionsPage";
+import SettingsPage from "./components/SettingsPage";
 import Sidebar, { SECTION_LABELS, type Section } from "./components/Sidebar";
 import Toast, { type ToastData } from "./components/Toast";
 import { api } from "./lib/api";
 import type {
   AppInfo,
+  CollectionSettings,
   Device,
   EntryFilters,
   ExperimentSession,
@@ -42,7 +45,6 @@ const PLACEHOLDER_COPY: Record<string, string> = {
     "The settings that resulted from your changes, with verification state and history.",
   software: "The software you use, why you use it, and where it is installed.",
   knowledge: "Reusable notes, commands, and how-tos distilled from journal entries.",
-  settings: "App preferences and data management.",
 };
 
 function initialTheme(): "light" | "dark" {
@@ -68,6 +70,10 @@ export default function App() {
    * delete): the Journal list, or the session it was opened from. */
   const [detailReturn, setDetailReturn] = useState<EditorReturn>({ kind: "journal" });
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [collectionSettings, setCollectionSettings] = useState<CollectionSettings | null>(
+    null,
+  );
+  const [queuedCount, setQueuedCount] = useState(0);
   const [filters, setFilters] = useState<EntryFilters>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [editorDetail, setEditorDetail] = useState<JournalEntryDetail | null>(null);
@@ -90,14 +96,17 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     try {
       setLoadError(null);
-      const [info, devs, sess, tags, countRows, sessionCountRows] = await Promise.all([
-        api.appInfo(),
-        api.listDevices(),
-        api.listSessions(),
-        api.listTags(),
-        api.deviceEntryCounts(),
-        api.sessionEntryCounts(),
-      ]);
+      const [info, devs, sess, tags, countRows, sessionCountRows, settings, queued] =
+        await Promise.all([
+          api.appInfo(),
+          api.listDevices(),
+          api.listSessions(),
+          api.listTags(),
+          api.deviceEntryCounts(),
+          api.sessionEntryCounts(),
+          api.getCollectionSettings(),
+          api.queuedCommandCount(),
+        ]);
       setAppInfo(info);
       setDevices(devs);
       setSessions(sess);
@@ -106,6 +115,8 @@ export default function App() {
       setSessionCounts(
         new Map(sessionCountRows.map((c: SessionEntryCount) => [c.session_id, c.entry_count])),
       );
+      setCollectionSettings(settings);
+      setQueuedCount(queued);
       setRefreshToken((t) => t + 1);
     } catch (e) {
       setLoadError(String(e));
@@ -114,6 +125,29 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
+  }, [refreshAll]);
+
+  // Drain the command queue on launch and every 30s while the app
+  // is open, so commands captured while the app was closed (or since
+  // the last drain) show up without a manual refresh. A failed drain
+  // is silent here — the Activity view's Refresh button surfaces
+  // errors, and the queue file keeps the lines for the next attempt.
+  useEffect(() => {
+    let cancelled = false;
+    const drain = async () => {
+      try {
+        await api.drainCommandQueue();
+        if (!cancelled) refreshAll();
+      } catch {
+        // Keep the queued lines for the next drain attempt.
+      }
+    };
+    drain();
+    const timer = window.setInterval(drain, 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [refreshAll]);
 
   const devicesById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
@@ -306,6 +340,7 @@ export default function App() {
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
         dbPath={appInfo?.db_path ?? ""}
+        collectionActive={!!collectionSettings?.enabled && !collectionSettings.paused}
       />
       <main className="main">
         {loadError && (
@@ -452,12 +487,31 @@ export default function App() {
               }}
             />
           )}
-        {section !== "journal" && section !== "devices" && section !== "experiments" && (
-          <PlaceholderPage
-            title={SECTION_LABELS[section]}
-            description={PLACEHOLDER_COPY[section]}
+        {section === "activity" && (
+          <ActivityPage
+            devices={devices}
+            devicesById={devicesById}
+            refreshToken={refreshToken}
+            onChanged={refreshAll}
           />
         )}
+        {section === "settings" && (
+          <SettingsPage
+            settings={collectionSettings}
+            queuedCount={queuedCount}
+            onSettingsChanged={refreshAll}
+          />
+        )}
+        {section !== "journal" &&
+          section !== "devices" &&
+          section !== "experiments" &&
+          section !== "activity" &&
+          section !== "settings" && (
+            <PlaceholderPage
+              title={SECTION_LABELS[section]}
+              description={PLACEHOLDER_COPY[section]}
+            />
+          )}
       </main>
       <Toast toast={toast} />
     </div>

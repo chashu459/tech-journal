@@ -6,6 +6,9 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppInfo,
   Attachment,
+  CollectionSettings,
+  CommandActivity,
+  CommandFilters,
   Device,
   DeviceEntryCount,
   EntryFilters,
@@ -16,8 +19,10 @@ import type {
   NewDevice,
   NewExperimentSession,
   NewJournalEntry,
+  QueueDrainReport,
   SeedReport,
   SessionEntryCount,
+  ShellIntegrationStatus,
   Tag,
   UpdateDevice,
   UpdateExperimentSession,
@@ -78,6 +83,34 @@ export const api = {
     invoke<JournalEntry>("link_entry_to_session", { entryId, sessionId }),
   unlinkEntryFromSession: (entryId: string) =>
     invoke<JournalEntry>("unlink_entry_from_session", { entryId }),
+
+  // --- command capture
+  getCollectionSettings: () =>
+    invoke<CollectionSettings>("get_collection_settings"),
+  setCollectionEnabled: (enabled: boolean) =>
+    invoke<CollectionSettings>("set_collection_enabled", { enabled }),
+  setCollectionPaused: (paused: boolean) =>
+    invoke<CollectionSettings>("set_collection_paused", { paused }),
+  setCollectionExclusions: (excludeCommands: string[], excludeDirectories: string[]) =>
+    invoke<CollectionSettings>("set_collection_exclusions", {
+      excludeCommands,
+      excludeDirectories,
+    }),
+  drainCommandQueue: () => invoke<QueueDrainReport>("drain_command_queue"),
+  queuedCommandCount: () => invoke<number>("queued_command_count"),
+  listCommandActivity: (filters: CommandFilters) =>
+    invoke<CommandActivity[]>("list_command_activity", { filters }),
+  getCommandActivity: (id: string) =>
+    invoke<CommandActivity | null>("get_command_activity", { id }),
+  deleteCommandActivity: (id: string) =>
+    invoke<boolean>("delete_command_activity", { id }),
+  clearCommandActivity: () => invoke<number>("clear_command_activity"),
+  listShellIntegrations: () =>
+    invoke<ShellIntegrationStatus[]>("list_shell_integrations"),
+  installShellIntegration: (shell: string) =>
+    invoke<ShellIntegrationStatus>("install_shell_integration", { shell }),
+  uninstallShellIntegration: (shell: string) =>
+    invoke<ShellIntegrationStatus>("uninstall_shell_integration", { shell }),
 
   // --- attachments
   pickAttachmentFile: () => invoke<string | null>("pick_attachment_file"),
