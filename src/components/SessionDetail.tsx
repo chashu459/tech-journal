@@ -9,6 +9,7 @@ import {
   type ExperimentSession,
   type ExperimentSessionDetail,
   type JournalEntry,
+  type UpdateExperimentSession,
 } from "../lib/types";
 import EmptyState from "./EmptyState";
 import EntryCard from "./EntryCard";
@@ -28,7 +29,7 @@ interface SessionDetailProps {
   onDeleted: () => void;
 }
 
-type LifecyclePanel = { mode: "close" } | { mode: "reopen" } | null;
+type LifecyclePanel = { mode: "close" } | { mode: "reopen" } | { mode: "edit-outcome" } | null;
 
 /**
  * Session detail: title/status, description, primary device, start
@@ -60,6 +61,9 @@ export default function SessionDetail({
   const [closeStatus, setCloseStatus] = useState<string>("successful");
   const [closeOutcome, setCloseOutcome] = useState("");
   const [reopenOutcome, setReopenOutcome] = useState("");
+  /** Edit-outcome panel: pre-filled from the session when opened. */
+  const [editStatus, setEditStatus] = useState<string>("successful");
+  const [editOutcome, setEditOutcome] = useState("");
   const [associateId, setAssociateId] = useState("");
 
   const load = useCallback(async () => {
@@ -147,6 +151,61 @@ export default function SessionDetail({
     }
   }
 
+  /** In-place fix for a closed session: change its terminal status
+   * and/or outcome WITHOUT reopening, so the backend's
+   * terminal→terminal rule applies and completed_at is preserved.
+   * Only fields that actually changed are sent; clearing the
+   * outcome text uses the explicit clear flag. */
+  function openEditOutcome() {
+    if (!detail) return;
+    if (panel?.mode === "edit-outcome") {
+      setPanel(null);
+      return;
+    }
+    setEditStatus(detail.session.status);
+    setEditOutcome(detail.session.outcome ?? "");
+    setPanel({ mode: "edit-outcome" });
+  }
+
+  async function confirmEditOutcome() {
+    if (!detail) return;
+    const trimmed = editOutcome.trim();
+    const stored = detail.session.outcome ?? "";
+    const statusChanged = editStatus !== detail.session.status;
+    // Changing between terminal statuses requires a new outcome in the
+    // same update (backend enforces this too): the old explanation
+    // must not silently carry over to a different final verdict.
+    // The outcome is sent explicitly in that case, even if the text
+    // is unchanged, so the backend sees it as supplied.
+    if (statusChanged && detail.session.status !== "in_progress") {
+      if (trimmed === "") {
+        setError(
+          "Changing the final status requires a new outcome — please explain the new result.",
+        );
+        return;
+      }
+    }
+    const patch: UpdateExperimentSession = {};
+    if (statusChanged) patch.status = editStatus;
+    if (statusChanged && detail.session.status !== "in_progress") {
+      patch.outcome = trimmed;
+    } else if (trimmed !== stored) {
+      if (trimmed === "") patch.clear_outcome = true;
+      else patch.outcome = trimmed;
+    }
+    if (Object.keys(patch).length === 0) {
+      setPanel(null);
+      return;
+    }
+    const saved = await mutate(
+      () => api.updateSession(detail.session.id, patch),
+      statusChanged
+        ? `Session status changed to ${sessionStatusLabel(editStatus).toLowerCase()}.`
+        : "Outcome updated.",
+    );
+    if (saved) setPanel(null);
+  }
+
   async function remove() {
     if (!detail) return;
     const count = detail.entry_count;
@@ -191,6 +250,13 @@ export default function SessionDetail({
   }
 
   async function unlink(entry: JournalEntry) {
+    if (
+      !window.confirm(
+        `Remove “${entry.title}” from this session? The entry itself will be kept.`,
+      )
+    ) {
+      return;
+    }
     await mutate(() => api.unlinkEntryFromSession(entry.id), `“${entry.title}” removed from this session.`);
   }
 
@@ -243,14 +309,19 @@ export default function SessionDetail({
             Edit
           </button>
           {closed ? (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setPanel(panel?.mode === "reopen" ? null : { mode: "reopen" })}
-              disabled={busy}
-            >
-              Reopen
-            </button>
+            <>
+              <button type="button" className="btn" onClick={openEditOutcome} disabled={busy}>
+                Edit outcome
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setPanel(panel?.mode === "reopen" ? null : { mode: "reopen" })}
+                disabled={busy}
+              >
+                Reopen
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -302,6 +373,13 @@ export default function SessionDetail({
           <p className="field-hint">No outcome was recorded when this session was closed.</p>
         </section>
       )}
+      {!closed && session.outcome && (
+        <section className="outcome-box">
+          <h3>Previous outcome</h3>
+          <p>{session.outcome}</p>
+          <p className="field-hint">Recorded before this session was reopened.</p>
+        </section>
+      )}
 
       {panel?.mode === "close" && (
         <section className="lifecycle-panel">
@@ -333,10 +411,66 @@ export default function SessionDetail({
               placeholder="What was the final result?"
               rows={2}
             />
+            <span className="field-hint">
+              Leaving the outcome blank keeps any previously recorded outcome.
+            </span>
           </div>
           <div className="btn-row">
             <button type="button" className="btn btn-primary" onClick={confirmClose} disabled={busy}>
               {busy ? "Closing…" : "Close session"}
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={() => setPanel(null)}>
+              Cancel
+            </button>
+          </div>
+        </section>
+      )}
+
+      {panel?.mode === "edit-outcome" && (
+        <section className="lifecycle-panel">
+          <h3>Edit outcome</h3>
+          <p className="field-hint">
+            Fix the final status or the recorded outcome without reopening the session — the
+            completion date stays as it is.
+          </p>
+          <div className="qe-field">
+            <label htmlFor="edit-status">Final status</label>
+            <select
+              id="edit-status"
+              value={editStatus}
+              onChange={(e) => setEditStatus(e.target.value)}
+            >
+              {SESSION_TERMINAL_STATUSES.map((s) => (
+                <option key={s} value={s}>
+                  {sessionStatusLabel(s)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="qe-field">
+            <label htmlFor="edit-outcome">Outcome</label>
+            <textarea
+              id="edit-outcome"
+              value={editOutcome}
+              onChange={(e) => setEditOutcome(e.target.value)}
+              placeholder="What was the final result?"
+              rows={2}
+            />
+            {editStatus !== session.status && (
+              <span className="field-hint">
+                Changing the final status requires an updated outcome — edit the text to explain
+                the new result.
+              </span>
+            )}
+          </div>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={confirmEditOutcome}
+              disabled={busy}
+            >
+              {busy ? "Saving…" : "Save changes"}
             </button>
             <button type="button" className="btn btn-quiet" onClick={() => setPanel(null)}>
               Cancel

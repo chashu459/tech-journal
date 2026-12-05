@@ -500,6 +500,31 @@ it, and the earlier validation test expects it) — the frontend
 always creates `in_progress`. An unknown `device_id` in a patch is
 a readable validation error, not a raw SQLite foreign-key failure.
 
+### Terminal→terminal changes require a new outcome
+
+Decided 2026-12-05, after the Sessions verification review (the old
+outcome was silently preserved when the verdict changed, e.g. a
+session reading successful / "Drive is dead"):
+
+| Transition | Outcome behaviour |
+|---|---|
+| In progress → Successful / Failed / Abandoned | Record the supplied outcome; supplying none is allowed, outcome stays `NULL` |
+| Successful → Failed, Failed → Successful (and any other change between two different terminal statuses, including Abandoned) | Require a new, non-empty outcome in the same update |
+| Any terminal → In progress (reopen) | Clear the outcome by default, unless a revised one is supplied |
+| Edit outcome without changing status | Allowed; `completed_at` is preserved |
+
+The rule is enforced in `Db::update_experiment_session`, which
+rejects a terminal switch with no (or blank, or cleared) outcome
+with a readable `InvalidInput` before writing anything, so a
+rejected switch changes nothing — status, outcome, and
+`completed_at` are all preserved. The Edit outcome panel in
+`SessionDetail.tsx` enforces it up front too (blank outcome blocks
+the save with an error, and the outcome is sent explicitly when
+the status changes), and prompts the user to edit the text to
+explain the new result. "New" here means supplied in the same
+update; the UI does not police whether the wording differs from
+the old text.
+
 ### Link / unlink are explicit operations, not side effects
 
 `link_entry_to_session` and `unlink_entry_from_session` are the only

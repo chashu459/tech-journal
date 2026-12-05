@@ -25,7 +25,12 @@ fn device() -> NewDevice {
 }
 
 #[test]
-fn foreign_key_enforced_for_journal_entry_device() {
+fn journal_entry_with_unknown_device_is_rejected_with_readable_error() {
+    // The Db layer pre-validates FK ids (BACKEND M1), so a bogus
+    // device is a readable `InvalidInput`, not a raw SQLite
+    // FOREIGN KEY failure. The constraint itself is still enforced
+    // at the SQL level — see the raw-SQL checks in this file — this
+    // test covers the public-API error shape.
     let (_dir, db) = open_test_db();
     let err = db
         .create_journal_entry(&NewJournalEntry {
@@ -47,9 +52,14 @@ fn foreign_key_enforced_for_journal_entry_device() {
         })
         .unwrap_err();
     assert!(
-        err.to_string().contains("FOREIGN KEY"),
+        matches!(err, tech_journal::db::DbError::InvalidInput(_)),
         "unexpected error: {err}"
     );
+    assert_eq!(
+        err.to_string(),
+        "invalid input: unknown device '00000000-0000-0000-0000-000000000000'"
+    );
+    assert!(db.list_journal_entries().unwrap().is_empty());
 }
 
 #[test]

@@ -89,6 +89,13 @@ export default function EntryEditor({
   const [filePathsText, setFilePathsText] = useState((entry?.file_paths ?? []).join("\n"));
   const [tags, setTags] = useState<string[]>((initial?.tags ?? []).map((t) => t.name));
   const [sessionId, setSessionId] = useState(entry?.session_id ?? presetSessionId ?? "");
+  /** The session the entry belonged to when the editor opened (or
+   * was pre-linked to), as last confirmed by a save. A change from
+   * this session to a different one asks first (see
+   * `resolveSessionId` in saveInternal); the ref — not state — is
+   * used so the autosave closure always sees the latest confirmed
+   * value. */
+  const confirmedSessionIdRef = useRef(entry?.session_id ?? presetSessionId ?? "");
   const [occurredAt, setOccurredAt] = useState(toDatetimeLocalValue(entry?.occurred_at));
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [manualPath, setManualPath] = useState("");
@@ -255,6 +262,27 @@ export default function EntryEditor({
       setError("Title is required.");
       return null;
     }
+    /**
+     * Reassignment guard: moving an entry from one session to a
+     * different one asks first, naming the old session — on explicit
+     * save and before an autosave persists the change. Declining
+     * reverts just the session selector; the save continues with the
+     * old session so the other field changes are still persisted.
+     * First links (no session → a session) and unlinking (session →
+     * no session) do not ask.
+     */
+    const prevSessionId = confirmedSessionIdRef.current;
+    let effectiveSessionId = sessionId;
+    if (prevSessionId !== "" && sessionId !== "" && sessionId !== prevSessionId) {
+      const oldSession = sessions.find((s) => s.id === prevSessionId);
+      const newSession = sessions.find((s) => s.id === sessionId);
+      const oldName = oldSession ? `“${oldSession.title}”` : "its current session";
+      const newName = newSession ? `“${newSession.title}”` : "another session";
+      if (!window.confirm(`Move this entry from ${oldName} to ${newName}?`)) {
+        effectiveSessionId = prevSessionId;
+        setSessionId(prevSessionId);
+      }
+    }
     setSaving(true);
     setError(null);
     setSaved(false);
@@ -274,7 +302,7 @@ export default function EntryEditor({
             recovery_instructions: nullIfEmpty(recovery),
             commands: nullIfEmpty(commands),
             file_paths: filePaths(),
-            session_id: sessionId === "" ? null : sessionId,
+            session_id: effectiveSessionId === "" ? null : effectiveSessionId,
             source: null,
             status,
             occurred_at: occurred,
@@ -301,14 +329,17 @@ export default function EntryEditor({
             ...(deviceId === ""
               ? { clear_device_id: true }
               : { device_id: deviceId }),
-            ...(sessionId === ""
+            ...(effectiveSessionId === ""
               ? { clear_session_id: true }
-              : { session_id: sessionId }),
+              : { session_id: effectiveSessionId }),
           },
           tags,
         );
       }
       onSaved(savedEntry, { exit: opts.exit });
+      // What was actually persisted becomes the confirmed session,
+      // so a later change away from it asks again.
+      confirmedSessionIdRef.current = effectiveSessionId;
       // The saved state becomes the new clean baseline (see savedSnapshot).
       // deviceId/sessionId are stored as the raw form strings, matching
       // `current` above, so the comparison is exact.
@@ -325,7 +356,7 @@ export default function EntryEditor({
           commands,
           filePathsText,
           tags,
-          sessionId,
+          sessionId: effectiveSessionId,
           occurredAt,
         }),
       );

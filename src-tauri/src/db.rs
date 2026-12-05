@@ -129,6 +129,52 @@ const JOURNAL_ENTRY_COLUMNS_E: &str = "e.id, e.device_id, e.title, e.entry_type,
     e.reason, e.procedure, e.outcome, e.commands, e.file_paths, e.session_id, e.source, \
     e.status, e.occurred_at, e.created_at, e.updated_at, e.recovery_instructions";
 
+/// Does a device with this id exist? Used to turn a would-be raw
+/// SQLite foreign-key failure into a readable validation error.
+fn device_exists(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM devices WHERE id = ?1", params![id], |_| {
+            Ok(())
+        })
+        .optional()?
+        .is_some())
+}
+
+/// Does an experiment session with this id exist? See [`device_exists`].
+fn session_exists(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM experiment_sessions WHERE id = ?1",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Reject an unknown device id with the same readable error the
+/// session-update path already uses, before any database write.
+fn check_device_exists(conn: &Connection, device_id: &str) -> Result<()> {
+    if device_exists(conn, device_id)? {
+        Ok(())
+    } else {
+        Err(DbError::InvalidInput(format!(
+            "unknown device '{device_id}'"
+        )))
+    }
+}
+
+/// Reject an unknown session id, mirroring [`check_device_exists`].
+fn check_session_exists(conn: &Connection, session_id: &str) -> Result<()> {
+    if session_exists(conn, session_id)? {
+        Ok(())
+    } else {
+        Err(DbError::InvalidInput(format!(
+            "unknown session '{session_id}'"
+        )))
+    }
+}
+
 /// Validate a journal entry's type against the six standard ids.
 pub fn validate_entry_type(entry_type: &str) -> Result<()> {
     if ENTRY_TYPES.contains(&entry_type) {
@@ -778,6 +824,21 @@ impl Db {
         id: &str,
         patch: &UpdateJournalEntry,
     ) -> Result<JournalEntry> {
+        // A bogus device/session id must be a readable validation
+        // error, not a raw SQLite foreign-key failure — same wording
+        // as the session-update path. A value discarded by its clear
+        // flag is NOT validated: the clear wins, so the bogus value
+        // is never written (see the `clear_*` handling below).
+        if !patch.clear_device_id {
+            if let Some(device_id) = &patch.device_id {
+                check_device_exists(conn, device_id)?;
+            }
+        }
+        if !patch.clear_session_id {
+            if let Some(session_id) = &patch.session_id {
+                check_session_exists(conn, session_id)?;
+            }
+        }
         let mut sets: Vec<String> = Vec::new();
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
         let push = |sets: &mut Vec<String>,
@@ -983,6 +1044,11 @@ impl Db {
     /// Update a session. Only the fields present in the patch are
     /// validated and changed; `None` leaves a field untouched, with
     /// the lifecycle exceptions in `UpdateExperimentSession`'s docs.
+    /// A patch that changes nothing and triggers no lifecycle
+    /// transition is a no-op: the current row is returned without
+    /// rewriting it or bumping `updated_at`. A `clear_*` flag wins
+    /// over a supplied value for the same field, and a value
+    /// discarded by its clear flag is not validated.
     ///
     /// Lifecycle rules, applied from the session's *current* status
     /// (not from whatever the caller assumes it is). Closing
@@ -1009,12 +1075,16 @@ impl Db {
         }
         // A bogus device id must be a readable validation error, not a
         // raw SQLite foreign-key failure. (Checked before the
-        // transaction: the device lookup takes the mutex itself.)
-        if let Some(device_id) = &patch.device_id {
-            if self.get_device(device_id)?.is_none() {
-                return Err(DbError::InvalidInput(format!(
-                    "unknown device '{device_id}'"
-                )));
+        // transaction: the device lookup takes the mutex itself.) A
+        // value discarded by `clear_device_id` is NOT validated: the
+        // clear wins, so the bogus value is never written.
+        if !patch.clear_device_id {
+            if let Some(device_id) = &patch.device_id {
+                if self.get_device(device_id)?.is_none() {
+                    return Err(DbError::InvalidInput(format!(
+                        "unknown device '{device_id}'"
+                    )));
+                }
             }
         }
         self.in_transaction(|tx| {
@@ -1027,6 +1097,29 @@ impl Db {
                 .unwrap_or_else(|| current.status.clone());
             let closing = current.status == "in_progress" && new_status != "in_progress";
             let reopening = current.status != "in_progress" && new_status == "in_progress";
+            // Changing between terminal statuses requires a new outcome:
+            // the old explanation must not silently carry over to a
+            // different final verdict (e.g. successful/"Drive is dead").
+            // The patch must supply a non-empty outcome in the same
+            // update; clearing it or leaving it out is rejected, and
+            // nothing is written. This applies to every terminal pair,
+            // including Abandoned. Closing from in_progress keeps the
+            // outcome optional; reopening clears it by default unless a
+            // revised one is supplied (handled in the outcome block
+            // below).
+            if current.status != "in_progress"
+                && new_status != "in_progress"
+                && new_status != current.status
+            {
+                let supplied_new_outcome = !patch.clear_outcome
+                    && matches!(&patch.outcome, Some(s) if !s.trim().is_empty());
+                if !supplied_new_outcome {
+                    return Err(DbError::InvalidInput(format!(
+                        "changing a session from '{}' to '{}' requires a new outcome",
+                        current.status, new_status
+                    )));
+                }
+            }
             let completed_at = if closing {
                 Some(now.clone())
             } else if reopening {
@@ -1034,22 +1127,28 @@ impl Db {
             } else {
                 current.completed_at.clone()
             };
-            // Outcome: an explicitly supplied (non-empty) value wins;
-            // an empty string or clear_outcome clears it; with neither,
+            // Outcome: `clear_outcome` wins over a supplied value
+            // (the supplied value is discarded, not validated or
+            // stored); otherwise an explicitly supplied (non-empty)
+            // value wins, an empty string clears it, and with neither,
             // reopening clears the previous outcome and any other
             // update leaves it alone.
-            let outcome = match &patch.outcome {
-                Some(s) if !s.trim().is_empty() => Some(s.clone()),
-                Some(_) => None,
-                None => {
-                    if patch.clear_outcome || reopening {
-                        None
-                    } else {
-                        current.outcome.clone()
+            let outcome = if patch.clear_outcome {
+                None
+            } else {
+                match &patch.outcome {
+                    Some(s) if !s.trim().is_empty() => Some(s.clone()),
+                    Some(_) => None,
+                    None => {
+                        if reopening {
+                            None
+                        } else {
+                            current.outcome.clone()
+                        }
                     }
                 }
             };
-            let title = patch.title.clone().unwrap_or(current.title);
+            let title = patch.title.clone().unwrap_or_else(|| current.title.clone());
             let objective = match &patch.objective {
                 Some(s) => {
                     if s.trim().is_empty() {
@@ -1058,7 +1157,7 @@ impl Db {
                         Some(s.clone())
                     }
                 }
-                None => current.objective,
+                None => current.objective.clone(),
             };
             let description = match &patch.description {
                 Some(s) => {
@@ -1068,13 +1167,33 @@ impl Db {
                         Some(s.clone())
                     }
                 }
-                None => current.description,
+                None => current.description.clone(),
             };
             let device_id = if patch.clear_device_id {
                 None
             } else {
-                patch.device_id.clone().or(current.device_id)
+                patch
+                    .device_id
+                    .clone()
+                    .or_else(|| current.device_id.clone())
             };
+            // A patch that changes nothing — and triggers no lifecycle
+            // transition — is a no-op: return the current row without
+            // rewriting it or bumping `updated_at`. This covers the
+            // empty patch, a status set to its current value, and
+            // redundant clears (e.g. clearing an already-NULL device).
+            // A real change or transition (close / reopen / terminal
+            // switch) still rewrites the row below.
+            if title == current.title
+                && objective == current.objective
+                && description == current.description
+                && device_id == current.device_id
+                && new_status == current.status
+                && completed_at == current.completed_at
+                && outcome == current.outcome
+            {
+                return Ok(current);
+            }
             tx.execute(
                 "UPDATE experiment_sessions
                  SET device_id = ?1, title = ?2, objective = ?3, description = ?4,
@@ -1677,6 +1796,15 @@ pub(crate) fn insert_journal_entry(
     if let Some(status) = &input.status {
         validate_entry_status(status)?;
     }
+    // A bogus device/session id must be a readable validation error,
+    // not a raw SQLite foreign-key failure — same wording as the
+    // session-update path. Checked before any database write.
+    if let Some(device_id) = &input.device_id {
+        check_device_exists(conn, device_id)?;
+    }
+    if let Some(session_id) = &input.session_id {
+        check_session_exists(conn, session_id)?;
+    }
     let id = new_uuid();
     let now = now_utc();
     let source = input.source.clone().unwrap_or_else(|| "manual".into());
@@ -1738,6 +1866,12 @@ pub(crate) fn insert_session(
     // Validate before any database work, so a bad title/status is a
     // readable validation error and no row is inserted.
     validate_session_input(&input.title, input.status.as_deref())?;
+    // A bogus device id must be a readable validation error, not a
+    // raw SQLite foreign-key failure — same wording as the
+    // session-update path.
+    if let Some(device_id) = &input.device_id {
+        check_device_exists(conn, device_id)?;
+    }
     let id = new_uuid();
     let now = now_utc();
     let status = input.status.clone().unwrap_or_else(|| "in_progress".into());

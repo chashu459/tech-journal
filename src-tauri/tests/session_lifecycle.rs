@@ -395,6 +395,7 @@ fn terminal_to_terminal_keeps_completed_at() {
             &created.id,
             &UpdateExperimentSession {
                 status: Some("abandoned".to_string()),
+                outcome: Some("Gave up: the drive is not worth saving.".to_string()),
                 ..Default::default()
             },
         )
@@ -403,6 +404,10 @@ fn terminal_to_terminal_keeps_completed_at() {
     assert_eq!(
         reclosed.completed_at.as_deref(),
         Some(completed_at.as_str())
+    );
+    assert_eq!(
+        reclosed.outcome.as_deref(),
+        Some("Gave up: the drive is not worth saving.")
     );
 }
 

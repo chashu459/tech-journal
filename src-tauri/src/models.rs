@@ -105,7 +105,8 @@ pub struct NewJournalEntry {
 /// That means a patch CANNOT clear a field to NULL by omission. The two
 /// exceptions are the explicit clear flags below: setting
 /// `clear_device_id` / `clear_session_id` to `true` sets that column to
-/// NULL. Text fields are cleared by sending an empty string (stored as
+/// NULL. A clear flag wins over a supplied value for the same field,
+/// and a value discarded by its clear flag is not validated. Text fields are cleared by sending an empty string (stored as
 /// `""`, which the detail view treats the same as absent); `file_paths`
 /// is cleared by sending an empty array. This keeps the patch semantics
 /// simple and explicit instead of overloading `null` to mean both
@@ -236,6 +237,8 @@ pub struct NewExperimentSession {
 /// [`crate::db::Db::update_experiment_session`]: `clear_device_id`
 /// sets the primary device to NULL, and `clear_outcome` sets the
 /// outcome to NULL (sending an empty outcome string does the same).
+/// A clear flag wins over a supplied value for the same field, and a
+/// value discarded by its clear flag is not validated.
 /// `started_at` is deliberately NOT patchable: closing preserves it
 /// and reopening never touches it. `completed_at` is derived from
 /// the status transition, never set directly by the caller.

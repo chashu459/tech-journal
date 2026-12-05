@@ -64,6 +64,9 @@ export default function App() {
   const [editingSession, setEditingSession] = useState<ExperimentSession | null>(null);
   const [presetSessionId, setPresetSessionId] = useState<string | null>(null);
   const [editorReturn, setEditorReturn] = useState<EditorReturn>({ kind: "journal" });
+  /** Where the entry detail view returns to (Back / Esc / after
+   * delete): the Journal list, or the session it was opened from. */
+  const [detailReturn, setDetailReturn] = useState<EditorReturn>({ kind: "journal" });
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [filters, setFilters] = useState<EntryFilters>({});
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -151,6 +154,7 @@ export default function App() {
     if (!(await leaveEditor())) return;
     setEditorDirty(false);
     editorAutosaveRef.current = null;
+    setDetailReturn({ kind: "journal" });
     setSection(next);
     setView({ kind: "list" });
     if (next === "experiments") setSessionView({ kind: "list" });
@@ -180,19 +184,25 @@ export default function App() {
 
   /** Open an entry from the Journal list: drafts open directly in
    * the editor (so a half-written note is one click from resuming);
-   * published/archived entries open the read-only detail view. */
-  async function openEntry(entry: JournalEntry) {
+   * published/archived entries open the read-only detail view.
+   * `fromSessionId` threads the session return context through when
+   * the entry was opened from a session timeline, so save / cancel /
+   * back returns to that session instead of the Journal list. */
+  async function openEntry(entry: JournalEntry, fromSessionId: string | null = null) {
     if (entry.status === "draft") {
-      await editEntry(entry.id);
+      await editEntry(entry.id, fromSessionId);
       return;
     }
-    await openDetail(entry.id);
+    await openDetail(entry.id, fromSessionId);
   }
 
-  async function openDetail(id: string) {
+  async function openDetail(id: string, fromSessionId: string | null = null) {
     if (!(await leaveEditor())) return;
     setEditorDirty(false);
     editorAutosaveRef.current = null;
+    setDetailReturn(
+      fromSessionId ? { kind: "session", id: fromSessionId } : { kind: "journal" },
+    );
     setView({ kind: "detail", id });
   }
 
@@ -207,12 +217,14 @@ export default function App() {
     setView({ kind: "editor-new" });
   }
 
-  async function editEntry(id: string) {
+  async function editEntry(id: string, fromSessionId: string | null = null) {
     if (!(await leaveEditor())) return;
     setEditorDirty(false);
     editorAutosaveRef.current = null;
     setPresetSessionId(null);
-    setEditorReturn({ kind: "journal" });
+    setEditorReturn(
+      fromSessionId ? { kind: "session", id: fromSessionId } : { kind: "journal" },
+    );
     setEditorLoading(true);
     setSection("journal");
     setView({ kind: "editor-edit", id });
@@ -268,6 +280,17 @@ export default function App() {
     }
   }
 
+  /** Detail view closed (Back / Esc / after delete): back to the
+   * Journal list, or to the session the entry was opened from. */
+  function onDetailBack() {
+    if (detailReturn.kind === "session") {
+      setSection("experiments");
+      setSessionView({ kind: "detail", id: detailReturn.id });
+    } else {
+      setView({ kind: "list" });
+    }
+  }
+
   return (
     <div className="app">
       <Sidebar
@@ -310,8 +333,10 @@ export default function App() {
           <EntryDetail
             entryId={view.id}
             devicesById={devicesById}
-            onBack={() => setView({ kind: "list" })}
-            onEdit={editEntry}
+            onBack={onDetailBack}
+            onEdit={(id) =>
+              editEntry(id, detailReturn.kind === "session" ? detailReturn.id : null)
+            }
             onOpenEntry={openDetail}
             onOpenSession={openSession}
             onChanged={refreshAll}
@@ -396,7 +421,9 @@ export default function App() {
               setSessionView({ kind: "editor-edit", id: s.id });
             }}
             onNewEntry={newEntryInSession}
-            onOpenEntry={openEntry}
+            onOpenEntry={(entry) =>
+              openEntry(entry, sessionView.kind === "detail" ? sessionView.id : null)
+            }
             onChanged={refreshAll}
             onDeleted={() => setSessionView({ kind: "list" })}
           />
