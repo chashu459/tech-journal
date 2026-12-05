@@ -1,0 +1,1342 @@
+//! SQLite persistence layer.
+//!
+//! This module owns *all* database access. The frontend never touches
+//! SQLite; it goes through Tauri commands (`commands.rs`), which call
+//! these methods. Keeping access behind this one `Db` abstraction is also
+//! what will let an encrypted implementation (SQLCipher) replace rusqlite
+//! later without touching callers — see docs/ARCHITECTURE.md.
+//!
+//! Every connection is opened with:
+//! * `PRAGMA foreign_keys = ON` — referential integrity is enforced.
+//! * `PRAGMA journal_mode = WAL` — readers don't block the writer, and a
+//!   crash is less likely to corrupt the database.
+//! * `PRAGMA synchronous = NORMAL` — safe with WAL for a single-user app.
+//! * `PRAGMA busy_timeout = 5000` — tolerate brief contention.
+
+use crate::models::*;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::path::Path;
+use std::sync::Mutex;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DbError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+}
+
+pub type Result<T> = std::result::Result<T, DbError>;
+
+/// Current schema version. Bump when a new migration file is added.
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+/// The single embedded migration, applied in order by [`Db::run_migrations`].
+const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
+
+/// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
+pub fn now_utc() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// A fresh random UUID (v4) as a string.
+pub fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn opt_json(v: &Option<serde_json::Value>) -> Option<String> {
+    v.as_ref().map(|j| j.to_string())
+}
+
+fn parse_opt_json(s: Option<String>) -> rusqlite::Result<Option<serde_json::Value>> {
+    match s {
+        None => Ok(None),
+        Some(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e))),
+    }
+}
+
+// ---------------------------------------------------------------- row mapping
+fn row_device(row: &Row) -> rusqlite::Result<Device> {
+    Ok(Device {
+        id: row.get(0)?,
+        nickname: row.get(1)?,
+        platform: row.get(2)?,
+        os_version: row.get(3)?,
+        hardware_info: parse_opt_json(row.get(4)?)?,
+        device_identifier: row.get(5)?,
+        first_observed_at: row.get(6)?,
+        last_observed_at: row.get(7)?,
+        status: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+fn row_journal_entry(row: &Row) -> rusqlite::Result<JournalEntry> {
+    Ok(JournalEntry {
+        id: row.get(0)?,
+        device_id: row.get(1)?,
+        title: row.get(2)?,
+        entry_type: row.get(3)?,
+        description: row.get(4)?,
+        reason: row.get(5)?,
+        procedure: row.get(6)?,
+        outcome: row.get(7)?,
+        source: row.get(8)?,
+        status: row.get(9)?,
+        occurred_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+fn row_session(row: &Row) -> rusqlite::Result<ExperimentSession> {
+    Ok(ExperimentSession {
+        id: row.get(0)?,
+        device_id: row.get(1)?,
+        title: row.get(2)?,
+        objective: row.get(3)?,
+        description: row.get(4)?,
+        status: row.get(5)?,
+        started_at: row.get(6)?,
+        completed_at: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn row_change(row: &Row) -> rusqlite::Result<ChangeRecord> {
+    Ok(ChangeRecord {
+        id: row.get(0)?,
+        device_id: row.get(1)?,
+        session_id: row.get(2)?,
+        journal_entry_id: row.get(3)?,
+        target: row.get(4)?,
+        action: row.get(5)?,
+        outcome: row.get(6)?,
+        disposition: row.get(7)?,
+        command: row.get(8)?,
+        before_state: row.get(9)?,
+        after_state: row.get(10)?,
+        undo_instructions: row.get(11)?,
+        occurred_at: row.get(12)?,
+        created_at: row.get(13)?,
+        updated_at: row.get(14)?,
+    })
+}
+
+fn row_configuration(row: &Row) -> rusqlite::Result<Configuration> {
+    let value_text: String = row.get(5)?;
+    Ok(Configuration {
+        id: row.get(0)?,
+        device_id: row.get(1)?,
+        source_change_id: row.get(2)?,
+        name: row.get(3)?,
+        category: row.get(4)?,
+        value: serde_json::from_str(&value_text)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+        status: row.get(6)?,
+        verification_status: row.get(7)?,
+        verified_at: row.get(8)?,
+        effective_from: row.get(9)?,
+        effective_until: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
+}
+
+fn row_software(row: &Row) -> rusqlite::Result<Software> {
+    Ok(Software {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        description: row.get(2)?,
+        purpose: row.get(3)?,
+        official_website: row.get(4)?,
+        why_useful: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn row_installation(row: &Row) -> rusqlite::Result<SoftwareInstallation> {
+    Ok(SoftwareInstallation {
+        id: row.get(0)?,
+        software_id: row.get(1)?,
+        device_id: row.get(2)?,
+        version: row.get(3)?,
+        status: row.get(4)?,
+        installed_at: row.get(5)?,
+        removed_at: row.get(6)?,
+        last_verified_at: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+fn row_knowledge_item(row: &Row) -> rusqlite::Result<KnowledgeItem> {
+    Ok(KnowledgeItem {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        title: row.get(2)?,
+        content: row.get(3)?,
+        platform: row.get(4)?,
+        source_url: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn row_attachment(row: &Row) -> rusqlite::Result<Attachment> {
+    Ok(Attachment {
+        id: row.get(0)?,
+        original_filename: row.get(1)?,
+        relative_path: row.get(2)?,
+        mime_type: row.get(3)?,
+        size_bytes: row.get(4)?,
+        sha256: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn row_tag(row: &Row) -> rusqlite::Result<Tag> {
+    Ok(Tag {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        created_at: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
+}
+
+fn row_relationship(row: &Row) -> rusqlite::Result<EntryRelationship> {
+    Ok(EntryRelationship {
+        id: row.get(0)?,
+        from_entry_id: row.get(1)?,
+        to_entry_id: row.get(2)?,
+        relationship_type: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+// ------------------------------------------------------------------ Db struct
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    /// Open (creating if needed) the database at `path`, creating parent
+    /// directories, enabling pragmas, and running pending migrations.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        let db = Db {
+            conn: Mutex::new(conn),
+        };
+        db.run_migrations()?;
+        Ok(db)
+    }
+
+    /// Hand-rolled migration runner. A `schema_migrations` table records
+    /// each applied version; migrations are applied in order, inside a
+    /// transaction, and re-running is a no-op (idempotent).
+    ///
+    /// We deliberately do not use a migration crate: one table and one
+    /// `include_str!` per migration is the entire mechanism, and it keeps
+    /// the dependency list minimal. When migration 0002 is added, append
+    /// its SQL constant and extend the loop below.
+    pub fn run_migrations(&self) -> Result<()> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version    INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );",
+        )?;
+        let applied: Vec<i64> = {
+            let mut stmt =
+                conn.prepare("SELECT version FROM schema_migrations ORDER BY version")?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let migrations: &[(i64, &str)] = &[(1, MIGRATION_0001)];
+        for (version, sql) in migrations {
+            if applied.contains(version) {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![version, now_utc()],
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let v: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(v)
+    }
+
+    /// Raw pragma probe used by tests (journal_mode / foreign_keys).
+    pub fn pragma_string(&self, pragma: &str) -> Result<String> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let v: String = conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))?;
+        Ok(v)
+    }
+
+    pub fn pragma_int(&self, pragma: &str) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let v: i64 = conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0))?;
+        Ok(v)
+    }
+
+    /// Run `f` inside a single transaction on the underlying connection.
+    /// Used by the seed routine so a multi-record scenario is atomic.
+    pub fn in_transaction<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&rusqlite::Transaction) -> Result<T>,
+    {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------ devices
+    pub fn create_device(&self, input: &NewDevice) -> Result<Device> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_device(&conn, input)
+    }
+
+    pub fn get_device(&self, id: &str) -> Result<Option<Device>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, nickname, platform, os_version, hardware_info, device_identifier,
+                    first_observed_at, last_observed_at, status, created_at, updated_at
+             FROM devices WHERE id = ?1",
+            params![id],
+            row_device,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<Device>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, nickname, platform, os_version, hardware_info, device_identifier,
+                    first_observed_at, last_observed_at, status, created_at, updated_at
+             FROM devices ORDER BY nickname",
+        )?;
+        let rows = stmt.query_map([], row_device)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_device(&self, id: &str, patch: &UpdateDevice) -> Result<Device> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut sets: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(v) = &patch.nickname {
+            sets.push("nickname = ?".into());
+            values.push(v.clone().into());
+        }
+        if let Some(v) = &patch.platform {
+            sets.push("platform = ?".into());
+            values.push(v.clone().into());
+        }
+        if let Some(v) = &patch.os_version {
+            sets.push("os_version = ?".into());
+            values.push(v.clone().into());
+        }
+        if let Some(v) = &patch.hardware_info {
+            sets.push("hardware_info = ?".into());
+            values.push(v.to_string().into());
+        }
+        if let Some(v) = &patch.device_identifier {
+            sets.push("device_identifier = ?".into());
+            values.push(v.clone().into());
+        }
+        if let Some(v) = &patch.first_observed_at {
+            sets.push("first_observed_at = ?".into());
+            values.push(v.clone().into());
+        }
+        if let Some(v) = &patch.last_observed_at {
+            sets.push("last_observed_at = ?".into());
+            values.push(v.clone().into());
+        }
+        if let Some(v) = &patch.status {
+            sets.push("status = ?".into());
+            values.push(v.clone().into());
+        }
+        if sets.is_empty() {
+            return self
+                .get_device(id)?
+                .ok_or_else(|| DbError::NotFound(format!("device {id}")));
+        }
+        sets.push("updated_at = ?".into());
+        values.push(now_utc().into());
+        let sql = format!("UPDATE devices SET {} WHERE id = ?", sets.join(", "));
+        values.push(id.to_string().into());
+        let params_refs: Vec<&dyn rusqlite::types::ToSql> = values
+            .iter()
+            .map(|v| v as &dyn rusqlite::types::ToSql)
+            .collect();
+        let changed = conn.execute(&sql, params_refs.as_slice())?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("device {id}")));
+        }
+        drop(conn);
+        self.get_device(id)?
+            .ok_or_else(|| DbError::NotFound(format!("device {id}")))
+    }
+
+    /// Delete a device. Dependent journal entries / sessions / changes /
+    /// configurations keep existing with `device_id` set to NULL by the
+    /// schema's `ON DELETE SET NULL`; installations are removed by CASCADE.
+    pub fn delete_device(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute("DELETE FROM devices WHERE id = ?1", params![id])? > 0)
+    }
+
+    // ------------------------------------------------------- journal entries
+    pub fn create_journal_entry(&self, input: &NewJournalEntry) -> Result<JournalEntry> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_journal_entry(&conn, input)
+    }
+
+    pub fn get_journal_entry(&self, id: &str) -> Result<Option<JournalEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, device_id, title, entry_type, description, reason, procedure, outcome,
+                    source, status, occurred_at, created_at, updated_at
+             FROM journal_entries WHERE id = ?1",
+            params![id],
+            row_journal_entry,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn list_journal_entries(&self) -> Result<Vec<JournalEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, device_id, title, entry_type, description, reason, procedure, outcome,
+                    source, status, occurred_at, created_at, updated_at
+             FROM journal_entries ORDER BY COALESCE(occurred_at, created_at) DESC",
+        )?;
+        let rows = stmt.query_map([], row_journal_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_journal_entry(
+        &self,
+        id: &str,
+        patch: &UpdateJournalEntry,
+    ) -> Result<JournalEntry> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut sets: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        let push = |sets: &mut Vec<String>,
+                    values: &mut Vec<rusqlite::types::Value>,
+                    col: &str,
+                    v: &String| {
+            sets.push(format!("{col} = ?"));
+            values.push(v.clone().into());
+        };
+        if let Some(v) = &patch.device_id {
+            push(&mut sets, &mut values, "device_id", v);
+        }
+        if let Some(v) = &patch.title {
+            push(&mut sets, &mut values, "title", v);
+        }
+        if let Some(v) = &patch.entry_type {
+            push(&mut sets, &mut values, "entry_type", v);
+        }
+        if let Some(v) = &patch.description {
+            push(&mut sets, &mut values, "description", v);
+        }
+        if let Some(v) = &patch.reason {
+            push(&mut sets, &mut values, "reason", v);
+        }
+        if let Some(v) = &patch.procedure {
+            push(&mut sets, &mut values, "procedure", v);
+        }
+        if let Some(v) = &patch.outcome {
+            push(&mut sets, &mut values, "outcome", v);
+        }
+        if let Some(v) = &patch.source {
+            push(&mut sets, &mut values, "source", v);
+        }
+        if let Some(v) = &patch.status {
+            push(&mut sets, &mut values, "status", v);
+        }
+        if let Some(v) = &patch.occurred_at {
+            push(&mut sets, &mut values, "occurred_at", v);
+        }
+        if sets.is_empty() {
+            return self
+                .get_journal_entry(id)?
+                .ok_or_else(|| DbError::NotFound(format!("journal entry {id}")));
+        }
+        sets.push("updated_at = ?".into());
+        values.push(now_utc().into());
+        let sql = format!(
+            "UPDATE journal_entries SET {} WHERE id = ?",
+            sets.join(", ")
+        );
+        values.push(id.to_string().into());
+        let params_refs: Vec<&dyn rusqlite::types::ToSql> = values
+            .iter()
+            .map(|v| v as &dyn rusqlite::types::ToSql)
+            .collect();
+        let changed = conn.execute(&sql, params_refs.as_slice())?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("journal entry {id}")));
+        }
+        drop(conn);
+        self.get_journal_entry(id)?
+            .ok_or_else(|| DbError::NotFound(format!("journal entry {id}")))
+    }
+
+    pub fn delete_journal_entry(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute("DELETE FROM journal_entries WHERE id = ?1", params![id])? > 0)
+    }
+
+    // ------------------------------------------------------------ FTS search
+    /// Full-text search over journal entries. The query is tokenised into
+    /// plain words (anything that is not a letter/digit/underscore is a
+    /// separator) and the words are AND-ed as quoted phrases, so user input
+    /// can never break FTS5 query syntax or inject operators.
+    pub fn search_journal_entries(&self, query: &str) -> Result<Vec<JournalEntry>> {
+        let fts = fts_query(query);
+        if fts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT e.id, e.device_id, e.title, e.entry_type, e.description, e.reason,
+                    e.procedure, e.outcome, e.source, e.status, e.occurred_at, e.created_at, e.updated_at
+             FROM journal_entries e
+             JOIN journal_entries_fts f ON f.rowid = e.rowid
+             WHERE f.journal_entries_fts MATCH ?1
+             ORDER BY rank",
+        )?;
+        let rows = stmt.query_map(params![fts], row_journal_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn search_knowledge_items(&self, query: &str) -> Result<Vec<KnowledgeItem>> {
+        let fts = fts_query(query);
+        if fts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT k.id, k.kind, k.title, k.content, k.platform, k.source_url, k.created_at, k.updated_at
+             FROM knowledge_items k
+             JOIN knowledge_items_fts f ON f.rowid = k.rowid
+             WHERE f.knowledge_items_fts MATCH ?1
+             ORDER BY rank",
+        )?;
+        let rows = stmt.query_map(params![fts], row_knowledge_item)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // --------------------------------------------------- experiment sessions
+    pub fn create_experiment_session(
+        &self,
+        input: &NewExperimentSession,
+    ) -> Result<ExperimentSession> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_session(&conn, input)
+    }
+
+    pub fn get_experiment_session(&self, id: &str) -> Result<Option<ExperimentSession>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, device_id, title, objective, description, status, started_at, completed_at, created_at, updated_at
+             FROM experiment_sessions WHERE id = ?1",
+            params![id],
+            row_session,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn list_changes_for_session(&self, session_id: &str) -> Result<Vec<ChangeRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, device_id, session_id, journal_entry_id, target, action, outcome, disposition,
+                    command, before_state, after_state, undo_instructions, occurred_at, created_at, updated_at
+             FROM change_records WHERE session_id = ?1 ORDER BY COALESCE(occurred_at, created_at)",
+        )?;
+        let rows = stmt.query_map(params![session_id], row_change)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------- change records
+    pub fn create_change_record(&self, input: &NewChangeRecord) -> Result<ChangeRecord> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_change(&conn, input)
+    }
+
+    pub fn get_change_record(&self, id: &str) -> Result<Option<ChangeRecord>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, device_id, session_id, journal_entry_id, target, action, outcome, disposition,
+                    command, before_state, after_state, undo_instructions, occurred_at, created_at, updated_at
+             FROM change_records WHERE id = ?1",
+            params![id],
+            row_change,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    /// Change only the disposition of a change record. The outcome is
+    /// deliberately NOT touched here: a succeeded change that is later
+    /// reverted keeps `outcome = 'succeeded'`.
+    pub fn update_change_disposition(&self, id: &str, disposition: &str) -> Result<ChangeRecord> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let changed = conn.execute(
+            "UPDATE change_records SET disposition = ?1, updated_at = ?2 WHERE id = ?3",
+            params![disposition, now_utc(), id],
+        )?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("change record {id}")));
+        }
+        drop(conn);
+        self.get_change_record(id)?
+            .ok_or_else(|| DbError::NotFound(format!("change record {id}")))
+    }
+
+    // ---------------------------------------------------------- configurations
+    pub fn create_configuration(&self, input: &NewConfiguration) -> Result<Configuration> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_configuration(&conn, input)
+    }
+
+    pub fn get_configuration(&self, id: &str) -> Result<Option<Configuration>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, device_id, source_change_id, name, category, value, status, verification_status,
+                    verified_at, effective_from, effective_until, created_at, updated_at
+             FROM configurations WHERE id = ?1",
+            params![id],
+            row_configuration,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn list_configurations_for_device(&self, device_id: &str) -> Result<Vec<Configuration>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, device_id, source_change_id, name, category, value, status, verification_status,
+                    verified_at, effective_from, effective_until, created_at, updated_at
+             FROM configurations WHERE device_id = ?1 ORDER BY name, created_at",
+        )?;
+        let rows = stmt.query_map(params![device_id], row_configuration)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Supersede a configuration: insert the replacement row and mark the
+    /// old row `superseded` with `effective_until` set — in one
+    /// transaction. The old row's `value` is never modified.
+    pub fn supersede_configuration(
+        &self,
+        old_id: &str,
+        replacement: &NewConfiguration,
+    ) -> Result<Configuration> {
+        self.in_transaction(|tx| {
+            let now = now_utc();
+            let changed = tx.execute(
+                "UPDATE configurations SET status = 'superseded', effective_until = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, old_id],
+            )?;
+            if changed == 0 {
+                return Err(DbError::NotFound(format!("configuration {old_id}")));
+            }
+            insert_configuration(tx, replacement)
+        })
+    }
+
+    // ---------------------------------------------------------------- software
+    pub fn create_software(&self, input: &NewSoftware) -> Result<Software> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_software(&conn, input)
+    }
+
+    pub fn get_software(&self, id: &str) -> Result<Option<Software>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, name, description, purpose, official_website, why_useful, created_at, updated_at
+             FROM software WHERE id = ?1",
+            params![id],
+            row_software,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    pub fn create_installation(
+        &self,
+        input: &NewSoftwareInstallation,
+    ) -> Result<SoftwareInstallation> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_installation(&conn, input)
+    }
+
+    pub fn list_installations_for_device(
+        &self,
+        device_id: &str,
+    ) -> Result<Vec<SoftwareInstallation>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, software_id, device_id, version, status, installed_at, removed_at, last_verified_at, created_at, updated_at
+             FROM software_installations WHERE device_id = ?1 ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![device_id], row_installation)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // ---------------------------------------------------------- knowledge items
+    pub fn create_knowledge_item(&self, input: &NewKnowledgeItem) -> Result<KnowledgeItem> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_knowledge_item(&conn, input)
+    }
+
+    pub fn get_knowledge_item(&self, id: &str) -> Result<Option<KnowledgeItem>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.query_row(
+            "SELECT id, kind, title, content, platform, source_url, created_at, updated_at
+             FROM knowledge_items WHERE id = ?1",
+            params![id],
+            row_knowledge_item,
+        )
+        .optional()
+        .map_err(DbError::from)
+    }
+
+    // -------------------------------------------------------------- attachments
+    pub fn create_attachment(&self, input: &NewAttachment) -> Result<Attachment> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_attachment(&conn, input)
+    }
+
+    pub fn link_attachment_to_journal_entry(
+        &self,
+        entry_id: &str,
+        attachment_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO journal_entry_attachments (journal_entry_id, attachment_id) VALUES (?1, ?2)",
+            params![entry_id, attachment_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn link_attachment_to_change_record(
+        &self,
+        change_id: &str,
+        attachment_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO change_record_attachments (change_record_id, attachment_id) VALUES (?1, ?2)",
+            params![change_id, attachment_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn link_attachment_to_knowledge_item(
+        &self,
+        item_id: &str,
+        attachment_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO knowledge_item_attachments (knowledge_item_id, attachment_id) VALUES (?1, ?2)",
+            params![item_id, attachment_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn attachments_for_journal_entry(&self, entry_id: &str) -> Result<Vec<Attachment>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.original_filename, a.relative_path, a.mime_type, a.size_bytes, a.sha256, a.created_at, a.updated_at
+             FROM attachments a
+             JOIN journal_entry_attachments j ON j.attachment_id = a.id
+             WHERE j.journal_entry_id = ?1 ORDER BY a.original_filename",
+        )?;
+        let rows = stmt.query_map(params![entry_id], row_attachment)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // --------------------------------------------------------------------- tags
+    /// Fetch the tag by name, creating it when missing. Names are
+    /// case-insensitively unique (UNIQUE COLLATE NOCASE in the schema).
+    pub fn get_or_create_tag(&self, name: &str) -> Result<Tag> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        get_or_create_tag_conn(&conn, name)
+    }
+
+    pub fn tag_journal_entry(&self, entry_id: &str, tag_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO journal_entry_tags (journal_entry_id, tag_id) VALUES (?1, ?2)",
+            params![entry_id, tag_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn tag_knowledge_item(&self, item_id: &str, tag_id: &str) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO knowledge_item_tags (knowledge_item_id, tag_id) VALUES (?1, ?2)",
+            params![item_id, tag_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn tags_for_journal_entry(&self, entry_id: &str) -> Result<Vec<Tag>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.name, t.created_at, t.updated_at
+             FROM tags t JOIN journal_entry_tags j ON j.tag_id = t.id
+             WHERE j.journal_entry_id = ?1 ORDER BY t.name",
+        )?;
+        let rows = stmt.query_map(params![entry_id], row_tag)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------- entry relationships
+    pub fn create_entry_relationship(
+        &self,
+        input: &NewEntryRelationship,
+    ) -> Result<EntryRelationship> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        insert_relationship(&conn, input)
+    }
+
+    pub fn relationships_from(&self, entry_id: &str) -> Result<Vec<EntryRelationship>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, from_entry_id, to_entry_id, relationship_type, created_at, updated_at
+             FROM entry_relationships WHERE from_entry_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![entry_id], row_relationship)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+// ------------------------------------------- insert helpers (take &Connection)
+// These take a Connection (or Transaction, which derefs to it) so the seed
+// routine can call them inside a single transaction.
+pub(crate) fn insert_device(conn: &Connection, input: &NewDevice) -> Result<Device> {
+    let id = new_uuid();
+    let now = now_utc();
+    let status = input.status.clone().unwrap_or_else(|| "active".into());
+    conn.execute(
+        "INSERT INTO devices (id, nickname, platform, os_version, hardware_info, device_identifier,
+                              first_observed_at, last_observed_at, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            input.nickname,
+            input.platform,
+            input.os_version,
+            opt_json(&input.hardware_info),
+            input.device_identifier,
+            input.first_observed_at,
+            input.last_observed_at,
+            status,
+            now,
+            now,
+        ],
+    )?;
+    Ok(Device {
+        id,
+        nickname: input.nickname.clone(),
+        platform: input.platform.clone(),
+        os_version: input.os_version.clone(),
+        hardware_info: input.hardware_info.clone(),
+        device_identifier: input.device_identifier.clone(),
+        first_observed_at: input.first_observed_at.clone(),
+        last_observed_at: input.last_observed_at.clone(),
+        status,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_journal_entry(
+    conn: &Connection,
+    input: &NewJournalEntry,
+) -> Result<JournalEntry> {
+    let id = new_uuid();
+    let now = now_utc();
+    let source = input.source.clone().unwrap_or_else(|| "manual".into());
+    let status = input.status.clone().unwrap_or_else(|| "draft".into());
+    conn.execute(
+        "INSERT INTO journal_entries (id, device_id, title, entry_type, description, reason, procedure,
+                                     outcome, source, status, occurred_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            id,
+            input.device_id,
+            input.title,
+            input.entry_type,
+            input.description,
+            input.reason,
+            input.procedure,
+            input.outcome,
+            source,
+            status,
+            input.occurred_at,
+            now,
+            now,
+        ],
+    )?;
+    Ok(JournalEntry {
+        id,
+        device_id: input.device_id.clone(),
+        title: input.title.clone(),
+        entry_type: input.entry_type.clone(),
+        description: input.description.clone(),
+        reason: input.reason.clone(),
+        procedure: input.procedure.clone(),
+        outcome: input.outcome.clone(),
+        source,
+        status,
+        occurred_at: input.occurred_at.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_session(
+    conn: &Connection,
+    input: &NewExperimentSession,
+) -> Result<ExperimentSession> {
+    let id = new_uuid();
+    let now = now_utc();
+    let status = input.status.clone().unwrap_or_else(|| "in_progress".into());
+    conn.execute(
+        "INSERT INTO experiment_sessions (id, device_id, title, objective, description, status,
+                                         started_at, completed_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id,
+            input.device_id,
+            input.title,
+            input.objective,
+            input.description,
+            status,
+            input.started_at,
+            input.completed_at,
+            now,
+            now,
+        ],
+    )?;
+    Ok(ExperimentSession {
+        id,
+        device_id: input.device_id.clone(),
+        title: input.title.clone(),
+        objective: input.objective.clone(),
+        description: input.description.clone(),
+        status,
+        started_at: input.started_at.clone(),
+        completed_at: input.completed_at.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_change(conn: &Connection, input: &NewChangeRecord) -> Result<ChangeRecord> {
+    let id = new_uuid();
+    let now = now_utc();
+    let disposition = input
+        .disposition
+        .clone()
+        .unwrap_or_else(|| "unknown".into());
+    conn.execute(
+        "INSERT INTO change_records (id, device_id, session_id, journal_entry_id, target, action, outcome,
+                                    disposition, command, before_state, after_state, undo_instructions,
+                                    occurred_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            id,
+            input.device_id,
+            input.session_id,
+            input.journal_entry_id,
+            input.target,
+            input.action,
+            input.outcome,
+            disposition,
+            input.command,
+            input.before_state,
+            input.after_state,
+            input.undo_instructions,
+            input.occurred_at,
+            now,
+            now,
+        ],
+    )?;
+    Ok(ChangeRecord {
+        id,
+        device_id: input.device_id.clone(),
+        session_id: input.session_id.clone(),
+        journal_entry_id: input.journal_entry_id.clone(),
+        target: input.target.clone(),
+        action: input.action.clone(),
+        outcome: input.outcome.clone(),
+        disposition,
+        command: input.command.clone(),
+        before_state: input.before_state.clone(),
+        after_state: input.after_state.clone(),
+        undo_instructions: input.undo_instructions.clone(),
+        occurred_at: input.occurred_at.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_configuration(
+    conn: &Connection,
+    input: &NewConfiguration,
+) -> Result<Configuration> {
+    let id = new_uuid();
+    let now = now_utc();
+    let status = input.status.clone().unwrap_or_else(|| "unknown".into());
+    let verification_status = input
+        .verification_status
+        .clone()
+        .unwrap_or_else(|| "unverified".into());
+    let value_text = input.value.to_string();
+    conn.execute(
+        "INSERT INTO configurations (id, device_id, source_change_id, name, category, value, status,
+                                    verification_status, verified_at, effective_from, effective_until,
+                                    created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            id,
+            input.device_id,
+            input.source_change_id,
+            input.name,
+            input.category,
+            value_text,
+            status,
+            verification_status,
+            input.verified_at,
+            input.effective_from,
+            input.effective_until,
+            now,
+            now,
+        ],
+    )?;
+    Ok(Configuration {
+        id,
+        device_id: input.device_id.clone(),
+        source_change_id: input.source_change_id.clone(),
+        name: input.name.clone(),
+        category: input.category.clone(),
+        value: input.value.clone(),
+        status,
+        verification_status,
+        verified_at: input.verified_at.clone(),
+        effective_from: input.effective_from.clone(),
+        effective_until: input.effective_until.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_software(conn: &Connection, input: &NewSoftware) -> Result<Software> {
+    let id = new_uuid();
+    let now = now_utc();
+    conn.execute(
+        "INSERT INTO software (id, name, description, purpose, official_website, why_useful, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            input.name,
+            input.description,
+            input.purpose,
+            input.official_website,
+            input.why_useful,
+            now,
+            now,
+        ],
+    )?;
+    Ok(Software {
+        id,
+        name: input.name.clone(),
+        description: input.description.clone(),
+        purpose: input.purpose.clone(),
+        official_website: input.official_website.clone(),
+        why_useful: input.why_useful.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_installation(
+    conn: &Connection,
+    input: &NewSoftwareInstallation,
+) -> Result<SoftwareInstallation> {
+    let id = new_uuid();
+    let now = now_utc();
+    let status = input.status.clone().unwrap_or_else(|| "unknown".into());
+    conn.execute(
+        "INSERT INTO software_installations (id, software_id, device_id, version, status, installed_at,
+                                            removed_at, last_verified_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id,
+            input.software_id,
+            input.device_id,
+            input.version,
+            status,
+            input.installed_at,
+            input.removed_at,
+            input.last_verified_at,
+            now,
+            now,
+        ],
+    )?;
+    Ok(SoftwareInstallation {
+        id,
+        software_id: input.software_id.clone(),
+        device_id: input.device_id.clone(),
+        version: input.version.clone(),
+        status,
+        installed_at: input.installed_at.clone(),
+        removed_at: input.removed_at.clone(),
+        last_verified_at: input.last_verified_at.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_knowledge_item(
+    conn: &Connection,
+    input: &NewKnowledgeItem,
+) -> Result<KnowledgeItem> {
+    let id = new_uuid();
+    let now = now_utc();
+    conn.execute(
+        "INSERT INTO knowledge_items (id, kind, title, content, platform, source_url, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            input.kind,
+            input.title,
+            input.content,
+            input.platform,
+            input.source_url,
+            now,
+            now,
+        ],
+    )?;
+    Ok(KnowledgeItem {
+        id,
+        kind: input.kind.clone(),
+        title: input.title.clone(),
+        content: input.content.clone(),
+        platform: input.platform.clone(),
+        source_url: input.source_url.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_attachment(conn: &Connection, input: &NewAttachment) -> Result<Attachment> {
+    let id = new_uuid();
+    let now = now_utc();
+    conn.execute(
+        "INSERT INTO attachments (id, original_filename, relative_path, mime_type, size_bytes, sha256, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            input.original_filename,
+            input.relative_path,
+            input.mime_type,
+            input.size_bytes,
+            input.sha256,
+            now,
+            now,
+        ],
+    )?;
+    Ok(Attachment {
+        id,
+        original_filename: input.original_filename.clone(),
+        relative_path: input.relative_path.clone(),
+        mime_type: input.mime_type.clone(),
+        size_bytes: input.size_bytes,
+        sha256: input.sha256.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn get_or_create_tag_conn(conn: &Connection, name: &str) -> Result<Tag> {
+    let existing: Option<Tag> = conn
+        .query_row(
+            "SELECT id, name, created_at, updated_at FROM tags WHERE name = ?1 COLLATE NOCASE",
+            params![name],
+            row_tag,
+        )
+        .optional()?;
+    if let Some(tag) = existing {
+        return Ok(tag);
+    }
+    let id = new_uuid();
+    let now = now_utc();
+    conn.execute(
+        "INSERT INTO tags (id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, name, now, now],
+    )?;
+    Ok(Tag {
+        id,
+        name: name.to_string(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+pub(crate) fn insert_relationship(
+    conn: &Connection,
+    input: &NewEntryRelationship,
+) -> Result<EntryRelationship> {
+    let id = new_uuid();
+    let now = now_utc();
+    conn.execute(
+        "INSERT INTO entry_relationships (id, from_entry_id, to_entry_id, relationship_type, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, input.from_entry_id, input.to_entry_id, input.relationship_type, now, now],
+    )?;
+    Ok(EntryRelationship {
+        id,
+        from_entry_id: input.from_entry_id.clone(),
+        to_entry_id: input.to_entry_id.clone(),
+        relationship_type: input.relationship_type.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+/// Build a safe FTS5 MATCH expression: split the query into word tokens and
+/// AND them as quoted phrases. Returns an empty string when there is nothing
+/// searchable, so callers can skip the query entirely.
+fn fts_query(query: &str) -> String {
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn now_utc_is_iso8601_utc() {
+        let ts = now_utc();
+        assert!(ts.ends_with('Z'), "expected trailing Z: {ts}");
+        assert_eq!(ts.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ: {ts}");
+        assert!(chrono::DateTime::parse_from_rfc3339(&ts.replace('Z', "+00:00")).is_ok());
+    }
+
+    #[test]
+    fn new_uuid_is_v4_and_unique() {
+        let a = new_uuid();
+        let b = new_uuid();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 36);
+        assert_eq!(
+            a.chars().nth(14),
+            Some('4'),
+            "version nibble must be 4: {a}"
+        );
+        assert!(uuid::Uuid::parse_str(&a).is_ok());
+    }
+
+    #[test]
+    fn fts_query_quotes_and_ands_terms() {
+        assert_eq!(fts_query("iCloud junction"), "\"iCloud\" AND \"junction\"");
+        assert_eq!(fts_query("mklink /J"), "\"mklink\" AND \"J\"");
+        // Operators and quotes in user input are neutralised into separators.
+        assert_eq!(fts_query("a OR b"), "\"a\" AND \"OR\" AND \"b\"");
+        assert_eq!(fts_query("   "), "");
+    }
+}

@@ -1,0 +1,27 @@
+# Rust / Tauri
+/target/
+src-tauri/target/
+src-tauri/gen/
+**/*.rs.bk
+
+# Node / frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# macOS / editors
+.DS_Store
+*.swp
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# App data (never commit a real database)
+*.db
+*.db-wal
+*.db-shm
+
+# Env
+.env
+.env.*
