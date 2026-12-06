@@ -7,8 +7,6 @@ import {
   type CommandActivity,
   type CommandFilters,
   type Device,
-  type ExperimentSession,
-  type JournalEntry,
   type QueueDrainReport,
 } from "../lib/types";
 import CommandDetail from "./CommandDetail";
@@ -43,6 +41,10 @@ interface ActivityPageProps {
    * counts and clears a stale drain error. Does NOT reload Activity
    * (this page loads itself after its own mutations). */
   onChanged: () => void;
+  /** Open a session's detail view — used after creating a session
+   * from the selection. App refreshes its lists first, so the new
+   * session is present when the user navigates back. */
+  onOpenSession: (id: string) => void;
 }
 
 interface CommandGroup {
@@ -78,6 +80,7 @@ export default function ActivityPage({
   drainReport,
   drainError,
   onChanged,
+  onOpenSession,
 }: ActivityPageProps) {
   const [filters, setFilters] = useState<CommandFilters>({});
   const [rows, setRows] = useState<CommandActivity[]>([]);
@@ -96,10 +99,28 @@ export default function ActivityPage({
   // of selected commands before anything is persisted.
   const [linkKind, setLinkKind] = useState<LinkKind | null>(null);
   const [linkCandidates, setLinkCandidates] = useState<LinkCandidate[]>([]);
+  // While candidates are loading the panel shows a loading state,
+  // not the empty-list copy — the list is empty until the load
+  // finishes, and "no entries yet" would be a lie (M1). A separate
+  // load error is shown in the panel instead of the empty copy.
+  const [linkLoading, setLinkLoading] = useState(false);
+  const [linkLoadError, setLinkLoadError] = useState<string | null>(null);
+  // Monotonic id for the latest openLinkPanel call. Only that call's
+  // results are applied: switching kinds mid-load must not let the
+  // slower first load overwrite the second kind's candidates (M1).
+  const linkRequestRef = useRef(0);
   const [linkSearch, setLinkSearch] = useState("");
   const [linkTargetId, setLinkTargetId] = useState("");
   const [linkBusy, setLinkBusy] = useState(false);
   const [linkNotice, setLinkNotice] = useState<string | null>(null);
+  // Create-session panel (Part 2): title + optional description for
+  // a new session built from the current selection. Shares the
+  // panel conventions of the link flow — required field, confirm
+  // step naming the count, selection cleared only on success.
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createTitle, setCreateTitle] = useState("");
+  const [createDescription, setCreateDescription] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
 
   const load = useCallback(
     async (offset: number, append: boolean) => {
@@ -279,35 +300,83 @@ export default function ActivityPage({
   /** Open the link panel for one target kind, loading the candidates
    * on demand (entries and sessions are App-level data, but Activity
    * loads its own lists only when the user asks to link — the same
-   * pattern SessionDetail uses for its entries). */
+   * pattern SessionDetail uses for its entries). The candidates are
+   * cleared and a loading state is shown immediately, so the panel
+   * never shows stale targets from the other kind or a false "no
+   * entries yet" while loading (M1); a request id guards the async
+   * load, so only the latest open's results are applied. */
   async function openLinkPanel(kind: LinkKind) {
+    const requestId = ++linkRequestRef.current;
+    setCreateOpen(false);
     setLinkKind(kind);
     setLinkSearch("");
     setLinkTargetId("");
     setLinkNotice(null);
+    setLinkCandidates([]);
+    setLinkLoading(true);
+    setLinkLoadError(null);
     setError(null);
     try {
-      if (kind === "entry") {
-        const entries: JournalEntry[] = await api.listEntries();
-        setLinkCandidates(
-          entries.map((e) => ({
-            id: e.id,
-            title: e.title,
-            detail: `${entryTypeLabel(e.entry_type)} · ${formatDate(e.occurred_at ?? e.created_at)} · ${e.status}`,
-          })),
-        );
-      } else {
-        const sessions: ExperimentSession[] = await api.listSessions();
-        setLinkCandidates(
-          sessions.map((s) => ({
-            id: s.id,
-            title: s.title,
-            detail: `${sessionStatusLabel(s.status)} · Started ${formatDate(s.started_at)}`,
-          })),
-        );
-      }
+      const candidates =
+        kind === "entry"
+          ? (await api.listEntries()).map((e) => ({
+              id: e.id,
+              title: e.title,
+              detail: `${entryTypeLabel(e.entry_type)} · ${formatDate(e.occurred_at ?? e.created_at)} · ${e.status}`,
+            }))
+          : (await api.listSessions()).map((s) => ({
+              id: s.id,
+              title: s.title,
+              detail: `${sessionStatusLabel(s.status)} · Started ${formatDate(s.started_at)}`,
+            }));
+      // A newer open superseded this one — its results own the panel.
+      if (linkRequestRef.current !== requestId) return;
+      setLinkCandidates(candidates);
     } catch (e) {
+      if (linkRequestRef.current !== requestId) return;
+      setLinkLoadError(String(e));
+    } finally {
+      if (linkRequestRef.current === requestId) setLinkLoading(false);
+    }
+  }
+
+  /** Open the create-session panel for the current selection. The
+   * link panel closes — the two panels are mutually exclusive. */
+  function openCreatePanel() {
+    setLinkKind(null);
+    setCreateOpen(true);
+    setCreateTitle("");
+    setCreateDescription("");
+    setLinkNotice(null);
+    setError(null);
+  }
+
+  /** Create the session and link the selection to it. The selection
+   * is cleared ONLY on success — on failure it is preserved so the
+   * user can retry without re-selecting. On success the new session
+   * opens (via the App-level navigation prop). */
+  async function confirmCreate() {
+    const title = createTitle.trim();
+    if (title === "") return;
+    const ids = [...selectedIds];
+    setCreateBusy(true);
+    setError(null);
+    try {
+      const session = await api.createSessionWithCommands(
+        title,
+        createDescription.trim() === "" ? null : createDescription.trim(),
+        ids,
+      );
+      setSelectedIds(new Set());
+      lastIndexRef.current = null;
+      setCreateOpen(false);
+      onOpenSession(session.id);
+    } catch (e) {
+      // Keep the selection and the panel open: the failure is shown
+      // above and the user can retry or fix the title.
       setError(String(e));
+    } finally {
+      setCreateBusy(false);
     }
   }
 
@@ -559,6 +628,14 @@ export default function ActivityPage({
                 >
                   Link to session…
                 </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={openCreatePanel}
+                  disabled={busy}
+                >
+                  Create session…
+                </button>
                 {hasMore && (
                   <span className="field-hint">
                     Only loaded commands are selected — Show more loads the rest.
@@ -580,7 +657,15 @@ export default function ActivityPage({
                   ? "The commands link to the entry only — they are not linked to the entry's session."
                   : "This is a direct session link — the commands are not linked to any journal entry."}
               </p>
-              {linkCandidates.length === 0 ? (
+              {linkLoading ? (
+                <p className="field-hint">Loading…</p>
+              ) : linkLoadError ? (
+                <p className="field-hint">
+                  Couldn't load{" "}
+                  {linkKind === "entry" ? "journal entries" : "experiment sessions"}:{" "}
+                  {linkLoadError} Try closing and reopening this panel.
+                </p>
+              ) : linkCandidates.length === 0 ? (
                 <p className="field-hint">
                   {linkKind === "entry"
                     ? "No journal entries yet — create one from the Journal tab first."
@@ -621,27 +706,86 @@ export default function ActivityPage({
                       {linkTarget.title}”?
                     </p>
                   )}
-                  <div className="btn-row">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => confirmLink()}
-                      disabled={linkBusy || linkTargetId === ""}
-                    >
-                      {linkBusy
-                        ? "Linking…"
-                        : `Link ${selectedCount} ${selectedCount === 1 ? "command" : "commands"}`}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      onClick={() => setLinkKind(null)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
                 </>
               )}
+              <div className="btn-row">
+                {linkTarget && (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => confirmLink()}
+                    disabled={linkBusy || linkTargetId === ""}
+                  >
+                    {linkBusy
+                      ? "Linking…"
+                      : `Link ${selectedCount} ${selectedCount === 1 ? "command" : "commands"}`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  onClick={() => setLinkKind(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </section>
+          )}
+
+          {createOpen && selectedCount > 0 && (
+            <section className="lifecycle-panel" aria-label="Create session from selected commands">
+              <h3>
+                Create session from {selectedCount}{" "}
+                {selectedCount === 1 ? "command" : "commands"}
+              </h3>
+              <p className="field-hint">
+                The new session starts in progress, and the commands link directly to it — no
+                journal entry is created.
+              </p>
+              <div className="qe-field">
+                <label htmlFor="create-title">Session title</label>
+                <input
+                  id="create-title"
+                  className="title-input"
+                  value={createTitle}
+                  onChange={(e) => setCreateTitle(e.target.value)}
+                  placeholder="e.g. Troubleshoot the flaky drain test"
+                  autoFocus
+                />
+              </div>
+              <div className="qe-field">
+                <label htmlFor="create-description">Description (optional)</label>
+                <textarea
+                  id="create-description"
+                  value={createDescription}
+                  onChange={(e) => setCreateDescription(e.target.value)}
+                  placeholder="What are you trying to accomplish?"
+                  rows={3}
+                />
+              </div>
+              {createTitle.trim() !== "" && (
+                <p>
+                  Create session “{createTitle.trim()}” with {selectedCount}{" "}
+                  {selectedCount === 1 ? "command" : "commands"}?
+                </p>
+              )}
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => confirmCreate()}
+                  disabled={createBusy || createTitle.trim() === ""}
+                >
+                  {createBusy ? "Creating…" : "Create session"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-quiet"
+                  onClick={() => setCreateOpen(false)}
+                >
+                  Cancel
+                </button>
+              </div>
             </section>
           )}
 

@@ -556,6 +556,21 @@ pub fn link_commands_to_session(
         .map_err(|e| e.to_string())
 }
 
+/// Create a new experiment session from selected commands (see
+/// `Db::create_session_with_commands`): one transaction creates the
+/// session (in_progress, no outcome) and links every command
+/// directly to it. Returns the created session.
+#[tauri::command]
+pub fn create_session_with_commands(
+    db: State<'_, Db>,
+    title: String,
+    description: Option<String>,
+    command_ids: Vec<String>,
+) -> Result<ExperimentSession, String> {
+    db.create_session_with_commands(&title, description.as_deref(), &command_ids)
+        .map_err(|e| e.to_string())
+}
+
 /// Remove one entry↔command association. Returns false when no such
 /// association exists. Only the link is removed — the entry and the
 /// command are untouched.

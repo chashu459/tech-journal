@@ -123,6 +123,15 @@ export const api = {
     invoke<number>("link_commands_to_entry", { entryId, commandIds }),
   linkCommandsToSession: (sessionId: string, commandIds: string[]) =>
     invoke<number>("link_commands_to_session", { sessionId, commandIds }),
+  // Create a session from selected commands: one transaction creates
+  // the session (in_progress, no outcome) and links the commands
+  // directly to it. Returns the created session.
+  createSessionWithCommands: (title: string, description: string | null, commandIds: string[]) =>
+    invoke<ExperimentSession>("create_session_with_commands", {
+      title,
+      description,
+      commandIds,
+    }),
   // Unlinking removes only the association, never the command or entry.
   unlinkCommandFromEntry: (entryId: string, commandId: string) =>
     invoke<boolean>("unlink_command_from_entry", { entryId, commandId }),

@@ -2859,6 +2859,83 @@ impl Db {
         })
     }
 
+    /// Create a new experiment session from selected commands, and
+    /// link those commands directly to it — all in one transaction.
+    /// The session starts `in_progress` with no outcome and no
+    /// `completed_at`, and no journal entry is created. The title
+    /// must be non-blank and at least one command id must be
+    /// supplied; every command id must exist, or nothing is written
+    /// (no orphan session, no partial links) and a readable error
+    /// is returned. Duplicate ids in one call are deduplicated, so
+    /// a repeated id links once.
+    pub fn create_session_with_commands(
+        &self,
+        title: &str,
+        description: Option<&str>,
+        command_ids: &[String],
+    ) -> Result<ExperimentSession> {
+        self.in_transaction(|tx| {
+            validate_session_title(title)?;
+            if command_ids.is_empty() {
+                return Err(DbError::InvalidInput(
+                    "at least one command is required to create a session from a selection"
+                        .to_string(),
+                ));
+            }
+            // Deduplicate, preserving order, so a repeated id links
+            // once instead of being validated and inserted twice.
+            let mut seen = std::collections::HashSet::new();
+            let mut unique: Vec<&String> = Vec::new();
+            for id in command_ids {
+                if seen.insert(id.as_str()) {
+                    unique.push(id);
+                }
+            }
+            let mut missing: Vec<String> = Vec::new();
+            for id in &unique {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM command_activity WHERE id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    missing.push((*id).clone());
+                }
+            }
+            if !missing.is_empty() {
+                return Err(DbError::InvalidInput(format!(
+                    "unknown command{}: {}",
+                    if missing.len() == 1 { "" } else { "s" },
+                    missing.join(", ")
+                )));
+            }
+            let session = insert_session(
+                tx,
+                &NewExperimentSession {
+                    device_id: None,
+                    title: title.trim().to_string(),
+                    objective: None,
+                    description: description
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty()),
+                    status: Some("in_progress".to_string()),
+                    started_at: None,
+                    completed_at: None,
+                    outcome: None,
+                },
+            )?;
+            let now = now_utc();
+            for id in unique {
+                tx.execute(
+                    "INSERT OR IGNORE INTO experiment_session_commands \
+                     (session_id, command_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![session.id, id, now],
+                )?;
+            }
+            Ok(session)
+        })
+    }
+
     /// Remove one entry↔command association. Returns false when no
     /// such association exists. Only the link is removed — the entry
     /// and the command are untouched, and a direct session link for

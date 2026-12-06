@@ -105,6 +105,13 @@ async function main() {
         sessionLinks: {},
         // When set, the next link call throws (failure injection).
         failNextLink: false,
+        // When set, the next list call throws (M1 load-failure check).
+        failNextList: false,
+        // When set, that kind's list call takes ~600ms (M1 race check).
+        slowEntryList: false,
+        slowSessionList: false,
+        // When set, the next create-session call throws (failure injection).
+        failNextCreate: false,
         // Per-command invocation counts, so the test can tell what a
         // background drain reloaded (H5: the journal list must not
         // reload on the 30s drain tick).
@@ -148,8 +155,16 @@ async function main() {
           switch (cmd) {
             case "app_info": return { name: "TechJournal", version: "0.1.0", data_dir: "/Users/chashu/Library/Application Support/TechJournal", database_path: "/Users/chashu/Library/Application Support/TechJournal/database/techjournal.db", platform: "macos" };
             case "list_devices": return [{ id: "dev-mac", nickname: "MacBook Pro", platform: "macos", os_version: null, hardware_info: null, device_identifier: "test-mac", first_observed_at: null, last_observed_at: null, status: "active" }];
-            case "list_journal_entries": return tj.entries;
-            case "list_experiment_sessions": return tj.sessions;
+            case "list_journal_entries": {
+              if (tj.failNextList) { tj.failNextList = false; throw new Error("list failed (injected failure)"); }
+              if (tj.slowEntryList) await new Promise((r) => setTimeout(r, 600));
+              return tj.entries;
+            }
+            case "list_experiment_sessions": {
+              if (tj.failNextList) { tj.failNextList = false; throw new Error("list failed (injected failure)"); }
+              if (tj.slowSessionList) await new Promise((r) => setTimeout(r, 600));
+              return tj.sessions;
+            }
             case "list_tags": return [];
             case "tags_for_entry": return [];
             case "get_journal_entry_detail": {
@@ -159,7 +174,7 @@ async function main() {
                 .map((id) => tj.commands.find((c) => c.id === id))
                 .filter(Boolean)
                 .sort((a, b) => (a.occurred_at < b.occurred_at ? -1 : 1));
-              return { entry: e, tags: [], session: tj.sessions.find((s) => s.id === e.session_id) || null, attachments: [], related: [], commands: cmds };
+              return { entry: e, tags: [], session: tj.sessions.find((s) => s.id === e.session_id) || null, attachments: [], related: e.id === "entry-1" ? [{ entry_id: "entry-2", title: "Investigate slow boot", relationship_type: "references", direction: "to" }] : [], commands: cmds };
             }
             case "get_experiment_session_detail": {
               const s = tj.sessions.find((x) => x.id === args.id);
@@ -212,6 +227,21 @@ async function main() {
               if (!set || !set.has(args.commandId)) return false;
               set.delete(args.commandId);
               return true;
+            }
+            case "create_session_with_commands": {
+              if (tj.failNextCreate) { tj.failNextCreate = false; throw new Error("create failed (injected failure)"); }
+              const title = (args.title || "").trim();
+              if (!title) throw new Error("invalid input: session title must not be empty");
+              if (!args.commandIds || args.commandIds.length === 0) throw new Error("invalid input: at least one command is required");
+              for (const id of args.commandIds) {
+                if (!tj.commands.some((c) => c.id === id)) throw new Error("invalid input: unknown command: " + id);
+              }
+              const now = new Date().toISOString();
+              const s = { id: "session-created-" + (tj.sessions.length + 1), device_id: null, title, objective: null, description: args.description ?? null, status: "in_progress", started_at: now, completed_at: null, outcome: null, created_at: now, updated_at: now };
+              tj.sessions.push(s);
+              const set = (tj.sessionLinks[s.id] = tj.sessionLinks[s.id] || new Set());
+              for (const id of new Set(args.commandIds)) set.add(id);
+              return s;
             }
             case "device_entry_counts": return [];
             case "session_entry_counts": return [];
@@ -554,6 +584,54 @@ async function main() {
     await linkPanel.getByRole("button", { name: "Cancel" }).click();
     await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
 
+    // --- M1: link-panel candidate race + loading / false-empty states.
+    // Slow the entry list so the panel sits in its loading state.
+    await page.evaluate(() => { window.__tj.slowEntryList = true; });
+    await boxes.nth(0).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Link to entry…" }).click();
+    await linkPanel.waitFor({ timeout: 5000 });
+    let m1Panel = await linkPanel.textContent();
+    check("link panel shows a loading state while candidates load", m1Panel.includes("Loading"), m1Panel);
+    check(
+      "link panel does not claim no entries while loading",
+      !m1Panel.includes("No journal entries yet"),
+      m1Panel,
+    );
+    // Switch kinds mid-load: the slow entry load must not overwrite
+    // the session candidates when it finally resolves.
+    await page.locator(".list-toolbar").getByRole("button", { name: "Link to session…" }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll("#link-target option")].some((o) => o.textContent.includes("Move iCloud Photos to D:")),
+      null, { timeout: 5000 },
+    );
+    await page.waitForTimeout(800);
+    const m1Options = await page.locator("#link-target option").allTextContents().then((a) => a.join("|"));
+    check(
+      "switching link kind mid-load keeps the session candidates",
+      m1Options.includes("Move iCloud Photos to D:") && !m1Options.includes("Fix the iCloud junction"),
+      m1Options,
+    );
+    await page.evaluate(() => { window.__tj.slowEntryList = false; });
+    await linkPanel.getByRole("button", { name: "Cancel" }).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+    // Load failure shows the failure copy, not the false empty copy.
+    await page.evaluate(() => { window.__tj.failNextList = true; });
+    await boxes.nth(0).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Link to entry…" }).click();
+    await linkPanel.waitFor({ timeout: 5000 });
+    await page.waitForFunction(
+      () => document.querySelector(".lifecycle-panel")?.textContent.includes("Couldn't load"),
+      null, { timeout: 5000 },
+    );
+    m1Panel = await linkPanel.textContent();
+    check(
+      "link load failure shows failure copy, not false empty state",
+      m1Panel.includes("Couldn't load journal entries") && !m1Panel.includes("No journal entries yet"),
+      m1Panel,
+    );
+    await linkPanel.getByRole("button", { name: "Cancel" }).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+
     // --- entry detail shows linked commands and unlinks one
     await page.locator(".nav-item", { hasText: "Journal" }).click();
     await page.locator(".entry-card", { hasText: "Fix the iCloud junction" }).click();
@@ -631,12 +709,95 @@ async function main() {
       null, { timeout: 5000 },
     );
     check("via-entry link opens the entry", true);
+    // M2: a related-entry hop from the entry detail keeps the
+    // session return context — Back must return to the session,
+    // not the Journal list.
+    await page.getByRole("button", { name: /Investigate slow boot/ }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Investigate slow boot",
+      null, { timeout: 5000 },
+    );
+    check("related entry opens from the entry detail", true);
+    await page.getByRole("button", { name: "← Back to Journal" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Move iCloud Photos to D:",
+      null, { timeout: 5000 },
+    );
+    check("back from a related entry returns to the session", true);
+    // Back from the entry itself (re-opened via its via-entry link)
+    // also returns to the session.
+    await npmRow.getByRole("button", { name: "Fix the iCloud junction" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Fix the iCloud junction",
+      null, { timeout: 5000 },
+    );
     await page.getByRole("button", { name: "← Back to Journal" }).click();
     await page.waitForFunction(
       () => document.querySelector(".detail h2")?.textContent === "Move iCloud Photos to D:",
       null, { timeout: 5000 },
     );
     check("back from the entry returns to the session", true);
+
+    // --- create session from selection: failure preserves selection
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await page.evaluate(() => { window.__tj.failNextCreate = true; });
+    await boxes.nth(0).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Create session…" }).click();
+    const createPanel = page.locator(".lifecycle-panel", { hasText: "Create session from" });
+    await createPanel.waitFor({ timeout: 5000 });
+    await page.locator("#create-title").fill("Doomed session");
+    await createPanel.getByRole("button", { name: "Create session", exact: true }).click();
+    await page.locator(".error-box").waitFor({ timeout: 5000 });
+    const createError = await page.locator(".error-box").first().textContent();
+    check("create failure shows the error", /create failed/.test(createError), createError);
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("selection preserved after failed create", /1 of 10 selected/.test(toolbar), toolbar);
+    await createPanel.getByRole("button", { name: "Cancel" }).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+
+    // --- create session from selection: success opens the new session
+    await boxes.nth(0).click();
+    await boxes.nth(1).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Create session…" }).click();
+    await createPanel.waitFor({ timeout: 5000 });
+    check(
+      "create panel names the count",
+      (await createPanel.textContent()).includes("Create session from 2 commands"),
+      await createPanel.textContent(),
+    );
+    await page.locator("#create-title").fill("Smoke session");
+    await page.locator("#create-description").fill("Built from the smoke test");
+    check(
+      "create confirmation names the title and count",
+      (await createPanel.textContent()).includes("Create session “Smoke session” with 2 commands?"),
+      await createPanel.textContent(),
+    );
+    await createPanel.getByRole("button", { name: "Create session", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Smoke session",
+      null, { timeout: 5000 },
+    );
+    const createdText = await page.locator(".detail").textContent();
+    check(
+      "new session starts in progress with the commands linked",
+      createdText.includes("In progress") &&
+        createdText.includes("npm run build") &&
+        createdText.includes("Get-ChildItem"),
+      createdText.slice(0, 400),
+    );
+    // Back to the Experiments list: the new session is there, and
+    // returning to Activity shows the selection was cleared.
+    await page.getByRole("button", { name: "← Back to Experiments" }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll(".session-main")].some((el) => el.textContent.includes("Smoke session")),
+      null, { timeout: 5000 },
+    );
+    check("new session appears in the Experiments list", true);
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("create success clears the selection", /10 commands/.test(toolbar), toolbar);
 
     // --- clear all (last, destructive to the stub)
     await page.locator(".nav-item", { hasText: "Activity" }).click();

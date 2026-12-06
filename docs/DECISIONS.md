@@ -1226,6 +1226,50 @@ fix is one line — `openDetail` now switches to the journal section;
 returning (Back / Esc) already restores the session via
 `detailReturn`. Covered by the smoke test's via-entry round trip.
 
+### Link panel: request guard, loading state, distinct load error (audit M1, 2026-12-06)
+
+The 2026-12-06 associations audit found the link panel in
+`ActivityPage` could briefly show the wrong kind's targets: it set
+`linkKind` immediately but applied the candidates only after the
+awaited list call, with no guard — switching kinds mid-load let the
+slower first call overwrite the second kind's list. The backend
+rejected any mismatched pick, so no wrong link was possible, but
+the failure was confusing. The same code path also rendered a
+false "No journal entries yet" while candidates were still loading
+(the list starts empty) and on load failure. Fixed with a
+monotonic request id (only the latest open's results apply), the
+candidates cleared plus a "Loading…" state on open, and a distinct
+panel-local load-failure message. The create-session panel reuses
+the same panel conventions.
+
+### Related entries keep the session return context (audit M2, 2026-12-06)
+
+The audit found that opening a related entry from an entry detail
+dropped the session return context: `EntryDetail`'s related-entry
+buttons called `onOpenEntry` wired directly to `openDetail`, which
+unconditionally reset `detailReturn` to journal — so Back from the
+related entry landed on the Journal list instead of the session.
+Fixed by threading the current session `detailReturn` through in
+`App.tsx` (same pattern as the Edit button beside it). Covered by
+a smoke check: session → entry → related entry → Back returns to
+the session.
+
+### Create session from selected commands (2026-12-06)
+
+From Activity: select one or more commands, choose "Create
+session…", enter a required title and optional description, and
+confirm. `Db::create_session_with_commands` creates the session
+(`in_progress`, no outcome, no `completed_at`) and links every
+selected command directly to it through
+`experiment_session_commands` in **one** transaction — a blank
+title, an empty selection, or an unknown command id fails the
+whole operation with no orphan session and no partial links.
+Duplicate ids in one call are deduplicated. No journal entry is
+created and no existing relationship is touched. The frontend
+clears the selection only on success (on failure it is preserved
+with the panel open) and opens the new session detail, after
+refreshing App's lists so the session is present on Back.
+
 ### Command capture is best-effort observation, not an authoritative audit log
 
 Recorded as an accepted limitation by the 2026-12-05 independent

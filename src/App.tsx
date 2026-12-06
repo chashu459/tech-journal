@@ -444,7 +444,13 @@ export default function App() {
             onEdit={(id) =>
               editEntry(id, detailReturn.kind === "session" ? detailReturn.id : null)
             }
-            onOpenEntry={openDetail}
+            // Related entries keep the session return context: opening
+            // one from an entry that was itself opened from a session
+            // must still return to that session on Back (M2). Without
+            // this, openDetail would reset detailReturn to journal.
+            onOpenEntry={(id) =>
+              openDetail(id, detailReturn.kind === "session" ? detailReturn.id : null)
+            }
             onOpenSession={openSession}
             onChanged={refreshAll}
           />
@@ -567,6 +573,13 @@ export default function App() {
             drainReport={lastDrainReport}
             drainError={drainError}
             onChanged={handleActivityChanged}
+            // Creating a session from the selection: refresh the
+            // lists first so the new session is present when the
+            // user navigates back from its detail view.
+            onOpenSession={async (id) => {
+              await refreshAll();
+              await openSession(id);
+            }}
           />
         )}
         {section === "settings" && (
