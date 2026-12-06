@@ -91,13 +91,17 @@ Rules:
 
 ## Data model
 
-Schema: `src-tauri/migrations/0001_initial.sql` plus
-`0002_journal_editor_fields.sql`, `0003_recovery_instructions.sql`,
-and `0004_session_outcome.sql` (below). Entities:
+Schema: `src-tauri/migrations/0001_initial.sql` through
+`0008_command_activity_seq.sql` (below). Current schema version is 8
+(see `CURRENT_SCHEMA_VERSION` in `src-tauri/src/db.rs`). Entities:
 
-- `devices` — one row per computer. Identity is the UUID; the optional
-  `device_identifier` is opaque and never trusted as identity, because
-  an OS reinstall can change OS-issued identifiers.
+- `devices` — one row per computer. Identity is the UUID; the
+  `device_identifier` is the canonical hostname (lowercase, no
+  trailing `.local`) used to match captured commands to their device
+  row, and `raw_identifier` keeps the hostname exactly as reported.
+  The UUID is the row's identity — an OS reinstall must not orphan
+  the device's history — but matching runs on the canonical
+  identifier; see `docs/COMMAND_CAPTURE.md`, "Device identity".
 - `journal_entries` — deliberately documented information; `device_id`
   is nullable for general knowledge. Migration 0002 added `commands`
   (multiline text, never executed), `file_paths` (JSON array of
@@ -267,8 +271,8 @@ preferences, currently collection settings). Indexes:
 `(occurred_at DESC)` for the Activity list,
 `(device_id, occurred_at DESC)` for per-device browsing, and
 `(terminal_session_id, occurred_at ASC)` for terminal-session
-grouping. `CURRENT_SCHEMA_VERSION` is 5; tests migrate a hand-built
-0004 database to 5 and verify old rows survive.
+grouping. Tests migrate a hand-built 0004 database to 5 and verify
+old rows survive.
 
 Migration 0006 (`0006_command_important.sql`) adds `important`
 (INTEGER 0/1) to `command_activity` plus an index on
@@ -276,11 +280,34 @@ Migration 0006 (`0006_command_important.sql`) adds `important`
 flag is set at ingestion (the drain stars a command matching the
 important lists in force then) or by hand from a command's detail
 view — never computed from the current lists, so changing the lists
-never rewrites history. `CURRENT_SCHEMA_VERSION` is 6; tests migrate
-a hand-built 0005 database to 6 and verify old rows read back
-unstarred. New commands: `set_important_patterns`,
-`set_command_activity_important`; `CommandFilters.important_only`
-filters server-side.
+never rewrites history. Tests migrate a hand-built 0005 database to
+6 and verify old rows read back unstarred. New commands:
+`set_important_patterns`, `set_command_activity_important`;
+`CommandFilters.important_only` filters server-side.
+
+Migration 0007 (`0007_device_raw_identifier.sql`) adds
+`raw_identifier` to `devices`: the hostname exactly as the machine
+reported it at registration, kept for display and troubleshooting,
+while `device_identifier` holds the canonical form (lowercase, no
+trailing `.local`) used to match captured commands. Existing rows
+are backfilled from the stored identifier. Tests migrate a
+hand-built 0006 database to 7 and verify the backfill and that a
+pre-canonicalisation row is still findable by its canonical form.
+
+Migration 0008 (`0008_command_activity_seq.sql`) adds `seq` to
+`command_activity`: a monotonic per-insert sequence assigned at
+drain time (`MAX(seq) + 1` per row inside the drain transaction).
+The Activity list orders by `occurred_at DESC, seq DESC`, so
+commands executed in the same second appear in drain order instead
+of by random UUID. Historical rows are backfilled with
+`seq = rowid` (original insertion order). The index on `seq` is
+deliberately not unique — two processes draining at the same instant
+could compute the same next value, and a unique index would turn
+that race into a swallowed insert (ingestion uses
+`INSERT OR IGNORE`). Tests migrate a hand-built 0007 database to 8
+and verify the backfill order, and that same-second commands list
+in drain order with stable pagination. `CURRENT_SCHEMA_VERSION` is
+8.
 
 ## Full-text search (FTS5)
 

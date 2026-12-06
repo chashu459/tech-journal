@@ -15,7 +15,7 @@
 
 use crate::models::*;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -36,7 +36,7 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
@@ -45,6 +45,8 @@ const MIGRATION_0003: &str = include_str!("../migrations/0003_recovery_instructi
 const MIGRATION_0004: &str = include_str!("../migrations/0004_session_outcome.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_command_activity.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_command_important.sql");
+const MIGRATION_0007: &str = include_str!("../migrations/0007_device_raw_identifier.sql");
+const MIGRATION_0008: &str = include_str!("../migrations/0008_command_activity_seq.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -78,11 +80,12 @@ fn row_device(row: &Row) -> rusqlite::Result<Device> {
         os_version: row.get(3)?,
         hardware_info: parse_opt_json(row.get(4)?)?,
         device_identifier: row.get(5)?,
-        first_observed_at: row.get(6)?,
-        last_observed_at: row.get(7)?,
-        status: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
+        raw_identifier: row.get(6)?,
+        first_observed_at: row.get(7)?,
+        last_observed_at: row.get(8)?,
+        status: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
     })
 }
 
@@ -438,7 +441,7 @@ const SETTING_IMPORTANT_DIRECTORIES: &str = "collection.important_directories";
 /// [`row_command_activity`] MUST use this exact list, in this order.
 const COMMAND_ACTIVITY_COLUMNS: &str = "id, device_id, device_identifier, command_text, \
     occurred_at, duration_ms, working_directory, shell, shell_version, exit_code, status, \
-    terminal_session_id, source, important, created_at, updated_at";
+    terminal_session_id, source, important, seq, created_at, updated_at";
 
 fn row_command_activity(row: &Row) -> rusqlite::Result<CommandActivity> {
     Ok(CommandActivity {
@@ -456,8 +459,9 @@ fn row_command_activity(row: &Row) -> rusqlite::Result<CommandActivity> {
         terminal_session_id: row.get(11)?,
         source: row.get(12)?,
         important: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
+        seq: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
     })
 }
 
@@ -549,6 +553,103 @@ pub fn validate_exclusion_patterns(patterns: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Files in `dir` left by an interrupted drain: `commands.drain-*.jsonl`.
+/// A missing or unreadable directory is no leftovers, not an error.
+fn leftover_drain_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("commands.drain-") && name.ends_with(".jsonl") {
+            out.push(entry.path());
+        }
+    }
+    out
+}
+
+/// A unique name for a rotated queue file: process id plus a
+/// nanosecond timestamp, so two processes rotating at once never
+/// collide.
+fn drain_file_name() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("commands.drain-{}-{nanos}.jsonl", std::process::id())
+}
+
+/// Non-empty lines in `bytes` (blank and whitespace-only lines
+/// ignored). Byte-based, so it never corrupts or miscounts on
+/// non-UTF-8 content.
+fn count_non_empty_lines(bytes: &[u8]) -> i64 {
+    bytes
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()))
+        .count() as i64
+}
+
+/// Lines still waiting to be ingested: the live queue file plus any
+/// leftover drain files. A partial line counts as one. A missing
+/// file counts as zero.
+fn count_pending_lines(queue_path: &Path) -> i64 {
+    let mut count = match std::fs::read(queue_path) {
+        Ok(b) => count_non_empty_lines(&b),
+        Err(_) => 0,
+    };
+    let dir = queue_path.parent().unwrap_or_else(|| Path::new("."));
+    for file in leftover_drain_files(dir) {
+        if let Ok(b) = std::fs::read(&file) {
+            count += count_non_empty_lines(&b);
+        }
+    }
+    count
+}
+
+/// Resolve a reported device identifier to a registered device row,
+/// comparing canonical (lowercase, no trailing `.local`) forms, so a
+/// hook reporting `MacBook.local` matches a device registered as
+/// `macbook`. Fetches all devices (a handful of rows) and compares in
+/// Rust, because the normalisation is not a plain SQL equality. When
+/// two rows normalise to the same identifier (two physical machines
+/// sharing a hostname), the oldest registration wins — the stable
+/// device UUID design in docs/DECISIONS.md is the long-term fix for
+/// that case.
+fn resolve_device_id(conn: &Connection, identifier: &str) -> Result<Option<String>> {
+    let wanted = crate::device_detect::normalize_device_identifier(identifier);
+    let mut stmt = conn
+        .prepare("SELECT id, device_identifier FROM devices ORDER BY created_at ASC, rowid ASC")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    for row in rows {
+        let (id, stored) = row?;
+        let stored = stored.unwrap_or_default();
+        if crate::device_detect::normalize_device_identifier(&stored) == wanted {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// Normalise a validated RFC3339 timestamp to UTC `Z` form, so a
+/// line with a numeric offset (`+02:00`) sorts with the `Z`
+/// timestamps the hooks emit. Validation has already proven it
+/// parses, so an unparseable value is passed through unchanged
+/// (defensive only — the drain validates first).
+fn normalize_occurred_at(occurred_at: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(occurred_at) {
+        Ok(dt) => dt
+            .with_timezone(&chrono::Utc)
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
+        Err(_) => occurred_at.to_string(),
+    }
+}
+
 fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
@@ -583,6 +684,21 @@ fn setting_string_list(conn: &Connection, key: &str) -> Result<Vec<String>> {
             DbError::InvalidInput(format!("stored setting '{key}' is not a string list"))
         }),
     }
+}
+
+/// Read the collection settings from a connection (or transaction).
+/// Used by `Db::get_collection_settings` and by the atomic
+/// `Db::update_collection_settings`, which reads and writes under
+/// one lock inside one transaction (M5).
+fn get_collection_settings_conn(conn: &Connection) -> Result<CollectionSettings> {
+    Ok(CollectionSettings {
+        enabled: setting_bool(conn, SETTING_COLLECTION_ENABLED, false)?,
+        paused: setting_bool(conn, SETTING_COLLECTION_PAUSED, false)?,
+        exclude_commands: setting_string_list(conn, SETTING_EXCLUDE_COMMANDS)?,
+        exclude_directories: setting_string_list(conn, SETTING_EXCLUDE_DIRECTORIES)?,
+        important_commands: setting_string_list(conn, SETTING_IMPORTANT_COMMANDS)?,
+        important_directories: setting_string_list(conn, SETTING_IMPORTANT_DIRECTORIES)?,
+    })
 }
 
 fn store_collection_settings(conn: &Connection, settings: &CollectionSettings) -> Result<()> {
@@ -628,9 +744,35 @@ enum IngestOutcome {
     Duplicate,
 }
 
-/// Whether a queued command is important under the lists in force:
-/// its text contains any important-commands pattern, or its working
-/// directory starts with any important-directories prefix. Same
+/// Whether working directory `dir` is inside (or exactly) the
+/// directory `pattern` — the one directory-matching rule for the
+/// whole app (M7): `dir == pattern`, or `dir` starts with `pattern`
+/// plus a path separator. A trailing `/` on the pattern is ignored
+/// (except the root pattern `/`, which matches every absolute path).
+/// The sibling-prefix trap is exactly what the boundary prevents:
+/// `/Users/example/secret` must not match
+/// `/Users/example/secret-project`. Both `/` and `\` count as
+/// separators, so Windows paths from the PowerShell hook are judged
+/// the same way that hook judged them; POSIX shells only ever see
+/// `/` (a backslash in a POSIX directory name is a pathological
+/// edge case, not a separator). Case-sensitive everywhere (M4) —
+/// the same rule the hooks and the Activity preview use.
+pub fn matches_directory_pattern(dir: &str, pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    let pat = pattern.strip_suffix('/').unwrap_or(pattern);
+    if pat.is_empty() {
+        // The pattern was exactly "/": root matches every absolute path.
+        return dir.starts_with('/');
+    }
+    if dir == pat {
+        return true;
+    }
+    dir.starts_with(&format!("{pat}/")) || dir.starts_with(&format!("{pat}\\"))
+}
+
+/// Whether a queued command matches the important lists, with
 /// substring/prefix semantics as the exclusion checks in the hooks.
 /// Pure, so it is easy to test and to reuse. Evaluated once, at
 /// ingestion — changing the lists later never changes stars on
@@ -649,7 +791,7 @@ pub fn command_matches_important(
     if let Some(dir) = &q.working_directory {
         if important_directories
             .iter()
-            .any(|p| dir.starts_with(p.as_str()))
+            .any(|p| matches_directory_pattern(dir, p))
         {
             return true;
         }
@@ -673,31 +815,38 @@ fn ingest_queued_command_conn(
     q: &QueuedCommand,
     important_commands: &[String],
     important_directories: &[String],
+    next_seq: &mut i64,
 ) -> Result<IngestOutcome> {
+    // Resolve the reported identifier against registered devices by
+    // canonical form, so `MacBook.local` from a hook matches a device
+    // registered as `macbook`. The raw identifier is still stored on
+    // the row for troubleshooting.
     let device_id: Option<String> = match &q.device_identifier {
-        Some(identifier) => conn
-            .query_row(
-                "SELECT id FROM devices WHERE device_identifier = ?1",
-                params![identifier],
-                |r| r.get(0),
-            )
-            .optional()?,
+        Some(identifier) => resolve_device_id(conn, identifier)?,
         None => None,
     };
     let now = now_utc();
     let important = command_matches_important(q, important_commands, important_directories);
+    // Store the timestamp normalised to UTC `Z`, so an offset
+    // timestamp sorts with the `Z` timestamps the hooks emit.
+    let occurred_at = normalize_occurred_at(&q.occurred_at);
+    // Monotonic insertion sequence (migration 0008): the caller
+    // seeds `next_seq` from `MAX(seq)` once per drain transaction
+    // and this function advances it only when a row is actually
+    // inserted — duplicates keep the seq of the row already stored.
+    let seq = *next_seq;
     let rows = conn.execute(
         "INSERT OR IGNORE INTO command_activity
             (id, device_id, device_identifier, command_text, occurred_at, duration_ms,
              working_directory, shell, shell_version, exit_code, status,
-             terminal_session_id, source, important, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+             terminal_session_id, source, important, seq, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             q.id,
             device_id,
             q.device_identifier,
             q.command_text,
-            q.occurred_at,
+            occurred_at,
             q.duration_ms,
             q.working_directory,
             q.shell,
@@ -707,11 +856,13 @@ fn ingest_queued_command_conn(
             q.terminal_session_id,
             q.source,
             important,
+            seq,
             now,
             now,
         ],
     )?;
     Ok(if rows == 1 {
+        *next_seq += 1;
         IngestOutcome::Inserted
     } else {
         IngestOutcome::Duplicate
@@ -721,6 +872,13 @@ fn ingest_queued_command_conn(
 // ------------------------------------------------------------------ Db struct
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Serialises drain (and clear) operations within this process.
+    /// Cross-process safety does not depend on this lock: queue
+    /// rotation is an atomic rename and ingestion is idempotent
+    /// (`INSERT OR IGNORE`), so two processes draining at once can
+    /// only duplicate work, never lose lines. Lock order is always
+    /// `drain_lock` first, then `conn` — never the reverse.
+    drain_lock: Mutex<()>,
 }
 
 impl Db {
@@ -735,8 +893,13 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        // Owner-only permissions: the database holds command text,
+        // which can contain secrets. Best-effort — the 0700 data
+        // directory is the primary protection.
+        let _ = crate::paths::restrict_file_permissions(path);
         let db = Db {
             conn: Mutex::new(conn),
+            drain_lock: Mutex::new(()),
         };
         db.run_migrations()?;
         Ok(db)
@@ -772,6 +935,8 @@ impl Db {
             (4, MIGRATION_0004),
             (5, MIGRATION_0005),
             (6, MIGRATION_0006),
+            (7, MIGRATION_0007),
+            (8, MIGRATION_0008),
         ];
         for (version, sql) in migrations {
             if applied.contains(version) {
@@ -834,7 +999,7 @@ impl Db {
         let conn = self.conn.lock().expect("db mutex poisoned");
         conn.query_row(
             "SELECT id, nickname, platform, os_version, hardware_info, device_identifier,
-                    first_observed_at, last_observed_at, status, created_at, updated_at
+                    raw_identifier, first_observed_at, last_observed_at, status, created_at, updated_at
              FROM devices WHERE id = ?1",
             params![id],
             row_device,
@@ -847,7 +1012,7 @@ impl Db {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, nickname, platform, os_version, hardware_info, device_identifier,
-                    first_observed_at, last_observed_at, status, created_at, updated_at
+                    raw_identifier, first_observed_at, last_observed_at, status, created_at, updated_at
              FROM devices ORDER BY nickname",
         )?;
         let rows = stmt.query_map([], row_device)?;
@@ -880,6 +1045,10 @@ impl Db {
         }
         if let Some(v) = &patch.device_identifier {
             sets.push("device_identifier = ?".into());
+            values.push(v.clone().into());
+        }
+        if let Some(v) = &patch.raw_identifier {
+            sets.push("raw_identifier = ?".into());
             values.push(v.clone().into());
         }
         if let Some(v) = &patch.first_observed_at {
@@ -1940,19 +2109,35 @@ impl Db {
         Ok(out)
     }
 
-    /// Look a device up by its (opaque, unique) `device_identifier` —
-    /// used by `register_current_device` for idempotency.
+    /// Look a device up by its `device_identifier`, comparing
+    /// canonical (lowercase, no trailing `.local`) forms — used by
+    /// `register_current_device` for idempotency and by
+    /// `resolve_current_device`. A device registered before
+    /// canonicalisation (e.g. as `MacBook.local`) still matches a
+    /// lookup for `macbook`. When two rows normalise to the same
+    /// identifier (two physical machines sharing a hostname), the
+    /// oldest registration wins; see docs/DECISIONS.md for the
+    /// stable device UUID that will eventually replace this.
     pub fn get_device_by_identifier(&self, identifier: &str) -> Result<Option<Device>> {
+        let wanted = crate::device_detect::normalize_device_identifier(identifier);
         let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.query_row(
+        // Oldest registration wins; `created_at` has second
+        // precision, so `rowid` (true insertion order) breaks
+        // same-second ties.
+        let mut stmt = conn.prepare(
             "SELECT id, nickname, platform, os_version, hardware_info, device_identifier,
-                    first_observed_at, last_observed_at, status, created_at, updated_at
-             FROM devices WHERE device_identifier = ?1",
-            params![identifier],
-            row_device,
-        )
-        .optional()
-        .map_err(DbError::from)
+                    raw_identifier, first_observed_at, last_observed_at, status, created_at, updated_at
+             FROM devices ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], row_device)?;
+        for row in rows {
+            let device = row?;
+            let stored = device.device_identifier.clone().unwrap_or_default();
+            if crate::device_detect::normalize_device_identifier(&stored) == wanted {
+                return Ok(Some(device));
+            }
+        }
+        Ok(None)
     }
 
     /// Copy a file from `source_path` into `attachments_dir` under a
@@ -2073,13 +2258,24 @@ impl Db {
     /// stored: disabled, not paused, no exclusions).
     pub fn get_collection_settings(&self) -> Result<CollectionSettings> {
         let conn = self.conn.lock().expect("db mutex poisoned");
-        Ok(CollectionSettings {
-            enabled: setting_bool(&conn, SETTING_COLLECTION_ENABLED, false)?,
-            paused: setting_bool(&conn, SETTING_COLLECTION_PAUSED, false)?,
-            exclude_commands: setting_string_list(&conn, SETTING_EXCLUDE_COMMANDS)?,
-            exclude_directories: setting_string_list(&conn, SETTING_EXCLUDE_DIRECTORIES)?,
-            important_commands: setting_string_list(&conn, SETTING_IMPORTANT_COMMANDS)?,
-            important_directories: setting_string_list(&conn, SETTING_IMPORTANT_DIRECTORIES)?,
+        get_collection_settings_conn(&conn)
+    }
+
+    /// Apply a mutation to the collection settings atomically (M5):
+    /// the read, the mutation, and the six-key write happen under
+    /// one connection lock inside one transaction, so concurrent
+    /// updates cannot clobber each other and a failure mid-write
+    /// rolls back instead of leaving half the keys updated. The
+    /// four `set_collection_*` methods below all go through this.
+    pub fn update_collection_settings<F>(&self, f: F) -> Result<CollectionSettings>
+    where
+        F: FnOnce(&mut CollectionSettings),
+    {
+        self.in_transaction(|tx| {
+            let mut settings = get_collection_settings_conn(tx)?;
+            f(&mut settings);
+            store_collection_settings(tx, &settings)?;
+            Ok(settings)
         })
     }
 
@@ -2087,20 +2283,12 @@ impl Db {
     /// The caller (a Tauri command) rewrites the hook state files
     /// afterwards; the database alone does not stop the hooks.
     pub fn set_collection_enabled(&self, enabled: bool) -> Result<CollectionSettings> {
-        let mut settings = self.get_collection_settings()?;
-        settings.enabled = enabled;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        store_collection_settings(&conn, &settings)?;
-        Ok(settings)
+        self.update_collection_settings(|s| s.enabled = enabled)
     }
 
     /// Pause or resume collection. Returns the updated settings.
     pub fn set_collection_paused(&self, paused: bool) -> Result<CollectionSettings> {
-        let mut settings = self.get_collection_settings()?;
-        settings.paused = paused;
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        store_collection_settings(&conn, &settings)?;
-        Ok(settings)
+        self.update_collection_settings(|s| s.paused = paused)
     }
 
     /// Replace both exclusion lists. Returns the updated settings.
@@ -2111,12 +2299,12 @@ impl Db {
     ) -> Result<CollectionSettings> {
         validate_exclusion_patterns(exclude_commands)?;
         validate_exclusion_patterns(exclude_directories)?;
-        let mut settings = self.get_collection_settings()?;
-        settings.exclude_commands = exclude_commands.to_vec();
-        settings.exclude_directories = exclude_directories.to_vec();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        store_collection_settings(&conn, &settings)?;
-        Ok(settings)
+        let exclude_commands = exclude_commands.to_vec();
+        let exclude_directories = exclude_directories.to_vec();
+        self.update_collection_settings(|s| {
+            s.exclude_commands = exclude_commands;
+            s.exclude_directories = exclude_directories;
+        })
     }
 
     /// Replace both important lists. Returns the updated settings.
@@ -2130,61 +2318,191 @@ impl Db {
     ) -> Result<CollectionSettings> {
         validate_exclusion_patterns(important_commands)?;
         validate_exclusion_patterns(important_directories)?;
-        let mut settings = self.get_collection_settings()?;
-        settings.important_commands = important_commands.to_vec();
-        settings.important_directories = important_directories.to_vec();
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        store_collection_settings(&conn, &settings)?;
-        Ok(settings)
+        let important_commands = important_commands.to_vec();
+        let important_directories = important_directories.to_vec();
+        self.update_collection_settings(|s| {
+            s.important_commands = important_commands;
+            s.important_directories = important_directories;
+        })
     }
 
     /// Drain the command queue file into the database.
     ///
-    /// Only complete lines are consumed: the snapshot is cut at its
-    /// last newline, so a line a hook is still appending stays in the
-    /// file for the next drain instead of being read torn. After the
-    /// batch is stored, the consumed prefix is removed while any
-    /// bytes appended during the drain are preserved. A missing queue
-    /// file is an empty drain, not an error.
+    /// The drain is rotation-based, so concurrent writers and
+    /// concurrent drains cannot lose lines:
     ///
-    /// Invalid lines (malformed JSON, failed validation) are counted
-    /// and skipped — they are consumed, never left to poison the
-    /// queue. Duplicate ids are counted and skipped. Lines past the
-    /// cap are dropped oldest-first and counted as overflow.
-    /// Ingestion does not depend on collection being enabled: lines
-    /// in the queue were captured while it was, and the hooks are the
-    /// ones that stop writing when disabled or paused.
+    /// 1. Leftover `commands.drain-*.jsonl` files from an interrupted
+    ///    drain are ingested first (crash recovery — ingestion is
+    ///    idempotent, so lines already stored are counted as
+    ///    duplicates, never stored twice).
+    /// 2. The live queue file is renamed aside atomically. Hooks
+    ///    append to the queue *path*, so after the rename they create
+    ///    a fresh file; a shell that already had the file open keeps
+    ///    writing to the rotated file, which step 3 still catches.
+    /// 3. The rotated file is ingested, re-checking for late writes
+    ///    until it is stable, then deleted (or rewritten to contain
+    ///    only a torn partial tail — see `drain_one_file`).
+    ///
+    /// Drains are serialised in this process by `drain_lock`. Two
+    /// processes draining at once are still safe: the rename is
+    /// atomic (one of them gets the file, the other finds nothing),
+    /// and both ingest idempotently.
+    ///
+    /// Only complete lines are consumed: a line a hook is still
+    /// appending stays for the next drain instead of being read torn.
+    /// A missing queue file is an empty drain, not an error.
+    ///
+    /// Invalid lines (malformed JSON, failed validation, or not valid
+    /// UTF-8) are counted and skipped — they are consumed, never left
+    /// to poison the queue, and never stored half-corrupted.
+    /// Duplicate ids are counted and skipped. Lines past the cap are
+    /// dropped oldest-first and counted as overflow. Ingestion does
+    /// not depend on collection being enabled: lines in the queue
+    /// were captured while it was, and the hooks are the ones that
+    /// stop writing when disabled or paused.
+    ///
+    /// `remaining` counts the lines still waiting after the drain:
+    /// the live queue file plus any leftover drain files. A partial
+    /// line waiting for completion counts as one.
     pub fn drain_command_queue(&self, queue_path: &Path) -> Result<QueueDrainReport> {
-        let bytes = match std::fs::read(queue_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(QueueDrainReport {
-                    ingested: 0,
-                    duplicates: 0,
-                    invalid: 0,
-                    dropped_overflow: 0,
-                    remaining: 0,
-                });
-            }
-            Err(e) => return Err(e.into()),
+        let _guard = self.drain_lock.lock().expect("drain mutex poisoned");
+        let mut total = QueueDrainReport {
+            ingested: 0,
+            duplicates: 0,
+            invalid: 0,
+            dropped_overflow: 0,
+            remaining: 0,
         };
-        // Consume only up to the last newline: a final partial line is
-        // a hook mid-append and stays for the next drain.
-        let consumed_len = match bytes.iter().rposition(|&b| b == b'\n') {
-            Some(i) => i + 1,
-            None => 0,
-        };
-        if consumed_len == 0 {
-            return Ok(QueueDrainReport {
-                ingested: 0,
-                duplicates: 0,
-                invalid: 0,
-                dropped_overflow: 0,
-                remaining: 0,
-            });
+        let queue_dir = queue_path.parent().unwrap_or_else(|| Path::new("."));
+        // 1. Recover leftovers from interrupted drains, oldest first.
+        let mut leftovers = leftover_drain_files(queue_dir);
+        leftovers.sort();
+        for file in leftovers {
+            total.add_assign(self.drain_one_file(&file)?);
         }
-        let text = String::from_utf8_lossy(&bytes[..consumed_len]);
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        // 2. Rotate the live queue aside.
+        let drain_path = queue_dir.join(drain_file_name());
+        match std::fs::rename(queue_path, &drain_path) {
+            Ok(()) => {
+                total.add_assign(self.drain_one_file(&drain_path)?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        total.remaining = count_pending_lines(queue_path);
+        // The queue file may have been recreated by a hook since
+        // the rotation (with default permissions): tighten it while
+        // we are here. Best-effort; the 0700 queue directory is the
+        // primary protection.
+        let _ = crate::paths::restrict_file_permissions(queue_path);
+        Ok(total)
+    }
+
+    /// Ingest one rotated (or leftover) queue file, re-checking for
+    /// late writes from a shell that already had the file open when
+    /// it was rotated, until the file is stable.
+    ///
+    /// Complete lines are ingested; a trailing partial line is never
+    /// ingested torn. When the file is stable with a partial tail —
+    /// the hook was killed mid-write — the file is rewritten to
+    /// contain only that tail, so the tail can never corrupt the
+    /// following line (a torn prefix glued to the next line would
+    /// parse as one invalid line and destroy a valid command). The
+    /// tail-only file is picked up again by the next drain: if the
+    /// line ever completes, it is ingested then.
+    ///
+    /// Residual limitation: a shell that opened the queue file
+    /// before the rotation and writes after the final stability
+    /// check — but before the file is deleted or rewritten — writes
+    /// to an unlinked inode and that one command is lost. The window
+    /// is the sub-millisecond gap between the last check and the
+    /// delete/rewrite, and it needs a command to finish in exactly
+    /// that instant; the old truncating write lost every command
+    /// appended in a much wider window.
+    fn drain_one_file(&self, path: &Path) -> Result<QueueDrainReport> {
+        let mut total = QueueDrainReport {
+            ingested: 0,
+            duplicates: 0,
+            invalid: 0,
+            dropped_overflow: 0,
+            remaining: 0,
+        };
+        // Bytes of this file already ingested as complete lines.
+        let mut consumed = 0usize;
+        for _ in 0..4 {
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(total),
+                Err(e) => return Err(e.into()),
+            };
+            if bytes.len() < consumed {
+                // The file shrank: another process finished it (its
+                // rewrite to tail-only or its delete). What is left
+                // is picked up by the next drain.
+                return Ok(total);
+            }
+            if bytes.len() == consumed {
+                // Stable and fully consumed.
+                let _ = std::fs::remove_file(path);
+                return Ok(total);
+            }
+            let pending = &bytes[consumed..];
+            let complete_len = match pending.iter().rposition(|&b| b == b'\n') {
+                Some(i) => i + 1,
+                None => 0,
+            };
+            let (complete, tail) = pending.split_at(complete_len);
+            total.add_assign(self.ingest_complete_lines(complete)?);
+            consumed += complete_len;
+            let len_now = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) as usize;
+            if len_now != bytes.len() {
+                // The file grew while we were ingesting: a shell
+                // that already had it open wrote more. Loop and
+                // ingest the new bytes too.
+                continue;
+            }
+            if tail.is_empty() {
+                let _ = std::fs::remove_file(path);
+            } else {
+                // Stable with a torn tail: keep only the tail.
+                crate::atomic_file::write_atomic(path, tail)?;
+            }
+            return Ok(total);
+        }
+        // Still growing after several passes (a very large command
+        // written in many chunks): leave the file for the next drain.
+        // What was ingested stays ingested; the rest is picked up
+        // then, deduplicated by INSERT OR IGNORE.
+        Ok(total)
+    }
+
+    /// Ingest the complete lines of one byte slice (up to and
+    /// including its last newline). Lines are parsed as strict UTF-8:
+    /// a line with invalid UTF-8 bytes is counted invalid, never
+    /// lossy-converted into a corrupted command. Blank lines are
+    /// ignored. The whole batch is one transaction, judged against
+    /// the important lists read once at its start.
+    fn ingest_complete_lines(&self, complete: &[u8]) -> Result<QueueDrainReport> {
+        let mut report = QueueDrainReport {
+            ingested: 0,
+            duplicates: 0,
+            invalid: 0,
+            dropped_overflow: 0,
+            remaining: 0,
+        };
+        if complete.is_empty() {
+            return Ok(report);
+        }
+        let mut lines: Vec<&str> = Vec::new();
+        for raw in complete.split(|&b| b == b'\n') {
+            if raw.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            match std::str::from_utf8(raw) {
+                Ok(line) => lines.push(line),
+                Err(_) => report.invalid += 1,
+            }
+        }
         let total = lines.len() as i64;
         let (kept, dropped_overflow) = if total > MAX_QUEUE_LINES as i64 {
             (
@@ -2194,6 +2512,7 @@ impl Db {
         } else {
             (&lines[..], 0)
         };
+        report.dropped_overflow = dropped_overflow;
         let (ingested, duplicates, invalid) = self.in_transaction(|tx| {
             // Read the important lists once for the whole drain, so
             // every line in this batch is judged against the same
@@ -2201,6 +2520,18 @@ impl Db {
             // the batch.
             let important_commands = setting_string_list(tx, SETTING_IMPORTANT_COMMANDS)?;
             let important_directories = setting_string_list(tx, SETTING_IMPORTANT_DIRECTORIES)?;
+            // Monotonic insertion sequence (migration 0008): seed
+            // once per batch from the current maximum, then advance
+            // per inserted row. The drain lock serialises drains in
+            // this process; two processes draining at the same
+            // instant can assign the same seq to different rows
+            // (the index is not unique, so nothing is lost — see
+            // migration 0008).
+            let mut next_seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM command_activity",
+                [],
+                |r| r.get(0),
+            )?;
             let mut ingested = 0i64;
             let mut duplicates = 0i64;
             let mut invalid = 0i64;
@@ -2215,6 +2546,7 @@ impl Db {
                             &q,
                             &important_commands,
                             &important_directories,
+                            &mut next_seq,
                         )? {
                             IngestOutcome::Inserted => ingested += 1,
                             IngestOutcome::Duplicate => duplicates += 1,
@@ -2224,28 +2556,10 @@ impl Db {
             }
             Ok((ingested, duplicates, invalid))
         })?;
-        // Remove the consumed prefix, preserving anything appended
-        // while the drain was running.
-        let rest = std::fs::read(queue_path).unwrap_or_default();
-        if rest.len() <= consumed_len {
-            std::fs::write(queue_path, b"")?;
-        } else {
-            std::fs::write(queue_path, &rest[consumed_len..])?;
-        }
-        let remaining = match std::fs::read(queue_path) {
-            Ok(b) => String::from_utf8_lossy(&b)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .count() as i64,
-            Err(_) => 0,
-        };
-        Ok(QueueDrainReport {
-            ingested,
-            duplicates,
-            invalid,
-            dropped_overflow,
-            remaining,
-        })
+        report.ingested = ingested;
+        report.duplicates = duplicates;
+        report.invalid += invalid;
+        Ok(report)
     }
 
     /// Chronological Activity list, newest first. All filters are
@@ -2320,7 +2634,7 @@ impl Db {
         let offset = filters.offset.unwrap_or(0).max(0);
         let sql = format!(
             "SELECT {COMMAND_ACTIVITY_COLUMNS} FROM command_activity
-             {where_clause} ORDER BY occurred_at DESC, id DESC LIMIT ? OFFSET ?"
+             {where_clause} ORDER BY occurred_at DESC, seq DESC, id DESC LIMIT ? OFFSET ?"
         );
         values.push(limit.to_string());
         values.push(offset.to_string());
@@ -2385,7 +2699,32 @@ impl Db {
     /// Delete all captured commands. Returns how many rows were
     /// removed. The queue file is untouched — lines still queued are
     /// ingested by the next drain.
-    pub fn clear_command_activity(&self) -> Result<i64> {
+    /// Delete every persisted command record AND remove pending
+    /// queued commands (the live queue file plus any leftover drain
+    /// files), so nothing reappears on the next drain. Returns the
+    /// number of persisted records removed.
+    ///
+    /// Holds the drain lock, so it cannot interleave with a drain.
+    /// The live queue is renamed aside first, so hooks appending
+    /// during the clear write to a fresh file that survives. One
+    /// window remains: a shell that opened the queue file just
+    /// before the clear and writes after the rename has its command
+    /// discarded with the renamed file — the user asked to clear
+    /// everything, and the window is a single in-flight write.
+    pub fn clear_command_activity(&self, queue_path: &Path) -> Result<i64> {
+        let _guard = self.drain_lock.lock().expect("drain mutex poisoned");
+        let queue_dir = queue_path.parent().unwrap_or_else(|| Path::new("."));
+        let drain_path = queue_dir.join(drain_file_name());
+        match std::fs::rename(queue_path, &drain_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&drain_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        for file in leftover_drain_files(queue_dir) {
+            let _ = std::fs::remove_file(&file);
+        }
         let conn = self.conn.lock().expect("db mutex poisoned");
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM command_activity", [], |r| r.get(0))?;
@@ -2393,17 +2732,11 @@ impl Db {
         Ok(count)
     }
 
-    /// How many commands are waiting in the queue file (complete
-    /// lines). A missing file counts as zero.
+    /// How many commands are waiting to be drained: lines in the
+    /// queue file plus any leftover drain files. A partial line
+    /// counts as one. A missing file counts as zero.
     pub fn queued_command_count(&self, queue_path: &Path) -> Result<i64> {
-        match std::fs::read(queue_path) {
-            Ok(b) => Ok(String::from_utf8_lossy(&b)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .count() as i64),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(e) => Err(e.into()),
-        }
+        Ok(count_pending_lines(queue_path))
     }
 }
 
@@ -2416,8 +2749,8 @@ pub(crate) fn insert_device(conn: &Connection, input: &NewDevice) -> Result<Devi
     let status = input.status.clone().unwrap_or_else(|| "active".into());
     conn.execute(
         "INSERT INTO devices (id, nickname, platform, os_version, hardware_info, device_identifier,
-                              first_observed_at, last_observed_at, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                              raw_identifier, first_observed_at, last_observed_at, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             id,
             input.nickname,
@@ -2425,6 +2758,7 @@ pub(crate) fn insert_device(conn: &Connection, input: &NewDevice) -> Result<Devi
             input.os_version,
             opt_json(&input.hardware_info),
             input.device_identifier,
+            input.raw_identifier,
             input.first_observed_at,
             input.last_observed_at,
             status,
@@ -2439,6 +2773,7 @@ pub(crate) fn insert_device(conn: &Connection, input: &NewDevice) -> Result<Devi
         os_version: input.os_version.clone(),
         hardware_info: input.hardware_info.clone(),
         device_identifier: input.device_identifier.clone(),
+        raw_identifier: input.raw_identifier.clone(),
         first_observed_at: input.first_observed_at.clone(),
         last_observed_at: input.last_observed_at.clone(),
         status,

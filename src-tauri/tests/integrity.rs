@@ -18,6 +18,7 @@ fn device() -> NewDevice {
         os_version: None,
         hardware_info: None,
         device_identifier: None,
+        raw_identifier: None,
         first_observed_at: None,
         last_observed_at: None,
         status: None,

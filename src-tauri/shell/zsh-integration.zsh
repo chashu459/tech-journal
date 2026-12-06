@@ -123,7 +123,19 @@ __tj_precmd() {
     case "$__tj_cmd" in *"$__tj_pat"*) return 0;; esac
   done
   for __tj_pat in "${TECHJOURNAL_EXCLUDE_DIRECTORIES[@]}"; do
-    case "$PWD" in "$__tj_pat"*) return 0;; esac
+    # Directory-boundary match (M7): an exact match or a descendant
+    # — a sibling sharing a prefix (secret-project vs secret) must
+    # not match. A trailing slash on the pattern is ignored; the
+    # root pattern "/" matches every absolute path. Empty patterns
+    # never match (the app rejects them, but a hand-edited state
+    # file could still carry one).
+    [[ -n "$__tj_pat" ]] || continue
+    __tj_pat="${__tj_pat%/}"
+    if [[ -z "$__tj_pat" ]]; then
+      case "$PWD" in /*) return 0;; esac
+    else
+      case "$PWD" in "$__tj_pat"|"$__tj_pat"/*) return 0;; esac
+    fi
   done
 
   local __tj_now __tj_dur_ms __tj_status __tj_id __tj_host __tj_end
@@ -144,9 +156,12 @@ __tj_precmd() {
   fi
   if [[ "$__tj_code" == 0 ]]; then __tj_status="success"; else __tj_status="failed"; fi
   __tj_id="$(__tj_uuid)"
-  # LocalHostName matches what the app registers as the device
-  # identifier on macOS; plain hostname elsewhere.
+  # Canonical device identity: lowercase, no trailing `.local` —
+  # the same form the app registers (see device_detect.rs), so the
+  # reported identifier matches the registered device row.
   __tj_host="$(scutil --get LocalHostName 2>/dev/null || hostname)"
+  __tj_host="$(printf '%s' "$__tj_host" | tr 'A-Z' 'a-z')"
+  __tj_host="${__tj_host%.local}"
 
   [[ -d "${__TJ_QUEUE_FILE:h}" ]] || mkdir -p "${__TJ_QUEUE_FILE:h}" 2>/dev/null || return 0
   printf '{"id":"%s","device_identifier":"%s","command_text":"%s","occurred_at":"%s","duration_ms":%s,"working_directory":"%s","shell":"zsh","shell_version":"%s","exit_code":%s,"status":"%s","terminal_session_id":"%s","source":"zsh-hook/%s"}\n' \

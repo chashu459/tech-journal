@@ -13,7 +13,7 @@ interface CommandDetailProps {
   devicesById: Map<string, Device>;
   /** Commands currently loaded in the Activity list — the exclusion
    * preview is computed over these, using the same substring /
-   * prefix matching the shell hooks use. */
+   * directory-boundary matching the shell hooks use. */
   visibleCommands: CommandActivity[];
   onBack: () => void;
   onDeleted: () => void;
@@ -24,6 +24,18 @@ interface CommandDetailProps {
 }
 
 type ExclusionKind = "command" | "directory";
+
+/** Directory-boundary match (M7), mirroring
+ * `matches_directory_pattern` in the Rust backend: an exact match
+ * or a descendant — a sibling sharing a prefix must not match. A
+ * trailing slash on the pattern is ignored; "/" matches every
+ * absolute path. Case-sensitive, like the hooks. */
+function matchesDirectoryPattern(dir: string, pattern: string): boolean {
+  if (pattern === "") return false;
+  const pat = pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
+  if (pat === "") return dir.startsWith("/");
+  return dir === pat || dir.startsWith(`${pat}/`) || dir.startsWith(`${pat}\\`);
+}
 
 /** One captured command, with all its metadata. Read-only. */
 export default function CommandDetail({
@@ -122,13 +134,14 @@ export default function CommandDetail({
 
   /** How many of the loaded commands this draft would exclude,
    * under the hooks' matching: substring on the command text,
-   * prefix on the working directory. */
+   * directory-boundary match on the working directory (M7) —
+   * mirroring `matches_directory_pattern` in the Rust backend. */
   function matchPreview(kind: ExclusionKind, pattern: string) {
     if (!pattern) return { count: 0, example: null as string | null };
     const matched = visibleCommands.filter((c) =>
       kind === "command"
         ? c.command_text.includes(pattern)
-        : (c.working_directory ?? "").startsWith(pattern),
+        : matchesDirectoryPattern(c.working_directory ?? "", pattern),
     );
     const other = matched.find((c) => c.id !== command?.id);
     return { count: matched.length, example: other?.command_text ?? null };

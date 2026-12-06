@@ -32,10 +32,10 @@ fn entry(title: &str) -> NewJournalEntry {
 }
 
 #[test]
-fn fresh_db_is_schema_version_3() {
+fn fresh_db_is_current_schema_version() {
     let (_dir, db) = open_test_db();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
 }
 
 #[test]
@@ -63,9 +63,9 @@ fn migration_0003_applies_to_a_0002_database_and_keeps_old_data() {
     }
     // Opening through Db must migrate 2 -> 3, idempotently.
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 6);
+    assert_eq!(db.schema_version().unwrap(), 8);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 6);
+    assert_eq!(db2.schema_version().unwrap(), 8);
 
     let old = db
         .get_journal_entry("00000000-0000-0000-0000-000000000001")
@@ -162,6 +162,7 @@ fn device_lookup_by_identifier_round_trip() {
             os_version: Some("26.1".to_string()),
             hardware_info: None,
             device_identifier: Some("Chashus-MacBook-Pro".to_string()),
+            raw_identifier: None,
             first_observed_at: None,
             last_observed_at: None,
             status: None,
@@ -172,9 +173,26 @@ fn device_lookup_by_identifier_round_trip() {
         .unwrap()
         .expect("device found by its identifier");
     assert_eq!(found.id, created.id);
-    // Identifier lookup is exact: a different case does not match.
+    // Identifier lookup is canonical, not exact: a different case
+    // and the `.local` suffix both match the same row (see
+    // `normalize_device_identifier`), while a genuinely different
+    // identifier still does not.
+    assert_eq!(
+        db.get_device_by_identifier("chashus-macbook-pro")
+            .unwrap()
+            .expect("lowercase lookup finds the device")
+            .id,
+        created.id
+    );
+    assert_eq!(
+        db.get_device_by_identifier("Chashus-MacBook-Pro.local")
+            .unwrap()
+            .expect(".local lookup finds the device")
+            .id,
+        created.id
+    );
     assert!(db
-        .get_device_by_identifier("chashus-macbook-pro")
+        .get_device_by_identifier("other-macbook-pro")
         .unwrap()
         .is_none());
 }

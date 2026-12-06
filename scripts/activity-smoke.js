@@ -83,6 +83,10 @@ async function main() {
       }));
       window.__tj = {
         commands: C,
+        // Per-command invocation counts, so the test can tell what a
+        // background drain reloaded (H5: the journal list must not
+        // reload on the 30s drain tick).
+        calls: {},
         settings: {
           enabled: true, paused: false,
           exclude_commands: ["SECRET"],
@@ -118,6 +122,7 @@ async function main() {
       }
       window.__TAURI_INTERNALS__ = {
         invoke: async (cmd, args = {}) => {
+          tj.calls[cmd] = (tj.calls[cmd] || 0) + 1;
           switch (cmd) {
             case "app_info": return { name: "TechJournal", version: "0.1.0", data_dir: "/Users/chashu/Library/Application Support/TechJournal", database_path: "/Users/chashu/Library/Application Support/TechJournal/database/techjournal.db", platform: "macos" };
             case "list_devices": return [{ id: "dev-mac", nickname: "MacBook Pro", platform: "macos", os_version: null, hardware_info: null, device_identifier: "test-mac", first_observed_at: null, last_observed_at: null, status: "active" }];
@@ -178,6 +183,31 @@ async function main() {
         await new Promise((r) => setTimeout(r, 500));
       }
     }
+
+    // --- H5: the 30s background drain must not reload the journal list.
+    // (Checked first, while the Journal tab is still the mounted one:
+    // the drain tick fires ~30s after App mounts, so wait it out and
+    // compare invocation counts. The tick must still refresh the
+    // collection data, proving it actually fired.)
+    await page.waitForFunction(
+      () => (window.__tj.calls.list_journal_entries_filtered || 0) >= 1,
+      { timeout: 10000 },
+    );
+    const callsBefore = await page.evaluate(() => ({ ...window.__tj.calls }));
+    await page.waitForTimeout(32000);
+    const callsAfter = await page.evaluate(() => ({ ...window.__tj.calls }));
+    check(
+      "background drain does not reload the journal list",
+      (callsAfter.list_journal_entries_filtered || 0) ===
+        (callsBefore.list_journal_entries_filtered || 0),
+      `before ${JSON.stringify(callsBefore)} after ${JSON.stringify(callsAfter)}`,
+    );
+    check(
+      "background drain still refreshes collection data",
+      (callsAfter.get_collection_settings || 0) >
+        (callsBefore.get_collection_settings || 0),
+      `before ${JSON.stringify(callsBefore)} after ${JSON.stringify(callsAfter)}`,
+    );
 
     await page.locator(".nav-item", { hasText: "Activity" }).click();
     await page.locator(".command-row").first().waitFor({ timeout: 10000 });
@@ -292,10 +322,48 @@ async function main() {
     await page.locator('input[aria-label="Search commands"]').fill("");
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
 
+    // --- H4: shift-click anchor resets when the rows are replaced.
+    // Select row 0 (sets the anchor), then change the filter: the old
+    // anchor must be gone, so shift-clicking the second bash row
+    // toggles only that row (1 of 2), not a range from the old row 0
+    // (which would be 2 of 2).
+    await boxes.nth(0).click();
+    await page.locator('select[aria-label="Filter by shell"]').selectOption("bash");
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await boxes.nth(1).click({ modifiers: ["Shift"] });
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("shift-click after filter change selects only that row", /1 of 2 selected/.test(toolbar), toolbar);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+    await page.locator('select[aria-label="Filter by shell"]').selectOption("");
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    // Same for a manual Refresh: select row 0, refresh (fresh load,
+    // anchor reset), then shift-click row 2. Row 0 stays selected, so
+    // the correct result is 2 of 12; a stale anchor would select the
+    // range 0..2, i.e. 3 of 12.
+    await boxes.nth(0).click();
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await boxes.nth(2).click({ modifiers: ["Shift"] });
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("shift-click after refresh does not span the old anchor", /2 of 12 selected/.test(toolbar), toolbar);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+
     // --- bulk delete (confirm accepted by the dialog handler)
+    // H4: the confirmation must name the commands being deleted.
+    let deleteDialog = "";
+    page.on("dialog", (d) => {
+      deleteDialog = d.message();
+    });
     await boxes.nth(0).click();
     await boxes.nth(1).click();
     await page.locator(".list-toolbar").getByRole("button", { name: "Delete selected" }).click();
+    check(
+      "delete confirmation names the selected commands",
+      deleteDialog.includes("Delete 2 selected") &&
+        deleteDialog.includes("git status") &&
+        deleteDialog.includes("cargo test"),
+      deleteDialog,
+    );
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
     n = await page.locator(".command-row").count();
     toolbar = await page.locator(".toolbar-count").textContent();

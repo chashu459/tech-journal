@@ -931,3 +931,184 @@ Design, as built (schema v6, migration `0006_command_important.sql`):
   and no "add to important list" action in the detail view (the
   lists are managed in Settings → Important; the detail view only
   stars the one command).
+
+## Decisions made in the Command Capture Remediation milestone (2026-12-05)
+
+### Device identity: one canonical hostname (H2)
+
+The audit found the app and the shell hooks used opposite hostname
+precedence on macOS (`hostname` first vs `scutil --get LocalHostName`
+first), and ingestion matched identifiers with an exact, case-sensitive
+comparison — so a Mac registered as `MacBook.local` never matched
+commands reported as `macbook`, and vice versa.
+
+- Canonical form (the mechanism established by this milestone):
+  `normalize_device_identifier` (Rust, `device_detect.rs`) — trim,
+  lowercase, strip one trailing `.local`. `my.local.host` is unchanged;
+  only a trailing suffix is stripped.
+- Detection precedence, app and hooks alike: on macOS `scutil --get
+  LocalHostName` first, `hostname` only as fallback. The hooks apply
+  the same canonicalisation (`tr 'A-Z' 'a-z'` + `${var%.local}` in
+  zsh/bash; `.ToLowerInvariant()` in PowerShell).
+- `devices.device_identifier` stores the canonical form; the hostname
+  exactly as reported is kept in `devices.raw_identifier` (migration
+  0007 backfills it from the stored identifier). The raw value is for
+  display and troubleshooting only.
+- Ingestion (`resolve_device_id`) and registration lookup
+  (`get_device_by_identifier`) compare canonical forms, so rows
+  registered before canonicalisation still match.
+- Re-registration normalises the stored identifier in place (keeping
+  the old value as `raw_identifier` when it was unset), unless another
+  row already holds the canonical form — then the stored identifier is
+  left alone, because `device_identifier` is UNIQUE. Historical
+  commands are never reassigned: the device row id never changes.
+- Limitation (L15): two physical machines sharing a hostname still
+  merge — ingestion resolves to the oldest registration. The stable
+  device UUID below is the long-term fix.
+
+### Stable per-installation device UUID: designed, not implemented
+
+Investigated as the long-term identity mechanism for H2 and
+deliberately **not** implemented in this milestone:
+
+- Design: a UUID generated once and stored in
+  `config/device-uuid` (inside the app data dir, so it survives app
+  updates but not a data-directory wipe); delivered to the shell hooks
+  via the collection state file, so hooks report it alongside the
+  hostname; registration adopts the existing hostname-matched row
+  before assigning the UUID, so history does not split; a fresh
+  install on a machine whose row already has a UUID adopts that row
+  instead of minting a second one.
+- Why not now: minting a UUID on first launch would split device
+  history (existing rows have no UUID to match against), and the
+  adoption/migration path needs live Mac verification — registration
+  flow, hook delivery, reinstall and data-directory migration
+  behaviour. Hostname canonicalisation fixes the reported bug with
+  far less risk; the UUID is the follow-up when device identity is
+  next touched.
+
+### Queue draining: rotation, not truncation (H1, M2)
+
+The old drain read the queue file, inserted the rows, then re-read
+and truncated the file — any command appended in between was silently
+lost. The new drain:
+
+- Renames the live queue file aside (`commands.drain-<pid>-<nanos>.jsonl`)
+  and ingests the renamed file, so hooks appending to the queue path
+  create a fresh file and are never blocked or lost. A shell that
+  already had the queue open keeps writing to the rotated file, which
+  the drain still catches via a late-write re-check loop (up to 4
+  passes, tracking consumed bytes). Residual limitation: a shell that
+  writes after the final stability check loses that one command
+  (sub-millisecond window).
+- Ingests leftover `commands.drain-*.jsonl` files first, oldest first,
+  so a crash mid-drain recovers on the next drain. Ingestion is
+  idempotent (`INSERT OR IGNORE`), so a line already stored is
+  counted as a duplicate, never stored twice.
+- Serialises drains in-process with a mutex, but cross-process safety
+  does not depend on it: rotation is atomic and ingestion is
+  idempotent, so two processes draining at once can only duplicate
+  work, never lose lines.
+- Only complete lines are consumed; a partial line is preserved (the
+  file is rewritten to tail-only when a torn tail is the only thing
+  left) and counts as one waiting line. Non-UTF-8 lines are counted
+  invalid, never stored lossy. Timestamps with numeric offsets are
+  normalised to UTC `Z` on ingest.
+- Clear All removes the persisted rows **and** the live queue plus
+  all leftover drain files, under the drain lock, so nothing
+  reappears on the next drain.
+
+### Refresh is split by subsystem (H5)
+
+The old `refreshAll()` ran one `Promise.all` over every data call,
+so a single failing call blanked the whole app, and the 30-second
+drain tick reloaded the journal list every time. Now:
+
+- Journal data (app info, devices, sessions, tags, counts) and
+  collection data (settings, queued count) load independently via
+  `Promise.allSettled`: a failure keeps the last good value for its
+  section and records a per-section error instead of blanking
+  unrelated views. Settings stays reachable when collection fails.
+- The drain tick bumps only a separate activity token and refreshes
+  the collection counts — the journal list no longer reloads every
+  30 seconds. The Activity view's own refresh/delete calls reload
+  itself directly and only ask App for fresh collection counts, so a
+  manual Refresh no longer double-loads either.
+- Drain failures are no longer swallowed: the App keeps the latest
+  drain report and error in state and the Activity view surfaces
+  them (report line when anything was skipped/dropped, warning when
+  a background drain failed).
+
+### Selection anchor resets on fresh loads (H4)
+
+`ActivityPage` resets its shift-click anchor on every fresh
+(non-append) load — refresh, filter/search change, pagination
+replace, new commands arriving via a background drain. "Show more"
+appends, so it keeps the anchor. The bulk-delete confirmation now
+names the commands (up to three texts plus the total count), so a
+stale selection cannot wipe commands the user did not mean to pick.
+
+### Same-second ordering: monotonic seq (M1)
+
+`command_activity.seq` is assigned at drain time (`MAX(seq) + 1`
+per row inside the drain transaction) and the list orders by
+`occurred_at DESC, seq DESC`. Historical rows were backfilled with
+`seq = rowid` — insertion order is the best reconstruction
+available; true execution order within one same-second batch cannot
+be recovered. The `seq` index is deliberately not unique: two
+processes draining at the same instant could compute the same next
+value, and a unique index would turn that race into a swallowed
+insert (`INSERT OR IGNORE` cannot distinguish a seq collision from a
+genuine duplicate id). A duplicated seq only degrades ordering
+between those two rows to the id tiebreak.
+
+### Collection settings update atomically (M5)
+
+The four setters used to read the settings (one lock acquisition),
+mutate, then write six independent upserts (another) — concurrent
+updates could clobber each other, and a failure mid-write left half
+the keys updated. They now go through `update_collection_settings`,
+which holds one connection lock and writes all six keys inside one
+transaction; a failure rolls back. A concurrent-update regression
+test (four threads × 50 updates on different fields) guards it.
+
+### Matching is case-sensitive everywhere (M4)
+
+Policy: case-sensitive matching in every component. POSIX hooks and
+the Rust backend already were (substring `contains`, prefix
+`starts_with`, shell `case` patterns). PowerShell was the exception
+— its denylist used `-match` (case-insensitive) and its directory
+prefix used `OrdinalIgnoreCase` — and is now `-cmatch` and
+`Ordinal`, matching the rest. The Activity exclusion preview was
+already case-sensitive (`includes` / `startsWith`).
+
+### Directory matching has segment boundaries (M7)
+
+One rule, applied in the zsh hook, the bash hook, the PowerShell
+hook, the Rust backend (`matches_directory_pattern`), and the
+Activity exclusion preview: a directory pattern P matches working
+directory D iff `D == P` or D starts with `P + "/"` (or `P + "\"`
+on Windows, where `\` is the separator). A trailing `/` on the
+pattern is ignored; the root pattern `/` matches every absolute
+path; an empty pattern never matches. The sibling trap this fixes:
+`/Users/example/secret` must not match
+`/Users/example/secret-project`. Existing patterns narrow accordingly
+— a pattern that used to (wrongly) exclude a sibling no longer does.
+
+### Bash leading-space privacy: check before stripping (M10)
+
+Bash `history 1` prints each line as a width-5 number, two spaces,
+then the command verbatim (verified live: the typed leading space
+survives in history output). The hook extracts the command by
+removing through the first space, then used to strip all leading
+whitespace *before* checking for a leading space — so the check
+could never fire and leading-space commands were recorded (unless
+the denylist happened to catch them). The check now runs on the raw
+remainder before the strip: the remainder starts with one separator
+space, plus one more exactly when the command was typed with a
+leading space, so the test is two leading spaces. Verified live for
+both shells with a leading-space command that is not on the denylist
+(` echo leading-space-secret` is never recorded). `HISTCONTROL`
+interactions: `ignorespace` drops the line from history entirely
+(same outcome, verified live); `ignoredups` / `erasedups` can hide
+repeated commands.

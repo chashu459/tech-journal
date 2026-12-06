@@ -56,27 +56,42 @@ function __Tj-RecordLastCommand {
     if ($cmd.StartsWith(' ')) { return }
 
     # Don't record the line that dot-sources this integration itself.
-    if ($cmd -match '^\.\s+.*powershell-integration\.ps1') { return }
+    # -cmatch, not -match: matching is case-sensitive everywhere (M4),
+    # like the POSIX hooks and the Rust backend.
+    if ($cmd -cmatch '^\.\s+.*powershell-integration\.ps1') { return }
 
     # Built-in denylist: credential-entry utilities whose arguments or
     # prompts routinely contain secrets. Best-effort only — it cannot
-    # guarantee every secret is caught (see the docs).
-    if ($cmd -match '^(passwd|security)(\s|$)' -or
-        $cmd -match '^aws\s+configure(\s|$)' -or
-        $cmd -match '^gcloud\s+auth(\s|$)' -or
-        $cmd -match '^az\s+login(\s|$)' -or
-        $cmd -match '^vault\s+login(\s|$)' -or
-        $cmd -match '^gh\s+auth(\s|$)' -or
-        $cmd -match '^npm\s+login(\s|$)' -or
-        $cmd -match '^docker\s+login(\s|$)') { return }
+    # guarantee every secret is caught (see the docs). Case-sensitive
+    # (-cmatch), like the other shells (M4).
+    if ($cmd -cmatch '^(passwd|security)(\s|$)' -or
+        $cmd -cmatch '^aws\s+configure(\s|$)' -or
+        $cmd -cmatch '^gcloud\s+auth(\s|$)' -or
+        $cmd -cmatch '^az\s+login(\s|$)' -or
+        $cmd -cmatch '^vault\s+login(\s|$)' -or
+        $cmd -cmatch '^gh\s+auth(\s|$)' -or
+        $cmd -cmatch '^npm\s+login(\s|$)' -or
+        $cmd -cmatch '^docker\s+login(\s|$)') { return }
 
-    # User exclusions: substring match on the command, prefix match on
-    # the working directory. Excluded text never reaches the queue file.
+    # User exclusions: substring match on the command, directory-
+    # boundary match on the working directory (M7): an exact match
+    # or a descendant — a sibling sharing a prefix (secret-project
+    # vs secret) must not match. Case-sensitive (Ordinal), like the
+    # other shells (M4); both / and \ count as separators, so
+    # Windows paths work the same way the Rust backend judges them.
     foreach ($pat in $TechJournalExcludeCommands) {
         if ($cmd.Contains($pat)) { return }
     }
     foreach ($dir in $TechJournalExcludeDirectories) {
-        if ($PWD.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if ([string]::IsNullOrEmpty($dir)) { continue }
+        $pat = $dir.TrimEnd('/', '\')
+        if ($pat -eq '') {
+            # The pattern was all separators (root): matches every absolute path.
+            if ($PWD.Path.StartsWith('/') -or ($PWD.Path.Length -ge 2 -and $PWD.Path[1] -eq ':')) { return }
+        }
+        elseif ($PWD.Path -eq $pat -or
+                $PWD.Path.StartsWith($pat + '/', [System.StringComparison]::Ordinal) -or
+                $PWD.Path.StartsWith($pat + '\', [System.StringComparison]::Ordinal)) { return }
     }
 
     # Exit code is approximate (see the header comment): only trust
@@ -94,7 +109,9 @@ function __Tj-RecordLastCommand {
 
     $record = [ordered]@{
         id = [guid]::NewGuid().ToString()
-        device_identifier = [System.Environment]::MachineName
+        # Canonical device identity: lowercase, matching the form
+        # the app registers (see device_detect.rs).
+        device_identifier = [System.Environment]::MachineName.ToLowerInvariant()
         command_text = $cmd
         occurred_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         duration_ms = $null

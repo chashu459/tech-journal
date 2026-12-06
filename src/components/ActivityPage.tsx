@@ -15,9 +15,19 @@ const PAGE_SIZE = 100;
 interface ActivityPageProps {
   devices: Device[];
   devicesById: Map<string, Device>;
-  /** Bumped by App when a refresh happens elsewhere. */
+  /** Bumped by App when a background drain happens. Journal refreshes
+   * do not bump this, and Activity refreshes do not bump the journal
+   * token — see App.tsx (H5). */
   refreshToken: number;
-  /** Called after a drain or a delete so App refreshes its counts. */
+  /** Latest background-drain report from App, if any. Shown when the
+   * user has not just drained manually (see `drainInfo`). */
+  drainReport?: QueueDrainReport | null;
+  /** Latest background-drain failure from App, if any. Cleared by
+   * the next successful drain. */
+  drainError?: string | null;
+  /** Called after a drain or a delete so App refreshes its collection
+   * counts and clears a stale drain error. Does NOT reload Activity
+   * (this page loads itself after its own mutations). */
   onChanged: () => void;
 }
 
@@ -50,6 +60,8 @@ export default function ActivityPage({
   devices,
   devicesById,
   refreshToken,
+  drainReport,
+  drainError,
   onChanged,
 }: ActivityPageProps) {
   const [filters, setFilters] = useState<CommandFilters>({});
@@ -76,8 +88,16 @@ export default function ActivityPage({
         setHasMore(list.length === PAGE_SIZE);
         setQueued(pending);
         if (!append) {
-          // A fresh load (new filters, drain, delete) can only select
-          // what is visible now — drop ids that are no longer loaded.
+          // A fresh load replaces the visible rows, so the
+          // shift-click anchor from the old rows is meaningless —
+          // reset it, or a later shift-click would select a range
+          // over commands the user never saw together (H4). This
+          // covers refreshes, filter/search changes, and new
+          // commands arriving via a background drain. "Show more"
+          // appends, so it keeps the anchor.
+          lastIndexRef.current = null;
+          // A fresh load can only select what is visible now — drop
+          // ids that are no longer loaded.
           setSelectedIds((prev) => {
             const visible = new Set(list.map((c) => c.id));
             const next = new Set([...prev].filter((id) => visible.has(id)));
@@ -96,6 +116,10 @@ export default function ActivityPage({
   useEffect(() => {
     setLoading(true);
     setRows([]);
+    // A background drain's report (via the `drainReport` prop)
+    // replaces the manual one — otherwise the manual report would
+    // stay on screen while newer background drains happened.
+    setDrainInfo(null);
     load(0, false);
   }, [load, refreshToken]);
 
@@ -132,7 +156,7 @@ export default function ActivityPage({
   async function clearAll() {
     if (
       !window.confirm(
-        "Delete all captured commands? This cannot be undone. Commands still waiting in the queue file will be ingested by the next drain.",
+        "Delete all captured commands? This cannot be undone. Commands still waiting in the queue file are removed too, so nothing reappears on the next drain.",
       )
     ) {
       return;
@@ -194,9 +218,19 @@ export default function ActivityPage({
   async function deleteSelected() {
     const ids = [...selectedIds];
     if (ids.length === 0) return;
+    // Name what will be deleted, so a stale selection cannot wipe
+    // commands the user did not mean to pick (H4): up to three
+    // command texts from the loaded rows, plus the total count.
+    const selected = rows.filter((r) => selectedIds.has(r.id));
+    const preview = selected
+      .slice(0, 3)
+      .map((r) => `  ${r.command_text}`)
+      .join("\n");
+    const extra =
+      selected.length > 3 ? `\n  …and ${selected.length - 3} more` : "";
     if (
       !window.confirm(
-        `Delete ${ids.length} selected ${ids.length === 1 ? "command" : "commands"}? This cannot be undone. It does not affect journal entries, experiment sessions, or other records.`,
+        `Delete ${ids.length} selected ${ids.length === 1 ? "command" : "commands"}?\n${preview}${extra}\n\nThis cannot be undone. It does not affect journal entries, experiment sessions, or other records.`,
       )
     ) {
       return;
@@ -262,16 +296,39 @@ export default function ActivityPage({
           drains them into the list.
         </p>
       )}
-      {drainInfo && (
-        <p className="status-line">
-          Drained: {drainInfo.ingested} new
-          {drainInfo.duplicates > 0 && `, ${drainInfo.duplicates} duplicates skipped`}
-          {drainInfo.invalid > 0 && `, ${drainInfo.invalid} invalid lines skipped`}
-          {drainInfo.dropped_overflow > 0 &&
-            `, ${drainInfo.dropped_overflow} dropped (queue was over its cap)`}
-          {drainInfo.remaining > 0 && `, ${drainInfo.remaining} still queued`}.
-        </p>
+      {drainError && !error && (
+        <div className="error-box">
+          <p>
+            Background drain failed: {drainError} Queued commands are kept for the next
+            attempt — nothing was lost.
+          </p>
+        </div>
       )}
+      {(() => {
+        // The latest drain report: the manual one right after a
+        // manual Refresh, otherwise the background one from App. An
+        // all-zero background report (nothing drained) stays hidden
+        // so the line does not repeat every 30 seconds.
+        const report = drainInfo ?? drainReport ?? null;
+        const noteworthy =
+          report !== null &&
+          (report.ingested > 0 ||
+            report.duplicates > 0 ||
+            report.invalid > 0 ||
+            report.dropped_overflow > 0 ||
+            report.remaining > 0);
+        if (!noteworthy || report === null) return null;
+        return (
+          <p className="status-line">
+            Drained: {report.ingested} new
+            {report.duplicates > 0 && `, ${report.duplicates} duplicates skipped`}
+            {report.invalid > 0 && `, ${report.invalid} invalid lines skipped`}
+            {report.dropped_overflow > 0 &&
+              `, ${report.dropped_overflow} dropped (queue was over its cap)`}
+            {report.remaining > 0 && `, ${report.remaining} still queued`}.
+          </p>
+        );
+      })()}
 
       <div className="filter-bar">
         <input

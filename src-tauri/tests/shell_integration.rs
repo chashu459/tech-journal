@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use tech_journal::models::{CollectionSettings, QueuedCommand};
 use tech_journal::shell_integration::{
-    install_shell_integration, list_shell_integrations, render_script, shell_integration_status,
-    uninstall_shell_integration, write_collection_state_files, BLOCK_END, BLOCK_START,
-    BUNDLED_INTEGRATION_VERSION,
+    install_shell_integration, installed_script_version, list_shell_integrations, render_script,
+    shell_integration_status, uninstall_shell_integration, write_collection_state_files, BLOCK_END,
+    BLOCK_START, BUNDLED_INTEGRATION_VERSION,
 };
 
 fn settings_enabled() -> CollectionSettings {
@@ -141,6 +141,104 @@ fn zsh_install_appends_one_marked_block_and_preserves_the_rc() {
 }
 
 #[test]
+fn install_preserves_non_utf8_rc_file_byte_for_byte() {
+    let sb = Sandbox::new();
+    let rc = sb.home.join(".zshrc");
+    // Latin-1 bytes (0xE9 = é) in a comment: not valid UTF-8. The
+    // old implementation read the file as a string, failed, and
+    // replaced the whole file with just the block.
+    let original: Vec<u8> = b"# caf\xe9 au lait\nalias ll='ls -l'\n".to_vec();
+    std::fs::write(&rc, &original).unwrap();
+
+    install_shell_integration("zsh", &sb.home, &sb.shell_dir).unwrap();
+    let after = std::fs::read(&rc).unwrap();
+    assert!(after.starts_with(&original));
+    assert!(after
+        .windows(BLOCK_START.len())
+        .any(|w| w == BLOCK_START.as_bytes()));
+    assert!(after
+        .windows(BLOCK_END.len())
+        .any(|w| w == BLOCK_END.as_bytes()));
+
+    // Uninstall restores the original bytes exactly.
+    uninstall_shell_integration("zsh", &sb.home, &sb.shell_dir).unwrap();
+    assert_eq!(std::fs::read(&rc).unwrap(), original);
+}
+
+#[test]
+fn install_fails_safely_when_rc_is_unreadable() {
+    let sb = Sandbox::new();
+    // The rc path is a directory: reading it fails, and install
+    // must fail rather than replacing it.
+    let rc = sb.home.join(".zshrc");
+    std::fs::create_dir(&rc).unwrap();
+    let err = install_shell_integration("zsh", &sb.home, &sb.shell_dir).unwrap_err();
+    assert!(
+        err.contains("Is a directory") || err.contains("directory"),
+        "{err}"
+    );
+    assert!(rc.is_dir());
+}
+
+#[test]
+fn uninstall_with_missing_end_marker_fails_and_preserves_file() {
+    let sb = Sandbox::new();
+    let rc = sb.home.join(".zshrc");
+    // A start marker without its end marker (e.g. from a crashed
+    // install): uninstall must refuse, not delete everything after
+    // the marker.
+    let original = format!(
+        "# my config\nexport FOO=1\n{BLOCK_START}\nsource '/tmp/x.sh'\n# my other config\nexport BAR=2\n"
+    );
+    std::fs::write(&rc, &original).unwrap();
+    let err = uninstall_shell_integration("zsh", &sb.home, &sb.shell_dir).unwrap_err();
+    assert!(err.contains("without its end marker"), "{err}");
+    assert_eq!(std::fs::read_to_string(&rc).unwrap(), original);
+}
+
+#[test]
+fn marker_text_in_a_comment_is_not_an_installed_block() {
+    let sb = Sandbox::new();
+    let rc = sb.home.join(".zshrc");
+    // The marker text inside a longer comment line must not count
+    // as an installed block (substring matching would skip the
+    // install and leave the shell unhooked).
+    std::fs::write(&rc, format!("# note: the marker {BLOCK_START} goes here\n")).unwrap();
+    install_shell_integration("zsh", &sb.home, &sb.shell_dir).unwrap();
+    let after = std::fs::read_to_string(&rc).unwrap();
+    assert_eq!(after.matches(BLOCK_START).count(), 2);
+}
+
+#[test]
+fn install_creates_backup_before_modifying_rc() {
+    let sb = Sandbox::new();
+    let rc = sb.home.join(".zshrc");
+    let original = "# my aliases\nalias ll='ls -l'\n";
+    std::fs::write(&rc, original).unwrap();
+    install_shell_integration("zsh", &sb.home, &sb.shell_dir).unwrap();
+    let backup = sb.home.join(".zshrc.techjournal.bak");
+    assert!(backup.exists());
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+    // Uninstall also leaves a backup of the pre-uninstall file.
+    uninstall_shell_integration("zsh", &sb.home, &sb.shell_dir).unwrap();
+    assert_eq!(std::fs::read_to_string(&rc).unwrap(), original);
+}
+
+#[test]
+fn state_files_leave_no_temp_files_behind() {
+    let sb = Sandbox::new();
+    write_collection_state_files(&settings_enabled(), &sb.shell_dir).unwrap();
+    write_collection_state_files(&settings_enabled(), &sb.shell_dir).unwrap();
+    let leftovers: Vec<_> = std::fs::read_dir(&sb.shell_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".techjournal-tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[test]
 fn install_creates_a_missing_rc_file_and_reports_status() {
     let sb = Sandbox::new();
     // No .zshrc at all: install creates it with only the block.
@@ -220,11 +318,90 @@ fn render_substitutes_the_data_dir_and_version() {
 }
 
 // ---------------------------------------------------------- live shells
+#[test]
+fn powershell_script_uses_case_sensitive_matching() {
+    // No pwsh on this VM, so the script is checked at the source
+    // level: -cmatch (case-sensitive), never bare -match (M4), and
+    // Ordinal directory matching, never OrdinalIgnoreCase.
+    let sb = Sandbox::new();
+    let rendered = render_script("powershell", &sb.data).unwrap();
+    assert!(
+        rendered.contains("$cmd -cmatch"),
+        "powershell denylist should use -cmatch"
+    );
+    assert!(
+        !rendered.contains("$cmd -match"),
+        "powershell still has a case-insensitive -match"
+    );
+    assert!(
+        !rendered.contains("OrdinalIgnoreCase"),
+        "powershell still matches directories case-insensitively"
+    );
+    assert!(
+        rendered.contains("[System.StringComparison]::Ordinal)"),
+        "powershell directory match should be Ordinal"
+    );
+}
+
+#[test]
+fn installed_script_version_detects_all_three_shells() {
+    let sb = Sandbox::new();
+    // Rendered scripts carry the current bundled version.
+    for shell in ["zsh", "bash", "powershell"] {
+        let _ = sb.write_script(shell);
+        assert_eq!(
+            installed_script_version(shell, &sb.shell_dir).as_deref(),
+            Some(BUNDLED_INTEGRATION_VERSION),
+            "{shell} version not detected"
+        );
+    }
+    // Older PowerShell version, double-quoted, and unquoted.
+    let ps = sb.shell_dir.join("powershell-integration.ps1");
+    std::fs::write(&ps, "$TechJournalIntegrationVersion = '0'\n").unwrap();
+    assert_eq!(
+        installed_script_version("powershell", &sb.shell_dir).as_deref(),
+        Some("0")
+    );
+    std::fs::write(&ps, "$TechJournalIntegrationVersion = \"2\"\n").unwrap();
+    assert_eq!(
+        installed_script_version("powershell", &sb.shell_dir).as_deref(),
+        Some("2")
+    );
+    std::fs::write(&ps, "$TechJournalIntegrationVersion = 3\n").unwrap();
+    assert_eq!(
+        installed_script_version("powershell", &sb.shell_dir).as_deref(),
+        Some("3")
+    );
+    // Missing version line, empty version, missing file.
+    std::fs::write(&ps, "# no version here\n").unwrap();
+    assert_eq!(installed_script_version("powershell", &sb.shell_dir), None);
+    std::fs::write(&ps, "$TechJournalIntegrationVersion = ''\n").unwrap();
+    assert_eq!(installed_script_version("powershell", &sb.shell_dir), None);
+    std::fs::remove_file(&ps).unwrap();
+    assert_eq!(installed_script_version("powershell", &sb.shell_dir), None);
+    // zsh/bash detection still works with a hand-written file.
+    let zsh = sb.shell_dir.join("zsh-integration.zsh");
+    std::fs::write(&zsh, "TECHJOURNAL_INTEGRATION_VERSION=1\n").unwrap();
+    assert_eq!(
+        installed_script_version("zsh", &sb.shell_dir).as_deref(),
+        Some("1")
+    );
+}
+
 /// Run a real interactive shell with the integration sourced, feeding
 /// it `commands` on stdin. Returns the queue rows it recorded.
 fn run_live_shell(sb: &Sandbox, shell: &str, commands: &[&str]) -> (Vec<QueuedCommand>, String) {
+    run_live_shell_with_settings(sb, shell, commands, &settings_enabled())
+}
+
+fn run_live_shell_with_settings(
+    sb: &Sandbox,
+    shell: &str,
+    commands: &[&str],
+    settings: &CollectionSettings,
+) -> (Vec<QueuedCommand>, String) {
     let script = sb.write_script(shell);
-    sb.write_state(&settings_enabled());
+    sb.write_state(settings);
     let workdir = sb.data.join("work");
     std::fs::create_dir_all(&workdir).unwrap();
 
@@ -308,6 +485,7 @@ fn zsh_records_commands_with_exit_codes_cwd_and_duration() {
             "echo 'a\"b\\c'",
             "echo multi; echo parts",
             " aws configure",
+            " echo leading-space-secret",
             "echo SECRET_TOKEN leaked",
             "echo in-secret-dir",
             "false",
@@ -354,6 +532,12 @@ fn zsh_records_commands_with_exit_codes_cwd_and_duration() {
     assert!(!rows
         .iter()
         .any(|r| r.command_text.contains("aws configure")));
+    // A leading-space command that is NOT on the denylist is still
+    // private (M10): this is the case the old bash check missed, and
+    // it also verifies zsh preexec's $1 keeps the leading space.
+    assert!(!rows
+        .iter()
+        .any(|r| r.command_text.contains("leading-space-secret")));
     assert!(!rows.iter().any(|r| r.command_text.contains("SECRET_TOKEN")));
     // The empty line records nothing extra (no duplicate of "false").
     assert_eq!(rows.iter().filter(|r| r.command_text == "false").count(), 2);
@@ -380,6 +564,7 @@ fn bash_records_commands_with_exit_codes_and_cwd() {
             "echo $i",
             "done",
             " aws configure",
+            " echo leading-space-secret",
             "echo SECRET_TOKEN leaked",
             "",
         ],
@@ -419,6 +604,12 @@ fn bash_records_commands_with_exit_codes_and_cwd() {
     assert!(!rows
         .iter()
         .any(|r| r.command_text.contains("aws configure")));
+    // A leading-space command that is NOT on the denylist is still
+    // private (M10): the old check ran after the whitespace strip,
+    // so it could never fire and this command was recorded.
+    assert!(!rows
+        .iter()
+        .any(|r| r.command_text.contains("leading-space-secret")));
     assert!(!rows.iter().any(|r| r.command_text.contains("SECRET_TOKEN")));
     assert_eq!(rows.iter().filter(|r| r.command_text == "false").count(), 1);
 
@@ -512,4 +703,83 @@ fn hooks_record_nothing_without_a_state_file() {
         .unwrap();
     assert!(status.success());
     assert!(sb.read_queue().is_empty());
+}
+
+#[test]
+fn directory_exclusion_respects_segment_boundaries_in_live_shells() {
+    // M7, verified against real shells: excluding `<work>/secret`
+    // must exclude the exact directory and its descendants, but NOT
+    // the sibling `<work>/secret-project`.
+    for shell in ["zsh", "bash"] {
+        let sb = Sandbox::new();
+        let work = sb.data.join("work");
+        let secret = work.join("secret");
+        let settings = CollectionSettings {
+            enabled: true,
+            paused: false,
+            exclude_commands: vec![],
+            exclude_directories: vec![secret.to_string_lossy().to_string()],
+            important_commands: vec![],
+            important_directories: vec![],
+        };
+        let (rows, stderr) = run_live_shell_with_settings(
+            &sb,
+            shell,
+            &[
+                "mkdir -p secret secret-project secret/sub",
+                "cd secret",
+                "echo in-secret",
+                "cd ../secret-project",
+                "echo in-secret-project",
+                "cd ../secret/sub",
+                "echo in-secret-sub",
+                "cd ../..",
+            ],
+            &settings,
+        );
+        assert!(
+            !stderr.contains("command not found: __tj"),
+            "{shell} hook error: {stderr}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.command_text == "echo in-secret"),
+            "{shell}: command in the excluded directory was recorded"
+        );
+        assert!(
+            !rows.iter().any(|r| r.command_text == "echo in-secret-sub"),
+            "{shell}: command in a descendant of the excluded directory was recorded"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.command_text == "echo in-secret-project"),
+            "{shell}: command in the sibling directory is missing — the boundary is too greedy"
+        );
+    }
+}
+
+#[test]
+fn bash_leading_space_with_ignorespace_is_never_in_history() {
+    // With HISTCONTROL=ignorespace the shell itself drops a
+    // leading-space line from history, so the hook never sees it —
+    // privacy holds even though the hook's own check cannot run.
+    // (The hook's check covers the default HISTCONTROL, where the
+    // line IS in history — see the M10 assertions in
+    // `bash_records_commands_with_exit_codes_and_cwd`.)
+    let sb = Sandbox::new();
+    let (rows, _stderr) = run_live_shell_with_settings(
+        &sb,
+        "bash",
+        &[
+            "export HISTCONTROL=ignorespace",
+            " echo hidden",
+            "echo visible",
+        ],
+        &settings_enabled(),
+    );
+    assert!(rows.iter().any(|r| r.command_text == "echo visible"));
+    assert!(
+        !rows.iter().any(|r| r.command_text.contains("hidden")),
+        "leading-space command leaked despite HISTCONTROL=ignorespace: {:?}",
+        rows.iter().map(|r| &r.command_text).collect::<Vec<_>>()
+    );
 }

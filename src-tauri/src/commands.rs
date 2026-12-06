@@ -82,12 +82,13 @@ pub fn device_entry_counts(db: State<'_, Db>) -> Result<Vec<DeviceEntryCount>, S
 }
 
 /// Detect this machine and register it as a device. Idempotent: a device
-/// whose `device_identifier` is already this machine's hostname is
-/// returned as-is (with `last_observed_at` refreshed) instead of
-/// creating a duplicate row. On macOS this registers the Mac; on
-/// Windows the PC. On any other OS (including this Linux VM) it fails
-/// with a clear message and registers nothing — see
-/// `device_detect::detect_current_device`.
+/// whose canonical identifier (lowercase, no trailing `.local`) matches
+/// this machine's hostname is returned as-is (with `last_observed_at`
+/// refreshed) instead of creating a duplicate row, and a row registered
+/// before canonicalisation has its identifier normalised in place.
+/// On macOS this registers the Mac; on Windows the PC. On any other OS
+/// (including this Linux VM) it fails with a clear message and registers
+/// nothing — see `device_detect::detect_current_device`.
 #[tauri::command]
 pub fn register_current_device(db: State<'_, Db>) -> Result<Device, String> {
     let info = detect_current_device()?;
@@ -96,22 +97,49 @@ pub fn register_current_device(db: State<'_, Db>) -> Result<Device, String> {
         .map_err(|e| e.to_string())?
     {
         let now = now_utc();
+        // Re-registration also normalises the stored identifier in
+        // place: a row registered before canonicalisation (e.g. as
+        // `MacBook.local`) adopts the canonical form, keeping the
+        // old value as its raw identifier. Its commands stay linked
+        // — the row id never changes.
+        let mut patch = UpdateDevice {
+            last_observed_at: Some(now),
+            ..Default::default()
+        };
+        if existing.device_identifier.as_deref() != Some(info.hostname.as_str()) {
+            // Only canonicalise when no *other* row already holds the
+            // canonical form (two physical machines sharing a
+            // hostname): otherwise the UNIQUE constraint on
+            // device_identifier would fail the update. In that case
+            // the stored identifier is left alone — the raw
+            // identifier still distinguishes the two machines, and
+            // ingestion resolves to the oldest registration.
+            let canonical_taken = db
+                .list_devices()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|d| {
+                    d.id != existing.id
+                        && d.device_identifier.as_deref() == Some(info.hostname.as_str())
+                });
+            if !canonical_taken {
+                patch.device_identifier = Some(info.hostname.clone());
+                if existing.raw_identifier.is_none() {
+                    patch.raw_identifier = existing.device_identifier.clone();
+                }
+            }
+        }
         return db
-            .update_device(
-                &existing.id,
-                &UpdateDevice {
-                    last_observed_at: Some(now),
-                    ..Default::default()
-                },
-            )
+            .update_device(&existing.id, &patch)
             .map_err(|e| e.to_string());
     }
     db.create_device(&NewDevice {
-        nickname: info.hostname.clone(),
+        nickname: info.raw_hostname.clone(),
         platform: info.platform.clone(),
         os_version: info.os_version.clone(),
         hardware_info: None,
         device_identifier: Some(info.hostname),
+        raw_identifier: Some(info.raw_hostname),
         first_observed_at: Some(now_utc()),
         last_observed_at: Some(now_utc()),
         status: Some("active".to_string()),
@@ -490,11 +518,13 @@ pub fn delete_command_activity_bulk(db: State<'_, Db>, ids: Vec<String>) -> Resu
         .map_err(|e| e.to_string())
 }
 
-/// Delete all captured commands. The queue file is untouched — lines
-/// still queued are ingested by the next drain.
+/// Delete all captured commands, including commands still waiting
+/// in the queue file (and any leftover drain files), so nothing
+/// reappears on the next drain.
 #[tauri::command]
 pub fn clear_command_activity(db: State<'_, Db>) -> Result<i64, String> {
-    db.clear_command_activity().map_err(|e| e.to_string())
+    db.clear_command_activity(&paths::command_queue_path())
+        .map_err(|e| e.to_string())
 }
 
 fn home_dir_or_err() -> Result<PathBuf, String> {

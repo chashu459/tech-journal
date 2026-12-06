@@ -20,6 +20,7 @@ import type {
   ExperimentSession,
   JournalEntry,
   JournalEntryDetail,
+  QueueDrainReport,
   SessionEntryCount,
   Tag,
 } from "./lib/types";
@@ -80,6 +81,16 @@ export default function App() {
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
+  /** Bumped only by the background command drain — the journal list
+   * must not reload every 30 seconds (H5). */
+  const [activityRefreshToken, setActivityRefreshToken] = useState(0);
+  /** Collection-subsystem load failure (settings / queued count).
+   * Shown without blanking the journal views (H5). */
+  const [collectionError, setCollectionError] = useState<string | null>(null);
+  /** Latest background-drain report and failure, passed to the
+   * Activity view so drain problems are surfaced, not swallowed. */
+  const [lastDrainReport, setLastDrainReport] = useState<QueueDrainReport | null>(null);
+  const [drainError, setDrainError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
   const toastTimer = useRef<number | null>(null);
   /** The open editor's autosave, registered by EntryEditor after
@@ -93,35 +104,60 @@ export default function App() {
     window.localStorage.setItem("techjournal-theme", theme);
   }, [theme]);
 
-  const refreshAll = useCallback(async () => {
-    try {
-      setLoadError(null);
-      const [info, devs, sess, tags, countRows, sessionCountRows, settings, queued] =
-        await Promise.all([
-          api.appInfo(),
-          api.listDevices(),
-          api.listSessions(),
-          api.listTags(),
-          api.deviceEntryCounts(),
-          api.sessionEntryCounts(),
-          api.getCollectionSettings(),
-          api.queuedCommandCount(),
-        ]);
-      setAppInfo(info);
-      setDevices(devs);
-      setSessions(sess);
-      setAllTags(tags);
-      setCounts(new Map(countRows.map((c) => [c.device_id, c.entry_count])));
-      setSessionCounts(
-        new Map(sessionCountRows.map((c: SessionEntryCount) => [c.session_id, c.entry_count])),
-      );
-      setCollectionSettings(settings);
-      setQueuedCount(queued);
-      setRefreshToken((t) => t + 1);
-    } catch (e) {
-      setLoadError(String(e));
+  // Refresh is split by subsystem (H5): the old `refreshAll` ran one
+  // `Promise.all` over every call, so a single failing call — e.g.
+  // collection settings — blanked the whole app with one error and
+  // left every section stale. Now each section loads independently:
+  // a failure keeps the last good value for that section and records
+  // a per-section error, and the journal token only bumps when the
+  // journal data was (re)loaded.
+  const refreshJournalData = useCallback(async () => {
+    const results = await Promise.allSettled([
+      api.appInfo(),
+      api.listDevices(),
+      api.listSessions(),
+      api.listTags(),
+      api.deviceEntryCounts(),
+      api.sessionEntryCounts(),
+    ]);
+    const [info, devs, sess, tags, countRows, sessionCountRows] = results;
+    if (info.status === "fulfilled") setAppInfo(info.value);
+    if (devs.status === "fulfilled") setDevices(devs.value);
+    if (sess.status === "fulfilled") setSessions(sess.value);
+    if (tags.status === "fulfilled") setAllTags(tags.value);
+    if (countRows.status === "fulfilled") {
+      setCounts(new Map(countRows.value.map((c) => [c.device_id, c.entry_count])));
     }
+    if (sessionCountRows.status === "fulfilled") {
+      setSessionCounts(
+        new Map(
+          sessionCountRows.value.map((c: SessionEntryCount) => [c.session_id, c.entry_count]),
+        ),
+      );
+    }
+    const failed = results.find((r) => r.status === "rejected") as
+      | PromiseRejectedResult
+      | undefined;
+    setLoadError(failed ? String(failed.reason) : null);
+    setRefreshToken((t) => t + 1);
   }, []);
+
+  const refreshCollectionData = useCallback(async () => {
+    const [settings, queued] = await Promise.allSettled([
+      api.getCollectionSettings(),
+      api.queuedCommandCount(),
+    ]);
+    if (settings.status === "fulfilled") setCollectionSettings(settings.value);
+    if (queued.status === "fulfilled") setQueuedCount(queued.value);
+    const failed = [settings, queued].find((r) => r.status === "rejected") as
+      | PromiseRejectedResult
+      | undefined;
+    setCollectionError(failed ? String(failed.reason) : null);
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshJournalData(), refreshCollectionData()]);
+  }, [refreshJournalData, refreshCollectionData]);
 
   useEffect(() => {
     refreshAll();
@@ -129,17 +165,24 @@ export default function App() {
 
   // Drain the command queue on launch and every 30s while the app
   // is open, so commands captured while the app was closed (or since
-  // the last drain) show up without a manual refresh. A failed drain
-  // is silent here — the Activity view's Refresh button surfaces
-  // errors, and the queue file keeps the lines for the next attempt.
+  // the last drain) show up without a manual refresh. The drain
+  // bumps ONLY the activity token — the journal list no longer
+  // reloads every 30 seconds (H5) — and refreshes the collection
+  // counts for the sidebar dot. A drain failure is recorded in
+  // state and surfaced by the Activity view; the queue file keeps
+  // the lines for the next attempt.
   useEffect(() => {
     let cancelled = false;
     const drain = async () => {
       try {
-        await api.drainCommandQueue();
-        if (!cancelled) refreshAll();
-      } catch {
-        // Keep the queued lines for the next drain attempt.
+        const report = await api.drainCommandQueue();
+        if (cancelled) return;
+        setLastDrainReport(report);
+        setDrainError(null);
+        setActivityRefreshToken((t) => t + 1);
+        await refreshCollectionData();
+      } catch (e) {
+        if (!cancelled) setDrainError(String(e));
       }
     };
     drain();
@@ -148,7 +191,17 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [refreshAll]);
+  }, [refreshCollectionData]);
+
+  /** What the Activity view calls after its own drain/delete: clear
+   * a stale background-drain error and refresh the collection counts.
+   * It does NOT bump the activity token — the page already reloaded
+   * itself after its own mutation, and a second reload would be
+   * wasted work (the old `refreshAll` here caused exactly that). */
+  const handleActivityChanged = useCallback(() => {
+    setDrainError(null);
+    void refreshCollectionData();
+  }, [refreshCollectionData]);
 
   const devicesById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
 
@@ -351,6 +404,18 @@ export default function App() {
             </button>
           </div>
         )}
+        {collectionError && section !== "settings" && (
+          <div className="error-box">
+            <p>Could not load collection settings: {collectionError}</p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void refreshCollectionData()}
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {section === "journal" && view.kind === "list" && (
           <JournalPage
             devices={devices}
@@ -491,14 +556,17 @@ export default function App() {
           <ActivityPage
             devices={devices}
             devicesById={devicesById}
-            refreshToken={refreshToken}
-            onChanged={refreshAll}
+            refreshToken={activityRefreshToken}
+            drainReport={lastDrainReport}
+            drainError={drainError}
+            onChanged={handleActivityChanged}
           />
         )}
         {section === "settings" && (
           <SettingsPage
             settings={collectionSettings}
             queuedCount={queuedCount}
+            loadError={collectionError}
             onSettingsChanged={refreshAll}
           />
         )}

@@ -9,6 +9,9 @@ export interface Device {
   os_version: string | null;
   hardware_info: unknown | null; // JSON value
   device_identifier: string | null;
+  // The hostname exactly as the machine reported it at registration
+  // (e.g. "MacBook.local"); device_identifier is the canonical form.
+  raw_identifier: string | null;
   first_observed_at: string | null;
   last_observed_at: string | null;
   status: string; // "active" | "retired"
@@ -22,6 +25,7 @@ export interface NewDevice {
   os_version: string | null;
   hardware_info: unknown | null;
   device_identifier: string | null;
+  raw_identifier: string | null;
   first_observed_at: string | null;
   last_observed_at: string | null;
   status: string | null;
@@ -33,6 +37,7 @@ export interface UpdateDevice {
   os_version?: string | null;
   hardware_info?: unknown | null;
   device_identifier?: string | null;
+  raw_identifier?: string | null;
   first_observed_at?: string | null;
   last_observed_at?: string | null;
   status?: string | null;
@@ -276,6 +281,8 @@ export interface CommandActivity {
   terminal_session_id: string | null;
   /** Starred at ingestion (matched the important list then) or by hand. */
   important: boolean;
+  /** Monotonic insertion sequence: the list orders by occurred_at DESC, seq DESC. */
+  seq: number;
   /** Which integration wrote the record, e.g. "zsh-hook/1". */
   source: string;
   created_at: string;

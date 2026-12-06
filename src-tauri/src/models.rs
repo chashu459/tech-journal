@@ -19,7 +19,14 @@ pub struct Device {
     pub platform: String,
     pub os_version: Option<String>,
     pub hardware_info: Option<serde_json::Value>,
+    /// Canonical identity (lowercase, no trailing `.local`) used to
+    /// match captured commands.
     pub device_identifier: Option<String>,
+    /// The hostname exactly as the machine reported it at
+    /// registration (e.g. `MacBook.local`), for display and
+    /// troubleshooting. Backfilled from `device_identifier` for rows
+    /// created before migration 0007.
+    pub raw_identifier: Option<String>,
     pub first_observed_at: Option<String>,
     pub last_observed_at: Option<String>,
     pub status: String,
@@ -34,6 +41,7 @@ pub struct NewDevice {
     pub os_version: Option<String>,
     pub hardware_info: Option<serde_json::Value>,
     pub device_identifier: Option<String>,
+    pub raw_identifier: Option<String>,
     pub first_observed_at: Option<String>,
     pub last_observed_at: Option<String>,
     /// Defaults to "active" when None.
@@ -47,6 +55,7 @@ pub struct UpdateDevice {
     pub os_version: Option<String>,
     pub hardware_info: Option<serde_json::Value>,
     pub device_identifier: Option<String>,
+    pub raw_identifier: Option<String>,
     pub first_observed_at: Option<String>,
     pub last_observed_at: Option<String>,
     pub status: Option<String>,
@@ -489,6 +498,11 @@ pub struct CommandActivity {
     /// computed: changing the important list never changes stars on
     /// already-stored commands.
     pub important: bool,
+    /// Monotonic insertion sequence (migration 0008): the list orders
+    /// by `occurred_at DESC, seq DESC`, so commands in the same
+    /// second appear in the order they were drained. Historical rows
+    /// were backfilled with `seq = rowid` (original insertion order).
+    pub seq: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -578,13 +592,27 @@ pub struct QueueDrainReport {
     pub ingested: i64,
     /// Lines whose id already existed — skipped, not an error.
     pub duplicates: i64,
-    /// Lines rejected (malformed JSON, failed validation) — skipped
-    /// and counted, never left to poison the queue.
+    /// Lines rejected (malformed JSON, failed validation, or not
+    /// valid UTF-8) — skipped and counted, never left to poison
+    /// the queue.
     pub invalid: i64,
     /// Oldest lines dropped because the queue exceeded its cap.
     pub dropped_overflow: i64,
-    /// Lines still in the file (appended while the drain was running).
+    /// Lines still waiting after the drain: the live queue file
+    /// plus any leftover drain files. A partial line counts as one.
     pub remaining: i64,
+}
+
+impl QueueDrainReport {
+    /// Add another report's counts into this one. `remaining` is
+    /// not accumulated: the caller recomputes it from the files at
+    /// the end of the drain.
+    pub fn add_assign(&mut self, other: QueueDrainReport) {
+        self.ingested += other.ingested;
+        self.duplicates += other.duplicates;
+        self.invalid += other.invalid;
+        self.dropped_overflow += other.dropped_overflow;
+    }
 }
 
 /// Status of one shell integration, for the Settings view.

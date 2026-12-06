@@ -62,6 +62,7 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
                     "secondary_drive": "D: 2 TB SATA SSD"
                 })),
                 device_identifier: None,
+                raw_identifier: None,
                 first_observed_at: Some("2026-11-01T00:00:00Z".to_string()),
                 last_observed_at: Some(OCCURRED.to_string()),
                 status: Some("active".to_string()),

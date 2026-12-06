@@ -5,6 +5,7 @@
 //!     -> SQLite (rusqlite) + filesystem attachments (`paths`).
 //! The frontend never touches the database directly.
 
+pub mod atomic_file;
 pub mod commands;
 pub mod db;
 pub mod device_detect;
@@ -28,6 +29,9 @@ pub fn run() {
     if let Err(e) = paths::ensure_data_dirs() {
         eprintln!("techjournal: could not create data directories: {e}");
     }
+    // Tighten permissions on the existing tree (dirs 0700, app
+    // files 0600), including trees created by older versions.
+    paths::restrict_data_tree_permissions();
     let db_path = paths::database_path();
     let db = match Db::open(&db_path) {
         Ok(db) => db,

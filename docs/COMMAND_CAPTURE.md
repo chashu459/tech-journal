@@ -52,8 +52,53 @@ Per finished command:
 - Exit code and outcome (success / failed / unknown)
 - Duration, when the shell can measure it (zsh only)
 - The device (resolved to your registered device when the machine is
-  registered, otherwise the raw hostname)
-- Which integration wrote the record (e.g. `zsh-hook/1`)
+  registered, otherwise the raw hostname — see "Device identity"
+  below)
+- Which integration wrote the record (e.g. `zsh-hook/2`)
+
+Commands list newest first; commands that finished in the same
+second appear in the order they were drained (see "Known
+limitations" for what historical ordering can and cannot
+reconstruct).
+
+## Device identity
+
+A device is identified for matching by its **canonical hostname**:
+lowercase, with one trailing `.local` stripped (`MacBook.local` and
+`MACBOOK` are both `macbook`). The app and the hooks use the same
+rule and the same precedence — on macOS `scutil --get LocalHostName`
+first, `hostname` only as a fallback — so the identifier a hook
+reports matches the identifier the app registered.
+
+- **Registration.** "Register this Mac" (Devices page) stores the
+  canonical hostname as `device_identifier` and the hostname exactly
+  as reported as `raw_identifier` (for display and troubleshooting).
+  Re-registering finds the existing row by canonical form and
+  refreshes it instead of creating a duplicate; a row registered
+  before canonicalisation has its identifier normalised in place,
+  keeping the old value as its raw identifier. Historical commands
+  are never reassigned — the device row id never changes.
+- **Two machines, one hostname.** If two physical machines share a
+  hostname, their commands merge under the oldest registration.
+  A stable per-installation device UUID is the planned long-term fix
+  (designed, not yet implemented — see `docs/DECISIONS.md`).
+- **Linux.** Device registration only works on macOS and Windows;
+  on Linux it fails with a clear message and registers nothing.
+  Commands captured on an unregistered machine are still stored,
+  with the raw hostname and no device link, and registering later
+  does not retroactively link them.
+
+## What captured commands are (and are not)
+
+A captured command is a record that the command ran — nothing more.
+It is **not** a verified configuration change, a journal entry, or
+proof that anything worked: a command can fail, be a dry run, or
+have no lasting effect, and the capture cannot tell the difference.
+Commands you type into a journal entry yourself are your own notes,
+not captured activity, and they are never executed. When you later
+associate commands with entries or sessions, the association is
+your claim that the command belongs to that work — the capture
+alone does not make it so.
 
 ## What is deliberately not collected
 
@@ -71,23 +116,40 @@ A command is recorded when it finishes, never while you type it.
 - **Pause / disable.** Pausing stops recording temporarily;
   disabling stops it until you re-enable. Both take effect via a
   state file the hooks read, so they work even while the app is
-  closed. Disabling does not delete already-captured commands.
+  closed. Disabling does not delete already-captured commands — and
+  it does not discard commands already waiting in the queue file:
+  lines captured while collection was on are still drained into the
+  database on the next launch. (Ingestion does not check whether
+  collection is currently enabled; the hooks are the ones that stop
+  writing.)
 - **Nothing leaves the machine.** No network, no telemetry, no
   analytics. Everything is local.
 - **Leading space = private.** A command typed with a leading space
-  is never recorded.
+  is never recorded. Zsh checks the line `preexec` receives (which
+  keeps the space); bash checks the raw history line before
+  stripping whitespace; PowerShell checks the history entry. With
+  `HISTCONTROL=ignorespace` (bash) the shell itself drops the line
+  from history, so the hook never sees it — same outcome. Note the
+  converse: `HISTCONTROL=ignoredups` / `erasedups` can also hide
+  commands from history, so a repeated command may not be recorded.
 - **Built-in denylist.** The hooks skip a small list of
   credential-entry utilities (`passwd`, `aws configure`,
   `gcloud auth`, `az login`, `vault login`, `gh auth`, `npm login`,
-  `docker login`, `security`). This is best-effort only.
+  `docker login`, `security`). This is best-effort only — see
+  "Privacy limitations" for the bypasses.
 - **Your exclusions.** In Settings you can add command substring
   patterns ("don't record any command containing `SECRET`") and
-  directory prefixes ("don't record anything run under
-  `/Users/you/secret-project`"). Excluded text never reaches the
-  queue file.
+  directory patterns ("don't record anything run under
+  `/Users/you/secret-project`"). A directory pattern matches the
+  exact directory and its descendants — `/Users/you/secret` does
+  **not** match `/Users/you/secret-project` (a sibling sharing a
+  prefix). Matching is case-sensitive everywhere: `SECRET` does not
+  match `secret`, and `Passwd` does not match the `passwd` denylist
+  entry. Excluded text never reaches the queue file.
 - **Delete.** Any single command can be deleted from its detail
   view, and **Clear all** in the Activity view or Settings removes
-  every captured command.
+  every captured command **and** every command still waiting in the
+  queue file, so nothing reappears on the next drain.
 
 ### Privacy limitations — read this
 
@@ -99,7 +161,26 @@ into a terminal with collection on, assume it is in the database
 until you delete that record. The queue file (`commands.jsonl`) and
 the database are plaintext files in your application-data directory,
 protected only by your disk encryption and OS account, like the rest
-of TechJournal's data.
+of TechJournal's data. The data directory itself is restricted to
+your user account (directories 0700, files 0600 on macOS/Linux);
+attachments you add keep their own permissions.
+
+Concrete denylist bypasses (the list matches the command as typed,
+from the start of the line):
+
+- `sudo passwd` / `sudo aws configure` — the denylist matches the
+  first word(s), so a `sudo` prefix slips past it.
+- `env TOKEN=… curl …` / `TOKEN=… npm run deploy` — a secret passed
+  as an environment assignment on the command line is not a denylisted
+  utility at all.
+- `xargs passwd`, `echo hunter2 | passwd --stdin` — the credential
+  utility is not the first word.
+- `AWS_CONFIGURE=1 aws configure` — same idea: the denylisted words
+  are present, but not at the start.
+
+If a command contains a secret, the reliable protections are the
+leading-space convention, a command exclusion for the secret's
+name, or deleting the record afterwards — not the denylist.
 
 ## Managing exclusions from a command
 
@@ -117,7 +198,10 @@ From any command's detail view (Activity → click a command):
 Rules apply to future collection only — they never delete commands
 already captured. Review or remove them in Settings → Exclusions.
 There is no allowlist; see `docs/DECISIONS.md` for the design
-considered and why it was not built.
+considered and why it was not built. The preview counts use the same
+matching the hooks use (substring on command text, directory-boundary
+match on working directory, case-sensitive), over the commands
+currently loaded in the Activity list.
 
 ## Important commands (stars)
 
@@ -137,7 +221,12 @@ From **Settings → Shell integrations**, per shell:
 - **Install** — writes the hook script and appends the marked block
   to the shell's startup file. Installing does not enable collection.
 - **Remove** — deletes the block and the script. The rest of your
-  startup file is left exactly as it was.
+  startup file is left exactly as it was. Removing does **not**
+  clear the queue file: commands already captured wait there and
+  are drained on the next launch. And a shell that is already
+  running keeps the old hook loaded in memory — it keeps recording
+  until that shell exits. Start a new session (or exit the old
+  ones) for the removal to take full effect.
 - **Update** — appears when the installed script is older than the
   version the app ships. Re-installing updates the script without
   duplicating the block.
@@ -171,9 +260,24 @@ installing; existing sessions don't pick up the hook.
   newline, tab, CR) is written as-is and the app rejects that line
   (counted invalid on drain). This is vanishingly rare in typed
   commands.
-- **Queue cap.** The queue holds 5,000 lines. Past that, the oldest
-  lines are dropped when the app drains, and the drain report says
-  how many were dropped.
+- **Command length cap.** A command longer than 8,000 characters is
+  rejected at drain time and counted invalid, never stored. (The
+  hooks do not truncate — a truncated command would be misleading.)
+- **Queue cap, overflow, and invalid lines.** The queue holds 5,000
+  lines. Past that, the oldest lines are dropped when the app
+  drains, and the drain report says how many were dropped. Invalid
+  lines (malformed JSON, failed validation, non-UTF-8) are counted
+  and consumed — never stored, never left to poison the queue. A
+  partial line (a hook still writing it when the drain runs) is
+  left for the next drain. The Activity view shows the latest drain
+  report when anything was ingested, skipped, or dropped, and shows
+  a warning when a background drain fails outright.
+- **Same-second ordering.** Commands that finished in the same
+  second list in drain order (newest drain first). For commands
+  captured before this fix, the order was reconstructed from
+  insertion order (`rowid`) — drain order, not true execution order
+  within one batch. Commands from different seconds always sort by
+  time.
 - **Unregistered devices.** Commands from a machine that isn't
   registered yet are stored with the raw hostname and no device link.
   Registering the machine later does not retroactively link them.

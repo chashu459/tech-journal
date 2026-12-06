@@ -9,6 +9,10 @@ import type {
 interface SettingsPageProps {
   settings: CollectionSettings | null;
   queuedCount: number;
+  /** Collection-subsystem load failure from App, if any: when set
+   * and `settings` is null, the page shows this instead of
+   * "Loading settings…" forever (H5). */
+  loadError?: string | null;
   onSettingsChanged: () => void;
 }
 
@@ -27,6 +31,7 @@ function stateLabel(settings: CollectionSettings): string {
 export default function SettingsPage({
   settings,
   queuedCount,
+  loadError,
   onSettingsChanged,
 }: SettingsPageProps) {
   const [integrations, setIntegrations] = useState<ShellIntegrationStatus[]>([]);
@@ -232,7 +237,7 @@ export default function SettingsPage({
   async function clearAll() {
     if (
       !window.confirm(
-        "Delete all captured commands? This cannot be undone. Commands still waiting in the queue file will be ingested by the next drain.",
+        "Delete all captured commands? This cannot be undone. Commands still waiting in the queue file are removed too, so nothing reappears on the next drain.",
       )
     ) {
       return;
@@ -249,7 +254,16 @@ export default function SettingsPage({
     }
   }
 
-  if (!settings) return <p className="status-line">Loading settings…</p>;
+  if (!settings) {
+    return loadError ? (
+      <div className="error-box">
+        <p>Could not load collection settings: {loadError}</p>
+        <p>Other parts of the app are unaffected — journal entries and sessions still work.</p>
+      </div>
+    ) : (
+      <p className="status-line">Loading settings…</p>
+    );
+  }
 
   return (
     <div>

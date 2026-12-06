@@ -13,6 +13,7 @@ fn device(nickname: &str, platform: &str) -> NewDevice {
         os_version: Some("macOS 26".to_string()),
         hardware_info: Some(serde_json::json!({"model": "MacBook Pro 14"})),
         device_identifier: None,
+        raw_identifier: None,
         first_observed_at: None,
         last_observed_at: None,
         status: None,

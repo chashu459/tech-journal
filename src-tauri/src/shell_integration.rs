@@ -26,7 +26,11 @@ use std::path::{Path, PathBuf};
 /// Version of the integration scripts this build ships. Bumped when a
 /// script changes, so the Settings view can tell the user an installed
 /// integration is outdated.
-pub const BUNDLED_INTEGRATION_VERSION: &str = "1";
+/// Bump this when a hook script changes, so Settings can prompt
+/// users to reinstall. Version 2: canonical device identity (G3)
+/// and the G6 matching fixes (case-sensitive PowerShell matching,
+/// directory-boundary semantics, bash leading-space privacy).
+pub const BUNDLED_INTEGRATION_VERSION: &str = "2";
 
 const ZSH_SCRIPT: &str = include_str!("../shell/zsh-integration.zsh");
 const BASH_SCRIPT: &str = include_str!("../shell/bash-integration.bash");
@@ -132,11 +136,16 @@ fn script_path(shell: &str, shell_dir: &Path) -> Option<PathBuf> {
 }
 
 /// The source line install appends inside the block, for one rc file.
+/// Single-quoted, so `$`, backticks, and quotes in the path cannot
+/// interpolate when the rc file is sourced.
 fn source_line(shell: &str, shell_dir: &Path) -> Option<String> {
     let script = script_path(shell, shell_dir)?;
     match shell {
-        "powershell" => Some(format!(". '{}'", script.to_string_lossy())),
-        _ => Some(format!("source \"{}\"", script.to_string_lossy())),
+        "powershell" => Some(format!(". {}", ps_single_quote(&script.to_string_lossy()))),
+        _ => Some(format!(
+            "source {}",
+            shell_single_quote(&script.to_string_lossy())
+        )),
     }
 }
 
@@ -164,14 +173,24 @@ pub fn render_script(shell: &str, data_dir: &Path) -> Option<String> {
     )
 }
 
-/// Read the installed version out of a written script file (the
-/// `TECHJOURNAL_INTEGRATION_VERSION=<n>` line). None when the file
-/// is missing or has no version line.
+/// Read the installed version out of a written script file. The
+/// zsh/bash scripts declare `TECHJOURNAL_INTEGRATION_VERSION=<n>`;
+/// the PowerShell script declares
+/// `$TechJournalIntegrationVersion = '<n>'` (M13 — the old parser
+/// only recognised the first form, so Settings never reported a
+/// PowerShell version). None when the file is missing or has no
+/// version line.
 pub fn installed_script_version(shell: &str, shell_dir: &Path) -> Option<String> {
     let path = script_path(shell, shell_dir)?;
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("TECHJOURNAL_INTEGRATION_VERSION=") {
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+        if let Some(v) = line.strip_prefix("$TechJournalIntegrationVersion = ") {
             let v = v.trim().trim_matches('"').trim_matches('\'');
             if !v.is_empty() {
                 return Some(v.to_string());
@@ -223,11 +242,43 @@ pub fn list_shell_integrations(home_dir: &Path, shell_dir: &Path) -> Vec<ShellIn
         .collect()
 }
 
+/// A line with its trailing `\n` and `\r` stripped, for marker
+/// comparison. Works on raw bytes, so non-UTF-8 content is fine.
+fn trim_line_end(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &line[..end]
+}
+
 fn rc_block_present(rc_path: &Path) -> bool {
-    match std::fs::read_to_string(rc_path) {
-        Ok(text) => text.contains(BLOCK_START),
+    match std::fs::read(rc_path) {
+        // Match on the full marker line: a stray copy of the marker
+        // text inside a comment must not count as an installed block.
+        Ok(bytes) => bytes
+            .split(|&b| b == b'\n')
+            .any(|line| trim_line_end(line) == BLOCK_START.as_bytes()),
         Err(_) => false,
     }
+}
+
+/// Copy `bytes` (the current contents of `path`) to
+/// `<path>.techjournal.bak`, with the same permissions as `path`
+/// on Unix. Overwrites any previous backup: the backup is the state
+/// just before the latest modification, for manual recovery.
+fn backup_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let backup = PathBuf::from(format!("{}.techjournal.bak", path.display()));
+    crate::atomic_file::write_atomic(&backup, bytes)?;
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            &backup,
+            std::fs::Permissions::from_mode(meta.permissions().mode()),
+        );
+    }
+    Ok(())
 }
 
 fn append_block(rc_path: &Path, block: &str) -> std::io::Result<()> {
@@ -237,51 +288,69 @@ fn append_block(rc_path: &Path, block: &str) -> std::io::Result<()> {
     if rc_block_present(rc_path) {
         return Ok(());
     }
-    let existing = std::fs::read_to_string(rc_path).unwrap_or_default();
+    // A read failure is an error, never an empty file: a
+    // non-UTF-8 rc file (or an unreadable one) must not be
+    // replaced with just the TechJournal block.
+    let existing = match std::fs::read(rc_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    if !existing.is_empty() {
+        backup_file(rc_path, &existing)?;
+    }
     let mut out = existing;
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
     }
-    out.push_str(block);
-    if !out.ends_with('\n') {
-        out.push('\n');
+    out.extend_from_slice(block.as_bytes());
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
     }
-    std::fs::write(rc_path, out)
+    crate::atomic_file::write_atomic_preserving_permissions(rc_path, &out)
 }
 
 /// Remove the TechJournal block from an rc/profile file, leaving
 /// everything else byte-for-byte identical. A missing file, or a
-/// file without the block, is a no-op.
+/// file without the block, is a no-op. A start marker without its
+/// end marker is an error, not a deletion to end-of-file: the file
+/// is left untouched so the user can fix the stray marker by hand.
 fn remove_block(rc_path: &Path) -> std::io::Result<()> {
-    let text = match std::fs::read_to_string(rc_path) {
-        Ok(t) => t,
+    let bytes = match std::fs::read(rc_path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut out: Vec<&str> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut in_block = false;
     let mut changed = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed == BLOCK_START {
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let trimmed = trim_line_end(line);
+        if trimmed == BLOCK_START.as_bytes() {
             in_block = true;
             changed = true;
             continue;
         }
         if in_block {
-            if trimmed == BLOCK_END {
+            if trimmed == BLOCK_END.as_bytes() {
                 in_block = false;
             }
             continue;
         }
-        out.push(line);
+        out.extend_from_slice(line);
     }
-    // A block without a trailing newline at end-of-file still counts.
     if in_block {
-        changed = true;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} contains a TechJournal block start marker without its end marker; refusing to modify it — remove the stray marker by hand, then uninstall again",
+                rc_path.display()
+            ),
+        ));
     }
     if changed {
-        std::fs::write(rc_path, out.concat())?;
+        backup_file(rc_path, &bytes)?;
+        crate::atomic_file::write_atomic_preserving_permissions(rc_path, &out)?;
     }
     Ok(())
 }
@@ -306,7 +375,11 @@ pub fn install_shell_integration(
     if let Some(parent) = script_file.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&script_file, script).map_err(|e| e.to_string())?;
+    // Atomic write: a crash mid-install must not leave a truncated
+    // script. Owner-only permissions: the script contains the data
+    // directory path and is sourced by the user's shell.
+    crate::atomic_file::write_atomic(&script_file, script.as_bytes()).map_err(|e| e.to_string())?;
+    let _ = crate::paths::restrict_file_permissions(&script_file);
     let line = source_line(shell, shell_dir)
         .ok_or_else(|| format!("no integration script for shell '{shell}'"))?;
     let block = format!("{BLOCK_START}\n{line}\n{BLOCK_END}\n");
@@ -413,13 +486,17 @@ pub fn write_collection_state_files(
     shell_dir: &Path,
 ) -> std::io::Result<()> {
     std::fs::create_dir_all(shell_dir)?;
-    std::fs::write(
-        shell_dir.join("collection-state.sh"),
-        collection_state_sh_content(settings),
-    )?;
-    std::fs::write(
-        shell_dir.join("collection-state.ps1"),
-        collection_state_ps1_content(settings),
-    )?;
+    // Atomic writes: a hook sources these files before every
+    // command, so a torn write could be read mid-rewrite (a hook
+    // seeing `ENABLED=1` before the exclusion arrays are written
+    // would record commands that should have been excluded). Owner-
+    // only permissions: exclusion patterns can themselves contain
+    // secrets (e.g. a token substring).
+    let sh = shell_dir.join("collection-state.sh");
+    crate::atomic_file::write_atomic(&sh, collection_state_sh_content(settings).as_bytes())?;
+    let _ = crate::paths::restrict_file_permissions(&sh);
+    let ps = shell_dir.join("collection-state.ps1");
+    crate::atomic_file::write_atomic(&ps, collection_state_ps1_content(settings).as_bytes())?;
+    let _ = crate::paths::restrict_file_permissions(&ps);
     Ok(())
 }

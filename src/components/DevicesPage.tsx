@@ -256,6 +256,10 @@ function DeviceForm({
           os_version: osVersion.trim() === "" ? null : osVersion.trim(),
           hardware_info: hardwareInfo,
           device_identifier: identifier.trim() === "" ? null : identifier.trim(),
+          // Manual entries have no detected hostname: the raw
+          // identifier is only set by registration (see
+          // commands::register_current_device).
+          raw_identifier: null,
           first_observed_at: null,
           last_observed_at: null,
           status: null,

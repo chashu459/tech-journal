@@ -76,13 +76,19 @@ __tj_prompt_command() {
   __tj_hist="${__tj_hist#"${__tj_hist%%[![:space:]]*}"}"
   __tj_num="${__tj_hist%%[[:space:]]*}"
   __tj_cmd="${__tj_hist#*[[:space:]]}"
+  # A command typed with a leading space is private: check BEFORE
+  # stripping the command's own leading whitespace (M10) — the strip
+  # below would erase the evidence, which is why the old check (after
+  # the strip) could never fire. History prints each line as a
+  # width-5 number, two spaces, then the command verbatim, and the
+  # extraction above removes through the first of those two spaces —
+  # so the remainder starts with one separator space, plus one more
+  # exactly when the command itself was typed with a leading space.
+  case "$__tj_cmd" in '  '*) return 0;; esac
   __tj_cmd="${__tj_cmd#"${__tj_cmd%%[![:space:]]*}"}"
   [[ -n "$__tj_cmd" ]] || return 0
   [[ "$__tj_num" != "${__TJ_LAST_NUM:-}" ]] || return 0
   __TJ_LAST_NUM="$__tj_num"
-
-  # A command typed with a leading space is private: never record it.
-  case "$__tj_cmd" in ' '*) return 0;; esac
 
   # Don't record the line that sources this integration itself.
   # (The trailing * covers the closing quote around the path.)
@@ -117,14 +123,31 @@ __tj_prompt_command() {
     case "$__tj_cmd" in *"$__tj_pat"*) return 0;; esac
   done
   for __tj_pat in "${TECHJOURNAL_EXCLUDE_DIRECTORIES[@]}"; do
-    case "$PWD" in "$__tj_pat"*) return 0;; esac
+    # Directory-boundary match (M7): an exact match or a descendant
+    # — a sibling sharing a prefix (secret-project vs secret) must
+    # not match. A trailing slash on the pattern is ignored; the
+    # root pattern "/" matches every absolute path. Empty patterns
+    # never match (the app rejects them, but a hand-edited state
+    # file could still carry one).
+    [[ -n "$__tj_pat" ]] || continue
+    __tj_pat="${__tj_pat%/}"
+    if [[ -z "$__tj_pat" ]]; then
+      case "$PWD" in /*) return 0;; esac
+    else
+      case "$PWD" in "$__tj_pat"|"$__tj_pat"/*) return 0;; esac
+    fi
   done
 
   local __tj_now __tj_status __tj_id __tj_host
   __tj_now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [[ "$__tj_code" == 0 ]]; then __tj_status="success"; else __tj_status="failed"; fi
   __tj_id="$(__tj_uuid)"
+  # Canonical device identity: lowercase, no trailing `.local` —
+  # the same form the app registers (see device_detect.rs), so the
+  # reported identifier matches the registered device row.
   __tj_host="$(scutil --get LocalHostName 2>/dev/null || hostname)"
+  __tj_host="$(printf '%s' "$__tj_host" | tr 'A-Z' 'a-z')"
+  __tj_host="${__tj_host%.local}"
 
   local __tj_queue_dir
   __tj_queue_dir="$(dirname "$__TJ_QUEUE_FILE")"
