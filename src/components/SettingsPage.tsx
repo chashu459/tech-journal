@@ -324,7 +324,9 @@ export default function SettingsPage({
         <p>
           Commands containing one of these patterns, or run under one of these
           directories, are never recorded — the hook skips them before anything is
-          written. Patterns are plain substrings, not regular expressions.
+          written. Patterns are plain substrings, not regular expressions. Rules
+          apply to future collection only; they do not delete commands already
+          captured.
         </p>
         <div className="form-row">
           <label htmlFor="exclude-command">Command contains</label>

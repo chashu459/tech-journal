@@ -25,6 +25,16 @@ export function formatDateTime(iso: string | null | undefined): string {
   });
 }
 
+/** Time only in local time, e.g. "2:34 PM". */
+export function formatTime(iso: string | null | undefined): string {
+  const d = parseStored(iso);
+  if (!d) return "—";
+  return d.toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 /** Date only in local time, e.g. "Dec 4, 2026". */
 export function formatDate(iso: string | null | undefined): string {
   const d = parseStored(iso);

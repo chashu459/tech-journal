@@ -134,22 +134,43 @@ PKG_CONFIG_PATH=/tmp/tj-pc RUSTFLAGS="-L /tmp/tj-link-libs -C link-args=-Wl,--un
 
 The `-sys` crates only use pkg-config for link flags; no C is
 compiled, so the shims are sufficient. If `/tmp` is cleared, recreate
-them: six minimal `.pc` files in `/tmp/tj-pc/` (`gtk+-3.0`,
-`gdk-3.0`, `gdk-x11-3.0`, `gdk-pixbuf-2.0`, `webkit2gtk-4.1`,
-`ayatana-appindicator3-0.1` — each with `Libs: -l<name>` and a
-`Requires:` line pointing at `.pc` files the image does ship, e.g.
-`webkit2gtk-4.1` requires `javascriptcoregtk-4.1`, `gtk+-3.0`, and
-`libsoup-3.0`), plus symlinks in `/tmp/tj-link-libs/` from the
-runtime libraries to their linker names:
-`libgtk-3.so -> libgtk-3.so.0`, `libgdk-3.so -> libgdk-3.so.0`,
+them: minimal `.pc` files in `/tmp/tj-pc/` (`gtk+-3.0`, `gdk-3.0`,
+`gdk-x11-3.0`, `gdk-pixbuf-2.0`, `webkit2gtk-4.1`,
+`javascriptcoregtk-4.1`, `libsoup-3.0`, `ayatana-appindicator3-0.1`,
+`dbus-1` — each with `Libs: -l<name>` and a `Requires:` line pointing
+at `.pc` files the image does ship, e.g. `webkit2gtk-4.1` requires
+`javascriptcoregtk-4.1`, `gtk+-3.0`, and `libsoup-3.0`), plus
+linker names in `/tmp/tj-link-libs/`. Symlinks to the installed
+runtime libraries for the ones that exist under
+`/usr/lib/x86_64-linux-gnu/`: `libgtk-3.so -> libgtk-3.so.0`,
+`libgdk-3.so -> libgdk-3.so.0`,
 `libgdk_pixbuf-2.0.so -> libgdk_pixbuf-2.0.so.0`,
-`libwebkit2gtk-4.1.so -> libwebkit2gtk-4.1.so.0`,
-`libayatana-appindicator3.so -> libayatana-appindicator3.so.1`
-(all under `/usr/lib/x86_64-linux-gnu/`). In Milestone 2 the GUI was run
+`libdbus-1.so -> libdbus-1.so.3`, `libatk-1.0.so -> libatk-1.0.so.0`.
+The WebKitGTK stack is **not installed at all** on this VM (no
+`libwebkit2gtk-4.1.so.0`, `libsoup-3.0.so.0`,
+`libjavascriptcoregtk-4.1.so.0`, or `libayatana-appindicator3.so.1`
+anywhere on disk), so those four are **empty stub shared objects**
+(`cc -shared -x c /dev/null -o lib<name>.so`) — the linker only needs
+the names, since `RUSTFLAGS` passes
+`-Wl,--unresolved-symbols=ignore-all` and no test code calls into
+them. In Milestone 2 the GUI was run
 under Xvfb on this VM and 7 real screenshots were obtained in
 `docs/screenshots-m2/`; the built frontend was also verified by serving
 `dist/` with `vite preview` and fetching the HTML/JS with `curl`. macOS launch
 remains untested — run the app on a Mac before release.
+
+## GUI smoke tests
+
+`scripts/activity-smoke.js` drives the production build with
+Playwright (stubbed Tauri backend, no real app needed) and checks the
+Activity view end to end — compact rows, grouping, selection,
+Shift-click, bulk delete, exclusions from detail, and the Settings
+page. It needs `playwright-core` (`npm install playwright-core
+--no-save` in the repo root) and the cached Chromium at
+`~/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome`. Run
+from the repo root: `node scripts/activity-smoke.js`. Screenshots go
+to `docs/screenshots-activity-compact/`. The script lives in the repo
+(not `/tmp`) so a VM `/tmp` wipe doesn't lose it.
 
 ## Adding a migration
 

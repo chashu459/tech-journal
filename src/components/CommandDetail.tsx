@@ -3,6 +3,7 @@ import { api } from "../lib/api";
 import { formatDateTime } from "../lib/dates";
 import {
   commandStatusLabel,
+  type CollectionSettings,
   type CommandActivity,
   type Device,
 } from "../lib/types";
@@ -10,20 +11,35 @@ import {
 interface CommandDetailProps {
   commandId: string;
   devicesById: Map<string, Device>;
+  /** Commands currently loaded in the Activity list — the exclusion
+   * preview is computed over these, using the same substring /
+   * prefix matching the shell hooks use. */
+  visibleCommands: CommandActivity[];
   onBack: () => void;
   onDeleted: () => void;
+  /** Called after an exclusion is saved, so App refreshes settings. */
+  onSettingsChanged: () => void;
 }
+
+type ExclusionKind = "command" | "directory";
 
 /** One captured command, with all its metadata. Read-only. */
 export default function CommandDetail({
   commandId,
   devicesById,
+  visibleCommands,
   onBack,
   onDeleted,
+  onSettingsChanged,
 }: CommandDetailProps) {
   const [command, setCommand] = useState<CommandActivity | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [settings, setSettings] = useState<CollectionSettings | null>(null);
+  const [editor, setEditor] = useState<ExclusionKind | null>(null);
+  const [draft, setDraft] = useState("");
+  const [savedNote, setSavedNote] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -34,6 +50,15 @@ export default function CommandDetail({
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));
+      });
+    api
+      .getCollectionSettings()
+      .then((s) => {
+        if (!cancelled) setSettings(s);
+      })
+      .catch(() => {
+        // Exclusions are secondary — the detail view still works
+        // without them; the section shows a note instead.
       });
     return () => {
       cancelled = true;
@@ -56,6 +81,73 @@ export default function CommandDetail({
     }
   }
 
+  function openEditor(kind: ExclusionKind) {
+    if (!command) return;
+    setSavedNote(null);
+    setEditor(kind);
+    setDraft(
+      kind === "command"
+        ? command.command_text
+        : (command.working_directory ?? ""),
+    );
+  }
+
+  /** How many of the loaded commands this draft would exclude,
+   * under the hooks' matching: substring on the command text,
+   * prefix on the working directory. */
+  function matchPreview(kind: ExclusionKind, pattern: string) {
+    if (!pattern) return { count: 0, example: null as string | null };
+    const matched = visibleCommands.filter((c) =>
+      kind === "command"
+        ? c.command_text.includes(pattern)
+        : (c.working_directory ?? "").startsWith(pattern),
+    );
+    const other = matched.find((c) => c.id !== command?.id);
+    return { count: matched.length, example: other?.command_text ?? null };
+  }
+
+  async function saveExclusion(kind: ExclusionKind) {
+    if (!settings) return;
+    const value = draft.trim();
+    if (!value) return;
+    const existing =
+      kind === "command" ? settings.exclude_commands : settings.exclude_directories;
+    if (existing.includes(value)) {
+      setSavedNote(`“${value}” is already in the blocklist.`);
+      setEditor(null);
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const nextCommands =
+        kind === "command"
+          ? [...settings.exclude_commands, value]
+          : settings.exclude_commands;
+      const nextDirectories =
+        kind === "directory"
+          ? [...settings.exclude_directories, value]
+          : settings.exclude_directories;
+      await api.setCollectionExclusions(nextCommands, nextDirectories);
+      setSettings({
+        ...settings,
+        exclude_commands: nextCommands,
+        exclude_directories: nextDirectories,
+      });
+      setSavedNote(
+        `Added to the blocklist — future commands ${
+          kind === "command" ? `containing “${value}”` : `under “${value}”`
+        } won't be collected. Commands already captured are unchanged.`,
+      );
+      setEditor(null);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+
   if (error) {
     return (
       <div className="error-box">
@@ -69,6 +161,12 @@ export default function CommandDetail({
   if (!command) return <p className="status-line">Loading command…</p>;
 
   const device = command.device_id ? devicesById.get(command.device_id) : undefined;
+  const preview = editor ? matchPreview(editor, draft.trim()) : null;
+  // A directory only a couple of segments deep excludes a lot.
+  const shallowDirectory =
+    editor === "directory" &&
+    draft.trim().split("/").filter(Boolean).length <= 2;
+
   return (
     <div className="detail">
       <button type="button" className="back-link" onClick={onBack}>
@@ -114,6 +212,96 @@ export default function CommandDetail({
           <dt>Record id</dt>
           <dd>{command.id}</dd>
         </dl>
+      </section>
+
+      <section>
+        <h3>Collection exclusions</h3>
+        <p className="field-hint">
+          Block similar commands or this directory from future collection. Rules
+          apply to future commands only — they never delete commands already
+          captured. Review or remove rules in Settings → Exclusions.
+        </p>
+        {!settings ? (
+          <p className="field-hint">Collection settings could not be loaded.</p>
+        ) : editor ? (
+          <div className="exclusion-editor">
+            <label htmlFor="exclusion-draft">
+              {editor === "command"
+                ? "Block future commands containing"
+                : "Block future commands run under"}
+            </label>
+            <input
+              id="exclusion-draft"
+              type="text"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  saveExclusion(editor);
+                }
+                if (e.key === "Escape") setEditor(null);
+              }}
+            />
+            {preview && draft.trim() && (
+              <p className="field-hint">
+                Would match {preview.count} of {visibleCommands.length} commands
+                shown here
+                {preview.example ? `, e.g. “${preview.example}”` : ""}.
+              </p>
+            )}
+            {preview && preview.count >= 5 && (
+              <p className="warning-line">
+                Broad pattern — this would also block {preview.count - 1} other
+                {preview.count - 1 === 1 ? " command" : " commands"} shown here.
+                Narrow it down if that is not what you want.
+              </p>
+            )}
+            {shallowDirectory && (
+              <p className="warning-line">
+                Broad directory — this excludes everything under “{draft.trim()}”.
+              </p>
+            )}
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => saveExclusion(editor)}
+                disabled={saving || !draft.trim()}
+              >
+                Add to blocklist
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setEditor(null)}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => openEditor("command")}
+            >
+              Block commands like this
+            </button>
+            {command.working_directory && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => openEditor("directory")}
+              >
+                Block this directory
+              </button>
+            )}
+          </div>
+        )}
+        {savedNote && <p className="status-line">{savedNote}</p>}
       </section>
 
       <section>

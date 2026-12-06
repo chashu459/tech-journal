@@ -104,6 +104,8 @@ export const api = {
     invoke<CommandActivity | null>("get_command_activity", { id }),
   deleteCommandActivity: (id: string) =>
     invoke<boolean>("delete_command_activity", { id }),
+  deleteCommandActivityBulk: (ids: string[]) =>
+    invoke<number>("delete_command_activity_bulk", { ids }),
   clearCommandActivity: () => invoke<number>("clear_command_activity"),
   listShellIntegrations: () =>
     invoke<ShellIntegrationStatus[]>("list_shell_integrations"),

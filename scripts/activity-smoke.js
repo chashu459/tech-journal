@@ -1,0 +1,336 @@
+// GUI smoke test for the compact Activity view (stubbed Tauri backend).
+// Serves the production dist/ build via vite preview and drives it with
+// Playwright. Run from the repo root: node /tmp/tj-shot/activity-smoke.js
+const { chromium } = require("/home/hatch/workspace/tech-journal/node_modules/playwright-core");
+const { spawn } = require("child_process");
+const fs = require("fs");
+
+const PORT = 4173;
+const SHOTS = "/home/hatch/workspace/tech-journal/docs/screenshots-activity-compact";
+fs.mkdirSync(SHOTS, { recursive: true });
+
+let passed = 0;
+let failed = 0;
+const failures = [];
+function check(name, ok, extra = "") {
+  if (ok) {
+    passed++;
+    console.log(`  PASS ${name}`);
+  } else {
+    failed++;
+    failures.push(name);
+    console.log(`  FAIL ${name}${extra ? " — " + extra : ""}`);
+  }
+}
+
+function isoMinutesAgo(min) {
+  return new Date(Date.now() - min * 60_000).toISOString();
+}
+function isoDaysAgo(days, minOffset = 0) {
+  return new Date(Date.now() - days * 86_400_000 - minOffset * 60_000).toISOString();
+}
+
+const LONG_CMD =
+  "cargo test --manifest-path src-tauri/Cargo.toml --test command_activity -- --nocapture --test-threads=1 extra-arg-to-make-this-command-very-long-for-truncation-testing";
+
+async function main() {
+  const preview = spawn("npx", ["vite", "preview", "--port", String(PORT), "--strictPort"], {
+    cwd: "/home/hatch/workspace/tech-journal",
+    stdio: "ignore",
+  });
+  try {
+    const browser = await chromium.launch({
+      executablePath:
+        "/home/hatch/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome",
+      headless: true,
+    });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    page.on("pageerror", (e) => console.log("  [pageerror]", String(e).slice(0, 200)));
+    page.on("dialog", (d) => d.accept());
+
+    const SEED = [
+      { id: "cmd-1", text: "git status", at: isoMinutesAgo(5) },
+      { id: "cmd-2", text: "cargo test", at: isoMinutesAgo(12), shell: "bash", shell_version: "5.2.21", status: "failed", exit_code: 1, duration_ms: null },
+      { id: "cmd-3", text: "npm run build", at: isoMinutesAgo(30), cwd: "/Users/chashu/tech-journal" },
+      { id: "cmd-4", text: "Get-ChildItem", at: isoMinutesAgo(45), shell: "powershell", shell_version: "7.4", cwd: "C:\\Users\\chashu" },
+      { id: "cmd-5", text: LONG_CMD, at: isoMinutesAgo(70) },
+      { id: "cmd-6", text: "git log --oneline -5", at: isoDaysAgo(1, 10) },
+      { id: "cmd-7", text: "ls -la /private/tmp", at: isoDaysAgo(1, 40), cwd: "/Users/chashu/secret-project" },
+      { id: "cmd-8", text: "cargo fmt --check", at: isoDaysAgo(1, 90), status: "failed", exit_code: 2 },
+      { id: "cmd-9", text: "echo hello", at: isoDaysAgo(1, 130), shell: "bash", duration_ms: null },
+      { id: "cmd-10", text: "git pull", at: isoDaysAgo(3, 5) },
+      { id: "cmd-11", text: "vim notes.txt", at: isoDaysAgo(3, 50), cwd: "/Users/chashu/secret-project" },
+      { id: "cmd-12", text: "python3 -m pytest", at: isoDaysAgo(3, 200), status: "unknown", exit_code: null },
+    ];
+    await page.addInitScript((seed) => {
+      const C = seed.map((s) => ({
+        id: s.id,
+        device_id: "dev-mac",
+        device_identifier: "test-mac",
+        command_text: s.text,
+        occurred_at: s.at,
+        duration_ms: "duration_ms" in s ? s.duration_ms : 120,
+        working_directory: s.cwd ?? "/Users/chashu/projects",
+        shell: s.shell ?? "zsh",
+        shell_version: s.shell_version ?? "5.9",
+        exit_code: "exit_code" in s ? s.exit_code : 0,
+        status: s.status ?? "success",
+        terminal_session_id: "sess-1",
+        source: "zsh-hook/1",
+        created_at: s.at,
+      }));
+      window.__tj = {
+        commands: C,
+        settings: {
+          enabled: true, paused: false,
+          exclude_commands: ["SECRET"],
+          exclude_directories: ["/private"],
+        },
+        queued: 2,
+        integrations: [
+          { shell: "zsh", label: "Zsh (macOS)", installed: true, installed_version: "1", bundled_version: "1", script_path: "/Users/chashu/Library/Application Support/TechJournal/config/shell/zsh-integration.zsh", rc_paths: ["/Users/chashu/.zshrc"], supported: true, support_note: null },
+          { shell: "bash", label: "Bash (macOS)", installed: false, installed_version: null, bundled_version: "1", script_path: "/Users/chashu/Library/Application Support/TechJournal/config/shell/bash-integration.bash", rc_paths: ["/Users/chashu/.bash_profile"], supported: true, support_note: null },
+          { shell: "powershell", label: "PowerShell (Windows)", installed: false, installed_version: null, bundled_version: "1", script_path: "/Users/chashu/Library/Application Support/TechJournal/config/shell/powershell-integration.ps1", rc_paths: ["/Users/chashu/Documents/PowerShell/Microsoft.PowerShell_profile.ps1"], supported: false, support_note: "PowerShell integration can only be installed on Windows" },
+          { shell: "cmd", label: "Command Prompt (Windows)", installed: false, installed_version: null, bundled_version: "1", script_path: "", rc_paths: [], supported: false, support_note: "Command Prompt has no shell-hook mechanism; use PowerShell instead" },
+        ],
+      };
+      const tj = window.__tj;
+      function filterCommands(filters) {
+        let rows = tj.commands.slice().sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1));
+        if (filters.device_id) rows = rows.filter((c) => c.device_id === filters.device_id);
+        if (filters.shell) rows = rows.filter((c) => c.shell === filters.shell);
+        if (filters.status) rows = rows.filter((c) => c.status === filters.status);
+        if (filters.query) {
+          const q = filters.query.toLowerCase();
+          rows = rows.filter(
+            (c) => c.command_text.toLowerCase().includes(q) ||
+              (c.working_directory || "").toLowerCase().includes(q),
+          );
+        }
+        const offset = filters.offset || 0;
+        const limit = filters.limit || 500;
+        return rows.slice(offset, offset + limit);
+      }
+      window.__TAURI_INTERNALS__ = {
+        invoke: async (cmd, args = {}) => {
+          switch (cmd) {
+            case "app_info": return { name: "TechJournal", version: "0.1.0", data_dir: "/Users/chashu/Library/Application Support/TechJournal", database_path: "/Users/chashu/Library/Application Support/TechJournal/database/techjournal.db", platform: "macos" };
+            case "list_devices": return [{ id: "dev-mac", nickname: "MacBook Pro", platform: "macos", os_version: null, hardware_info: null, device_identifier: "test-mac", first_observed_at: null, last_observed_at: null, status: "active" }];
+            case "list_experiment_sessions": return [];
+            case "list_tags": return [];
+            case "device_entry_counts": return [];
+            case "session_entry_counts": return [];
+            case "get_collection_settings": return { ...tj.settings };
+            case "set_collection_enabled": tj.settings.enabled = args.enabled; return { ...tj.settings };
+            case "set_collection_paused": tj.settings.paused = args.paused; return { ...tj.settings };
+            case "set_collection_exclusions":
+              tj.settings.exclude_commands = args.excludeCommands;
+              tj.settings.exclude_directories = args.excludeDirectories;
+              return { ...tj.settings };
+            case "queued_command_count": return tj.queued;
+            case "drain_command_queue":
+              tj.queued = 0;
+              return { ingested: 0, duplicates: 0, invalid: 0, dropped_overflow: 0, remaining: 0 };
+            case "list_command_activity": return filterCommands(args.filters || {});
+            case "get_command_activity":
+              return tj.commands.find((c) => c.id === args.id) || null;
+            case "delete_command_activity":
+              tj.commands = tj.commands.filter((c) => c.id !== args.id);
+              return true;
+            case "delete_command_activity_bulk": {
+              const before = tj.commands.length;
+              const ids = new Set(args.ids);
+              tj.commands = tj.commands.filter((c) => !ids.has(c.id));
+              return before - tj.commands.length;
+            }
+            case "clear_command_activity": { const n = tj.commands.length; tj.commands = []; return n; }
+            case "list_journal_entries_filtered": return [];
+            case "list_shell_integrations": return tj.integrations;
+            case "install_shell_integration": return tj.integrations.find((i) => i.shell === args.shell);
+            case "uninstall_shell_integration": return tj.integrations.find((i) => i.shell === args.shell);
+            default: throw new Error("unstubbed command: " + cmd);
+          }
+        },
+      };
+    }, SEED);
+
+    // Wait for vite preview to answer.
+    for (let i = 0; i < 30; i++) {
+      try {
+        await page.goto(`http://localhost:${PORT}/`, { waitUntil: "domcontentloaded", timeout: 2000 });
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 10000 });
+
+    const rowCount = await page.locator(".command-row").count();
+    check("activity shows 12 commands", rowCount === 12, `got ${rowCount}`);
+
+    const headings = await page.locator(".activity-group > h3").allTextContents();
+    check("group headings Today/Yesterday/date", headings.includes("Today") && headings.includes("Yesterday") && headings.some((h) => /\w+ \d+, \d{4}/.test(h)), headings.join("|"));
+
+    const rowH = await page.locator(".command-row").first().boundingBox().then((b) => b.height);
+    check("rows are compact (<= 40px)", rowH <= 40, `height ${rowH}`);
+
+    const visibleRows = await page.evaluate(() => {
+      const rows = [...document.querySelectorAll(".command-row")];
+      return rows.filter((r) => {
+        const b = r.getBoundingClientRect();
+        return b.top >= 0 && b.bottom <= window.innerHeight;
+      }).length;
+    });
+    check("many rows fit on screen (>= 10 visible)", visibleRows >= 10, `${visibleRows} visible`);
+
+    const trunc = await page.evaluate(() => {
+      const rows = [...document.querySelectorAll(".command-row")];
+      const longRow = rows.find((r) => r.textContent.includes("nocapture"));
+      if (!longRow) return { found: false };
+      const text = longRow.querySelector(".command-text");
+      const list = longRow.closest(".command-list");
+      return {
+        found: true,
+        ellipsis: getComputedStyle(text).textOverflow === "ellipsis",
+        truncated: text.scrollWidth > text.clientWidth,
+        withinList: text.getBoundingClientRect().right <= list.getBoundingClientRect().right + 1,
+        noPageHScroll: document.documentElement.scrollWidth <= window.innerWidth,
+      };
+    });
+    check("long command truncates without breaking layout", trunc.found && trunc.ellipsis && trunc.truncated && trunc.withinList && trunc.noPageHScroll, JSON.stringify(trunc));
+
+    const failedStatus = await page.locator(".command-row", { hasText: "cargo test" }).locator(".command-status").first().textContent();
+    check("failed row shows exit code", failedStatus.trim() === "✕ 1", JSON.stringify(failedStatus));
+    await page.screenshot({ path: `${SHOTS}/activity-list.png` });
+
+    // --- selection: single, shift-range, select all, clear
+    const boxes = page.locator(".row-checkbox");
+    await boxes.nth(0).click();
+    let toolbar = await page.locator(".toolbar-count").textContent();
+    check("single select shows count", /1 of 12 selected/.test(toolbar), toolbar);
+    await boxes.nth(2).click({ modifiers: ["Shift"] });
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("shift-click selects range of 3", /3 of 12 selected/.test(toolbar), toolbar);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Select all" }).click();
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("select all selects all loaded rows", /12 of 12 selected/.test(toolbar), toolbar);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("clear selection works", /12 commands/.test(toolbar), toolbar);
+
+    // --- selection is preserved across detail open/close
+    await boxes.nth(1).click();
+    await page.locator(".command-main", { hasText: "cargo test" }).first().click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    check("detail shows command text", (await page.locator(".command-text-block").textContent()).includes("cargo test"));
+    check("detail shows exit code 1", (await page.locator(".meta-table").textContent()).includes("exit code 1"));
+    check("detail shows bash version", (await page.locator(".meta-table").textContent()).includes("bash 5.2.21"));
+    check("detail shows duration not measured", (await page.locator(".meta-table").textContent()).includes("Not measured"));
+    await page.screenshot({ path: `${SHOTS}/activity-detail.png` });
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("selection survives detail open/close", /1 of 12 selected/.test(toolbar), toolbar);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+
+    // --- filters scope selection: shell filter narrows, select-all only takes visible
+    await page.locator('select[aria-label="Filter by shell"]').selectOption("bash");
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    let n = await page.locator(".command-row").count();
+    check("shell filter narrows to bash rows", n === 2, `got ${n}`);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Select all" }).click();
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("select all under filter selects only visible", /2 of 2 selected/.test(toolbar), toolbar);
+    await page.locator('select[aria-label="Filter by shell"]').selectOption("powershell");
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("selection pruned when filter hides selected rows", /1 command/.test(toolbar), toolbar);
+    await page.locator('select[aria-label="Filter by shell"]').selectOption("");
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+
+    // --- search + selection
+    await page.locator('input[aria-label="Search commands"]').fill("git");
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    n = await page.locator(".command-row").count();
+    check("search narrows to git commands", n === 3, `got ${n}`);
+    await page.locator('input[aria-label="Search commands"]').fill("");
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+
+    // --- bulk delete (confirm accepted by the dialog handler)
+    await boxes.nth(0).click();
+    await boxes.nth(1).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Delete selected" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    n = await page.locator(".command-row").count();
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("bulk delete removes only selected", n === 10 && /10 commands/.test(toolbar), `rows ${n}, toolbar ${toolbar}`);
+
+    // --- exclusion from detail: command pattern
+    await page.locator(".command-main", { hasText: "npm run build" }).first().click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "Block commands like this" }).click();
+    const draftVal = await page.locator("#exclusion-draft").inputValue();
+    check("exclusion editor prefilled with command", draftVal === "npm run build", JSON.stringify(draftVal));
+    const preview = await page.locator(".exclusion-editor .field-hint").first().textContent();
+    check("exclusion preview shows match count", /Would match 1 of 10 commands/.test(preview), preview);
+    await page.getByRole("button", { name: "Add to blocklist" }).click();
+    const note = await page.locator(".detail .status-line").last().textContent();
+    check("exclusion save confirms, future-only", /Added to the blocklist/.test(note) && /already captured are unchanged/.test(note), note);
+
+    // --- exclusion from detail: directory (broad warning)
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await page.locator(".command-main", { hasText: "ls -la /private/tmp" }).first().click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "Block this directory" }).click();
+    const dirDraft = await page.locator("#exclusion-draft").inputValue();
+    check("directory editor prefilled with cwd", dirDraft === "/Users/chashu/secret-project", JSON.stringify(dirDraft));
+    const dirPreview = await page.locator(".exclusion-editor .field-hint").first().textContent();
+    check("directory preview counts prefix matches", /Would match 2 of 10 commands/.test(dirPreview), dirPreview);
+    await page.getByRole("button", { name: "Add to blocklist" }).click();
+    const dirNote = await page.locator(".detail .status-line").last().textContent();
+    check("directory exclusion confirms", /Added to the blocklist/.test(dirNote), dirNote);
+
+    // --- settings shows both new rules, removable
+    await page.locator(".nav-item", { hasText: "Settings" }).click();
+    await page.locator(".settings-section h3", { hasText: "Exclusions" }).waitFor({ timeout: 5000 });
+    const settingsText = await page.locator("main").textContent();
+    check("settings lists new command exclusion", settingsText.includes("npm run build"));
+    check("settings lists new directory exclusion", settingsText.includes("/Users/chashu/secret-project"));
+    check("settings explains future-only", /future collection only/.test(settingsText));
+    await page.screenshot({ path: `${SHOTS}/settings.png` });
+
+    // --- collecting dot + disable still work
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    check("collecting dot shown while enabled", await page.locator(".collecting-dot").count() === 1);
+    await page.locator(".nav-item", { hasText: "Settings" }).click();
+    await page.getByRole("button", { name: "Disable collection" }).click();
+    const stateLabel = await page.locator(".settings-section h3").first().textContent();
+    check("disable flips state label to Off", /Off/.test(stateLabel), stateLabel);
+
+    // --- clear all (last, destructive to the stub)
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "Clear all" }).click();
+    await page.locator(".empty-state").waitFor({ timeout: 5000 });
+    check("clear all shows empty state", await page.locator(".empty-state").count() === 1);
+
+    await browser.close();
+  } finally {
+    preview.kill();
+  }
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  if (failed > 0) {
+    console.log("failures:", failures.join(", "));
+    process.exit(1);
+  }
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

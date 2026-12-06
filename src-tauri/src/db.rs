@@ -2263,6 +2263,22 @@ impl Db {
         Ok(rows > 0)
     }
 
+    /// Delete several captured commands in one transaction. Returns
+    /// how many rows were removed; unknown ids are ignored. An empty
+    /// list deletes nothing. Only command_activity rows are touched —
+    /// journal entries, sessions, and everything else are unaffected.
+    pub fn delete_command_activity_bulk(&self, ids: &[String]) -> Result<i64> {
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction()?;
+        let mut removed: i64 = 0;
+        for id in ids {
+            removed +=
+                tx.execute("DELETE FROM command_activity WHERE id = ?1", params![id])? as i64;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Delete all captured commands. Returns how many rows were
     /// removed. The queue file is untouched — lines still queued are
     /// ingested by the next drain.

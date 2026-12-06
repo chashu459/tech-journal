@@ -101,6 +101,24 @@ the database are plaintext files in your application-data directory,
 protected only by your disk encryption and OS account, like the rest
 of TechJournal's data.
 
+## Managing exclusions from a command
+
+From any command's detail view (Activity → click a command):
+
+- **Block commands like this** — opens an editor prefilled with the
+  command's text. You can trim it before saving, and the view shows
+  how many of the loaded commands the pattern would match, using the
+  same substring matching the hooks use. A warning appears when the
+  pattern is broad.
+- **Block this directory** — same, prefilled with the command's
+  working directory (prefix match), with a warning for shallow
+  directories that would exclude a lot.
+
+Rules apply to future collection only — they never delete commands
+already captured. Review or remove them in Settings → Exclusions.
+There is no allowlist; see `docs/DECISIONS.md` for the design
+considered and why it was not built.
+
 ## Installing and removing integrations
 
 From **Settings → Shell integrations**, per shell:

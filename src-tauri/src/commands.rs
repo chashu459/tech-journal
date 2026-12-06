@@ -457,6 +457,14 @@ pub fn delete_command_activity(db: State<'_, Db>, id: String) -> Result<bool, St
     db.delete_command_activity(&id).map_err(|e| e.to_string())
 }
 
+/// Delete several captured commands at once (multi-select delete).
+/// Returns how many rows were removed.
+#[tauri::command]
+pub fn delete_command_activity_bulk(db: State<'_, Db>, ids: Vec<String>) -> Result<i64, String> {
+    db.delete_command_activity_bulk(&ids)
+        .map_err(|e| e.to_string())
+}
+
 /// Delete all captured commands. The queue file is untouched — lines
 /// still queued are ingested by the next drain.
 #[tauri::command]

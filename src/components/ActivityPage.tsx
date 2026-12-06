@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
-import { formatDateTime } from "../lib/dates";
+import { formatDate, formatTime, localDayKey } from "../lib/dates";
 import {
-  commandStatusLabel,
   type CommandActivity,
   type CommandFilters,
   type Device,
@@ -22,26 +21,30 @@ interface ActivityPageProps {
   onChanged: () => void;
 }
 
-function deviceLabel(c: CommandActivity, devicesById: Map<string, Device>): string {
-  if (c.device_id) {
-    const d = devicesById.get(c.device_id);
-    if (d) return d.nickname;
-  }
-  return c.device_identifier ?? "Unknown device";
+interface CommandGroup {
+  key: string;
+  label: string;
+  rows: { command: CommandActivity; index: number }[];
 }
 
-function statusChip(status: string): string {
-  if (status === "success") return "chip chip-accent";
-  if (status === "failed") return "chip chip-failed";
-  return "chip";
+/** Heading for a local-day group: Today / Yesterday / the date itself. */
+function groupLabel(dayKey: string, first: CommandActivity): string {
+  const today = localDayKey(new Date().toISOString());
+  const yesterdayDate = new Date();
+  yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+  const yesterday = localDayKey(yesterdayDate.toISOString());
+  if (dayKey === today) return "Today";
+  if (dayKey === yesterday) return "Yesterday";
+  return formatDate(first.occurred_at);
 }
 
 /**
- * Chronological list of captured terminal commands, newest first.
- * Filters are device / shell / status / substring search. Rows open
- * the detail view; delete is per-command, and Clear all removes
- * every captured command (the queue file is untouched — lines still
- * queued are ingested by the next drain).
+ * Compact command history: one row per command (checkbox, command text,
+ * time, exit status), grouped by local day, newest first. Multi-select
+ * prepares the future command-to-entry/session association workflow;
+ * the action bar only offers Clear and Delete selected for now.
+ * Selection is always a subset of the loaded visible rows — changing
+ * the filters prunes it, and Select all covers loaded rows only.
  */
 export default function ActivityPage({
   devices,
@@ -55,6 +58,8 @@ export default function ActivityPage({
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
+  const lastIndexRef = useRef<number | null>(null);
   const [queued, setQueued] = useState(0);
   const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
   const [busy, setBusy] = useState(false);
@@ -70,6 +75,15 @@ export default function ActivityPage({
         setRows((prev) => (append ? [...prev, ...list] : list));
         setHasMore(list.length === PAGE_SIZE);
         setQueued(pending);
+        if (!append) {
+          // A fresh load (new filters, drain, delete) can only select
+          // what is visible now — drop ids that are no longer loaded.
+          setSelectedIds((prev) => {
+            const visible = new Set(list.map((c) => c.id));
+            const next = new Set([...prev].filter((id) => visible.has(id)));
+            return next.size === prev.size ? prev : next;
+          });
+        }
       } catch (e) {
         setError(String(e));
       } finally {
@@ -84,6 +98,21 @@ export default function ActivityPage({
     setRows([]);
     load(0, false);
   }, [load, refreshToken]);
+
+  const groups = useMemo<CommandGroup[]>(() => {
+    const byDay = new Map<string, CommandGroup>();
+    rows.forEach((command, index) => {
+      const key = localDayKey(command.occurred_at);
+      const group = byDay.get(key) ?? {
+        key,
+        label: groupLabel(key, command),
+        rows: [],
+      };
+      group.rows.push({ command, index });
+      byDay.set(key, group);
+    });
+    return [...byDay.values()];
+  }, [rows]);
 
   async function refresh() {
     setBusy(true);
@@ -112,6 +141,72 @@ export default function ActivityPage({
     setError(null);
     try {
       await api.clearCommandActivity();
+      setSelectedIds(new Set());
+      lastIndexRef.current = null;
+      await load(0, false);
+      onChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Checkbox click: plain toggle, or a contiguous range with Shift.
+   * Event state (shiftKey, last index) is read synchronously in the
+   * handler, not inside the state updater, which may run later. */
+  function toggleSelect(index: number, e: React.MouseEvent) {
+    const id = rows[index]?.id;
+    if (!id) return;
+    const shift = e.shiftKey;
+    const last = lastIndexRef.current;
+    lastIndexRef.current = index;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shift && last !== null) {
+        const [a, b] = [last, index].sort((x, y) => x - y);
+        const turningOn = !prev.has(id);
+        for (let i = a; i <= b; i++) {
+          const rowId = rows[i]?.id;
+          if (!rowId) continue;
+          if (turningOn) next.add(rowId);
+          else next.delete(rowId);
+        }
+      } else if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  function selectAll() {
+    setSelectedIds(new Set(rows.map((c) => c.id)));
+    lastIndexRef.current = null;
+  }
+
+  function clearSelection() {
+    setSelectedIds(new Set());
+    lastIndexRef.current = null;
+  }
+
+  async function deleteSelected() {
+    const ids = [...selectedIds];
+    if (ids.length === 0) return;
+    if (
+      !window.confirm(
+        `Delete ${ids.length} selected ${ids.length === 1 ? "command" : "commands"}? This cannot be undone. It does not affect journal entries, experiment sessions, or other records.`,
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteCommandActivityBulk(ids);
+      setSelectedIds(new Set());
+      lastIndexRef.current = null;
       await load(0, false);
       onChanged();
     } catch (e) {
@@ -126,23 +221,25 @@ export default function ActivityPage({
       <CommandDetail
         commandId={selectedId}
         devicesById={devicesById}
+        visibleCommands={rows}
         onBack={() => setSelectedId(null)}
         onDeleted={() => {
           setSelectedId(null);
           load(0, false);
           onChanged();
         }}
+        onSettingsChanged={onChanged}
       />
     );
   }
 
+  const selectedCount = selectedIds.size;
+  const allSelected = rows.length > 0 && selectedCount === rows.length;
+
   return (
     <div>
       <div className="page-header">
-        <div>
-          <h2>Activity</h2>
-          <p>Commands captured from your interactive terminal sessions.</p>
-        </div>
+        <h2>Activity</h2>
         <div className="btn-row">
           <button type="button" className="btn" onClick={refresh} disabled={busy}>
             Refresh
@@ -240,27 +337,105 @@ export default function ActivityPage({
         />
       ) : (
         <>
-          <ul className="command-list">
-            {rows.map((c) => (
-              <li key={c.id} className="command-row">
-                <button type="button" className="command-main" onClick={() => setSelectedId(c.id)}>
-                  <span className="command-text">{c.command_text}</span>
-                  <span className="meta-row">
-                    <span className={statusChip(c.status)}>{commandStatusLabel(c.status)}</span>
-                    <span>{formatDateTime(c.occurred_at)}</span>
-                    <span className="dot-sep">{deviceLabel(c, devicesById)}</span>
-                    <span className="dot-sep">{c.shell}</span>
-                    {c.working_directory && (
-                      <span className="dot-sep command-cwd">{c.working_directory}</span>
-                    )}
-                    {c.exit_code !== null && (
-                      <span className="dot-sep">exit {c.exit_code}</span>
-                    )}
-                  </span>
+          <div className="list-toolbar">
+            <button
+              type="button"
+              className="btn btn-small"
+              onClick={allSelected ? clearSelection : selectAll}
+              disabled={busy}
+            >
+              {allSelected ? "Deselect all" : "Select all"}
+            </button>
+            <span className="toolbar-count">
+              {selectedCount > 0
+                ? `${selectedCount} of ${rows.length} selected`
+                : `${rows.length} ${rows.length === 1 ? "command" : "commands"}`}
+            </span>
+            {selectedCount > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={clearSelection}
+                >
+                  Clear
                 </button>
-              </li>
-            ))}
-          </ul>
+                <button
+                  type="button"
+                  className="btn btn-small btn-danger"
+                  onClick={deleteSelected}
+                  disabled={busy}
+                >
+                  Delete selected
+                </button>
+                {hasMore && (
+                  <span className="field-hint">
+                    Only loaded commands are selected — Show more loads the rest.
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          {groups.map((group) => (
+            <div key={group.key} className="activity-group">
+              <h3>{group.label}</h3>
+              <ul className="command-list">
+                {group.rows.map(({ command: c, index }) => {
+                  const selected = selectedIds.has(c.id);
+                  const statusText =
+                    c.status === "failed"
+                      ? `✕${c.exit_code !== null ? ` ${c.exit_code}` : ""}`
+                      : c.status === "success"
+                        ? "✓"
+                        : "?";
+                  return (
+                    <li
+                      key={c.id}
+                      className={`command-row${selected ? " is-selected" : ""}`}
+                    >
+                      <button
+                        type="button"
+                        className="row-checkbox"
+                        role="checkbox"
+                        aria-checked={selected}
+                        aria-label={`Select command: ${c.command_text}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelect(index, e);
+                        }}
+                      >
+                        <span aria-hidden="true">{selected ? "✓" : ""}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="command-main"
+                        onClick={() => setSelectedId(c.id)}
+                        aria-label={`Show details for: ${c.command_text}`}
+                      >
+                        <span className="command-text">{c.command_text}</span>
+                        <span className="command-time">{formatTime(c.occurred_at)}</span>
+                        <span
+                          className={`command-status${
+                            c.status === "failed" ? " is-failed" : ""
+                          }`}
+                          title={
+                            c.status === "failed"
+                              ? `Failed${c.exit_code !== null ? ` (exit code ${c.exit_code})` : ""}`
+                              : c.status === "success"
+                                ? "Succeeded"
+                                : "Outcome unknown"
+                          }
+                        >
+                          {statusText}
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
           {hasMore && (
             <div className="page-footer">
               <button

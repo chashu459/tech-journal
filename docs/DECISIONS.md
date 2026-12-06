@@ -819,3 +819,83 @@ not a hierarchy.
   verification steps are in `docs/COMMAND_CAPTURE.md`. It must not
   be called supported until that pass is done on Windows.
 - **CMD:** unsupported by design (see above).
+
+## Decisions made in the Activity View Simplification milestone
+
+### Compact history, not a dashboard
+
+The Activity tab is a lightweight history for retrospectively picking
+commands to associate with entries or sessions later — not a
+monitoring dashboard. Each command is one 32px row: checkbox,
+monospace command text (truncated with ellipsis, taking the width),
+right-aligned short time, small exit status (`✕ 1` in red for
+failures, muted `✓` / `?` otherwise). No per-row device or shell
+labels, no cards, no per-row metadata. The full metadata still lives
+in the detail view. Group headings are Today / Yesterday / the date,
+reusing `localDayKey`; the journal's "Earlier This Week" grouping was
+not reused because a command from three days ago is more usefully
+labelled with its date than with a relative bucket.
+
+### Selection is always a subset of the visible rows
+
+Multi-select exists to prepare the future association workflow. The
+rules that keep it predictable:
+
+- Select All covers the loaded, filtered rows only — never rows
+  hidden by a filter, and never rows not yet loaded via Show more
+  (the toolbar says so when more rows exist).
+- Changing the filters prunes the selection to ids still loaded.
+- Shift-click selects a contiguous range in list order, taking the
+  clicked row's new state (selecting selects the range, deselecting
+  deselects it).
+- Selection survives opening and closing a command's detail view,
+  because the detail replaces the list inside the same mounted
+  ActivityPage.
+
+The action bar only offers Clear and Delete selected. Bulk delete is
+one backend call (`delete_command_activity_bulk`, single
+transaction, returns the count) behind a confirm naming the count;
+it touches `command_activity` only, verified by a test that creates
+a journal entry first and asserts it survives.
+
+### Exclusions can be added from a command's detail view
+
+The detail view offers "Block commands like this" and "Block this
+directory", reusing the existing `set_collection_exclusions`
+settings path — no second filtering system. The editor shows the
+exact pattern/directory to be added, editable before saving, and a
+live preview of how many of the currently loaded commands it would
+match, computed with the hooks' own semantics (substring on the
+command, prefix on the directory). A warning appears when the
+pattern would match 5 or more loaded commands, or when the directory
+is only one or two segments deep. Saving confirms with the
+future-only wording; Settings already lists and removes rules, and
+now states that rules affect future collection only. No bulk-block
+action was added to the multi-select bar: blocking N commands at
+once is exactly the overly-broad-rules failure mode, so it stays a
+per-command, reviewed action.
+
+### Allowlist: considered, not implemented
+
+There is no allowlist, and one was deliberately not added in this
+milestone. An allowlist is not the inverse of the blocklist: the
+blocklist says "never collect X", while an allowlist would say
+"collect ONLY X" — a mode change, not a list. The minimal design,
+if a concrete need appears:
+
+- Two new settings arrays, `allow_commands` / `allow_directories`,
+  in the same `app_settings` store (no migration — key/value).
+- Hook precedence: blocklist wins over allowlist; when the allowlist
+  is non-empty, a command is collected only if it matches at least
+  one allow pattern; when it is empty, behaviour is today's
+  collect-everything-except-blocked.
+- Same substring/prefix semantics, same state-file delivery to the
+  hooks, same pills UI in Settings, with a prominent warning that a
+  non-empty allowlist restricts collection to matches only.
+- The failure mode to guard is silent non-collection: a typo'd or
+  too-narrow allowlist collects nothing and looks like a broken
+  hook, so the UI would need to show the effective state plainly.
+
+No use case for it has been named yet — directory exclusions already
+cover "don't collect in this project" — so it stays a design note
+until one is.

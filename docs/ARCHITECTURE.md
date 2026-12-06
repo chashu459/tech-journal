@@ -69,6 +69,16 @@ refresh. A failed drain is silent there — the Activity view's Refresh
 button surfaces errors, and the queue file keeps the lines for the
 next attempt.
 
+The Activity view is a compact one-row-per-command history
+(`ActivityPage.tsx` + `CommandDetail.tsx`): checkbox multi-select
+with Shift-click ranges, Select All over loaded visible rows only,
+and bulk delete via `delete_command_activity_bulk` (one transaction,
+returns the count). Exclusions can be added from a command's detail
+view through the existing `set_collection_exclusions` path, with a
+live match preview over the loaded rows; see `docs/DECISIONS.md`.
+The GUI smoke test lives at `scripts/activity-smoke.js` (stubbed
+Tauri backend, Playwright, serves the production build).
+
 Rules:
 
 - The frontend never touches SQLite and never calls `invoke()` outside

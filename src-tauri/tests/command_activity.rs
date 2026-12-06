@@ -7,7 +7,7 @@ mod common;
 use common::open_test_db;
 use std::io::Write;
 use tech_journal::db::{validate_queued_command, Db, DbError, CURRENT_SCHEMA_VERSION};
-use tech_journal::models::{CommandFilters, NewDevice, QueuedCommand};
+use tech_journal::models::{CommandFilters, NewDevice, NewJournalEntry, QueuedCommand};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_journal_editor_fields.sql");
@@ -506,6 +506,55 @@ fn get_delete_and_clear_commands() {
         0
     );
     assert_eq!(db.clear_command_activity().unwrap(), 0);
+}
+
+#[test]
+fn bulk_delete_removes_only_the_given_commands() {
+    let (_dir, db) = open_test_db();
+    seed_commands(&db);
+    // A journal entry that must survive the bulk delete untouched.
+    let kept = db
+        .create_journal_entry(&NewJournalEntry {
+            device_id: None,
+            title: "Keep me".to_string(),
+            entry_type: "general_note".to_string(),
+            description: None,
+            reason: None,
+            procedure: None,
+            outcome: None,
+            recovery_instructions: None,
+            commands: None,
+            file_paths: None,
+            session_id: None,
+            source: None,
+            status: None,
+            occurred_at: None,
+        })
+        .unwrap();
+    // seed_commands inserts uuid(1), uuid(2), uuid(3).
+    assert_eq!(
+        db.delete_command_activity_bulk(&[uuid(1), uuid(3), uuid(9)])
+            .unwrap(),
+        2,
+        "unknown ids are ignored, not errors"
+    );
+    let remaining = db
+        .list_command_activity(&CommandFilters::default())
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, uuid(2));
+    assert!(
+        db.get_journal_entry(&kept.id).unwrap().is_some(),
+        "bulk delete must not touch journal entries"
+    );
+    // Empty list is a no-op.
+    assert_eq!(db.delete_command_activity_bulk(&[]).unwrap(), 0);
+    assert_eq!(
+        db.list_command_activity(&CommandFilters::default())
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
