@@ -36,7 +36,7 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
@@ -44,6 +44,7 @@ const MIGRATION_0002: &str = include_str!("../migrations/0002_journal_editor_fie
 const MIGRATION_0003: &str = include_str!("../migrations/0003_recovery_instructions.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_session_outcome.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_command_activity.sql");
+const MIGRATION_0006: &str = include_str!("../migrations/0006_command_important.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -430,12 +431,14 @@ const SETTING_COLLECTION_ENABLED: &str = "collection.enabled";
 const SETTING_COLLECTION_PAUSED: &str = "collection.paused";
 const SETTING_EXCLUDE_COMMANDS: &str = "collection.exclude_commands";
 const SETTING_EXCLUDE_DIRECTORIES: &str = "collection.exclude_directories";
+const SETTING_IMPORTANT_COMMANDS: &str = "collection.important_commands";
+const SETTING_IMPORTANT_DIRECTORIES: &str = "collection.important_directories";
 
 /// SELECT list for command activity. Every query that maps through
 /// [`row_command_activity`] MUST use this exact list, in this order.
 const COMMAND_ACTIVITY_COLUMNS: &str = "id, device_id, device_identifier, command_text, \
     occurred_at, duration_ms, working_directory, shell, shell_version, exit_code, status, \
-    terminal_session_id, source, created_at, updated_at";
+    terminal_session_id, source, important, created_at, updated_at";
 
 fn row_command_activity(row: &Row) -> rusqlite::Result<CommandActivity> {
     Ok(CommandActivity {
@@ -452,8 +455,9 @@ fn row_command_activity(row: &Row) -> rusqlite::Result<CommandActivity> {
         status: row.get(10)?,
         terminal_session_id: row.get(11)?,
         source: row.get(12)?,
-        created_at: row.get(13)?,
-        updated_at: row.get(14)?,
+        important: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
@@ -602,6 +606,16 @@ fn store_collection_settings(conn: &Connection, settings: &CollectionSettings) -
         SETTING_EXCLUDE_DIRECTORIES,
         &serde_json::to_string(&settings.exclude_directories)?,
     )?;
+    set_setting(
+        conn,
+        SETTING_IMPORTANT_COMMANDS,
+        &serde_json::to_string(&settings.important_commands)?,
+    )?;
+    set_setting(
+        conn,
+        SETTING_IMPORTANT_DIRECTORIES,
+        &serde_json::to_string(&settings.important_directories)?,
+    )?;
     Ok(())
 }
 
@@ -614,6 +628,35 @@ enum IngestOutcome {
     Duplicate,
 }
 
+/// Whether a queued command is important under the lists in force:
+/// its text contains any important-commands pattern, or its working
+/// directory starts with any important-directories prefix. Same
+/// substring/prefix semantics as the exclusion checks in the hooks.
+/// Pure, so it is easy to test and to reuse. Evaluated once, at
+/// ingestion — changing the lists later never changes stars on
+/// commands already stored.
+pub fn command_matches_important(
+    q: &QueuedCommand,
+    important_commands: &[String],
+    important_directories: &[String],
+) -> bool {
+    if important_commands
+        .iter()
+        .any(|p| q.command_text.contains(p.as_str()))
+    {
+        return true;
+    }
+    if let Some(dir) = &q.working_directory {
+        if important_directories
+            .iter()
+            .any(|p| dir.starts_with(p.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Store one validated queued command. Resolves
 /// `device_identifier` to a device row when one is registered under
 /// that identifier; otherwise the command is stored with a NULL
@@ -621,7 +664,16 @@ enum IngestOutcome {
 /// line already validated — `INSERT OR IGNORE` would otherwise
 /// swallow CHECK failures as well as PK conflicts, so validation
 /// happens in [`validate_queued_command`] first.
-fn ingest_queued_command_conn(conn: &Connection, q: &QueuedCommand) -> Result<IngestOutcome> {
+///
+/// `important_*` are the lists in force for this drain; a command
+/// matching them is starred on insert, and later list changes never
+/// touch it.
+fn ingest_queued_command_conn(
+    conn: &Connection,
+    q: &QueuedCommand,
+    important_commands: &[String],
+    important_directories: &[String],
+) -> Result<IngestOutcome> {
     let device_id: Option<String> = match &q.device_identifier {
         Some(identifier) => conn
             .query_row(
@@ -633,12 +685,13 @@ fn ingest_queued_command_conn(conn: &Connection, q: &QueuedCommand) -> Result<In
         None => None,
     };
     let now = now_utc();
+    let important = command_matches_important(q, important_commands, important_directories);
     let rows = conn.execute(
         "INSERT OR IGNORE INTO command_activity
             (id, device_id, device_identifier, command_text, occurred_at, duration_ms,
              working_directory, shell, shell_version, exit_code, status,
-             terminal_session_id, source, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             terminal_session_id, source, important, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             q.id,
             device_id,
@@ -653,6 +706,7 @@ fn ingest_queued_command_conn(conn: &Connection, q: &QueuedCommand) -> Result<In
             q.status,
             q.terminal_session_id,
             q.source,
+            important,
             now,
             now,
         ],
@@ -717,6 +771,7 @@ impl Db {
             (3, MIGRATION_0003),
             (4, MIGRATION_0004),
             (5, MIGRATION_0005),
+            (6, MIGRATION_0006),
         ];
         for (version, sql) in migrations {
             if applied.contains(version) {
@@ -2023,6 +2078,8 @@ impl Db {
             paused: setting_bool(&conn, SETTING_COLLECTION_PAUSED, false)?,
             exclude_commands: setting_string_list(&conn, SETTING_EXCLUDE_COMMANDS)?,
             exclude_directories: setting_string_list(&conn, SETTING_EXCLUDE_DIRECTORIES)?,
+            important_commands: setting_string_list(&conn, SETTING_IMPORTANT_COMMANDS)?,
+            important_directories: setting_string_list(&conn, SETTING_IMPORTANT_DIRECTORIES)?,
         })
     }
 
@@ -2057,6 +2114,25 @@ impl Db {
         let mut settings = self.get_collection_settings()?;
         settings.exclude_commands = exclude_commands.to_vec();
         settings.exclude_directories = exclude_directories.to_vec();
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        store_collection_settings(&conn, &settings)?;
+        Ok(settings)
+    }
+
+    /// Replace both important lists. Returns the updated settings.
+    /// The lists are evaluated at ingestion only, so this never
+    /// changes stars on commands already stored, and the hooks never
+    /// see them — no state-file rewrite is needed.
+    pub fn set_important_patterns(
+        &self,
+        important_commands: &[String],
+        important_directories: &[String],
+    ) -> Result<CollectionSettings> {
+        validate_exclusion_patterns(important_commands)?;
+        validate_exclusion_patterns(important_directories)?;
+        let mut settings = self.get_collection_settings()?;
+        settings.important_commands = important_commands.to_vec();
+        settings.important_directories = important_directories.to_vec();
         let conn = self.conn.lock().expect("db mutex poisoned");
         store_collection_settings(&conn, &settings)?;
         Ok(settings)
@@ -2119,6 +2195,12 @@ impl Db {
             (&lines[..], 0)
         };
         let (ingested, duplicates, invalid) = self.in_transaction(|tx| {
+            // Read the important lists once for the whole drain, so
+            // every line in this batch is judged against the same
+            // lists, and changing the lists mid-drain cannot split
+            // the batch.
+            let important_commands = setting_string_list(tx, SETTING_IMPORTANT_COMMANDS)?;
+            let important_directories = setting_string_list(tx, SETTING_IMPORTANT_DIRECTORIES)?;
             let mut ingested = 0i64;
             let mut duplicates = 0i64;
             let mut invalid = 0i64;
@@ -2128,7 +2210,12 @@ impl Db {
                     Err(_) => invalid += 1,
                     Ok(q) => match validate_queued_command(&q) {
                         Err(_) => invalid += 1,
-                        Ok(()) => match ingest_queued_command_conn(tx, &q)? {
+                        Ok(()) => match ingest_queued_command_conn(
+                            tx,
+                            &q,
+                            &important_commands,
+                            &important_directories,
+                        )? {
                             IngestOutcome::Inserted => ingested += 1,
                             IngestOutcome::Duplicate => duplicates += 1,
                         },
@@ -2185,6 +2272,9 @@ impl Db {
                 conditions.push("status = ?".to_string());
                 values.push(status.clone());
             }
+        }
+        if filters.important_only == Some(true) {
+            conditions.push("important = 1".to_string());
         }
         if let Some(session) = &filters.terminal_session_id {
             if !session.is_empty() {
@@ -2260,6 +2350,19 @@ impl Db {
     pub fn delete_command_activity(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let rows = conn.execute("DELETE FROM command_activity WHERE id = ?1", params![id])?;
+        Ok(rows > 0)
+    }
+
+    /// Star or unstar one captured command by hand. Returns false
+    /// when the id does not exist. This is the only way to change a
+    /// star after ingestion: editing the important lists never
+    /// touches stored rows.
+    pub fn set_command_activity_important(&self, id: &str, important: bool) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let rows = conn.execute(
+            "UPDATE command_activity SET important = ?1, updated_at = ?2 WHERE id = ?3",
+            params![important, now_utc(), id],
+        )?;
         Ok(rows > 0)
     }
 

@@ -17,6 +17,8 @@ interface CommandDetailProps {
   visibleCommands: CommandActivity[];
   onBack: () => void;
   onDeleted: () => void;
+  /** Called after the star changes, so the Activity list reloads. */
+  onStarred: () => void;
   /** Called after an exclusion is saved, so App refreshes settings. */
   onSettingsChanged: () => void;
 }
@@ -30,11 +32,14 @@ export default function CommandDetail({
   visibleCommands,
   onBack,
   onDeleted,
+  onStarred,
   onSettingsChanged,
 }: CommandDetailProps) {
   const [command, setCommand] = useState<CommandActivity | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [starred, setStarred] = useState(false);
+  const [starBusy, setStarBusy] = useState(false);
   const [settings, setSettings] = useState<CollectionSettings | null>(null);
   const [editor, setEditor] = useState<ExclusionKind | null>(null);
   const [draft, setDraft] = useState("");
@@ -46,7 +51,10 @@ export default function CommandDetail({
     api
       .getCommandActivity(commandId)
       .then((c) => {
-        if (!cancelled) setCommand(c);
+        if (!cancelled) {
+          setCommand(c);
+          setStarred(c?.important ?? false);
+        }
       })
       .catch((e) => {
         if (!cancelled) setError(String(e));
@@ -64,6 +72,26 @@ export default function CommandDetail({
       cancelled = true;
     };
   }, [commandId]);
+
+  /** Star or unstar this one command by hand. The only way to
+   * change a star after ingestion — editing the important lists
+   * never touches stored commands. */
+  async function toggleStar() {
+    if (!command) return;
+    const next = !starred;
+    setStarBusy(true);
+    setError(null);
+    try {
+      await api.setCommandActivityImportant(command.id, next);
+      setStarred(next);
+      setCommand({ ...command, important: next });
+      onStarred();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setStarBusy(false);
+    }
+  }
 
   async function remove() {
     if (!command) return;
@@ -174,6 +202,24 @@ export default function CommandDetail({
       </button>
       <h2>Captured command</h2>
       <pre className="command-text command-text-block">{command.command_text}</pre>
+
+      <section>
+        <h3>Star</h3>
+        <p className="field-hint">
+          Stars mark commands worth finding later — use the “Important” filter
+          in Activity to show only starred commands. A star never changes the
+          command itself.
+        </p>
+        <button
+          type="button"
+          className="btn"
+          onClick={toggleStar}
+          disabled={starBusy}
+          aria-pressed={starred}
+        >
+          {starred ? "★ Unstar this command" : "☆ Star this command"}
+        </button>
+      </section>
 
       <section>
         <h3>Details</h3>

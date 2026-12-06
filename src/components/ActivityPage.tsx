@@ -228,6 +228,7 @@ export default function ActivityPage({
           load(0, false);
           onChanged();
         }}
+        onStarred={() => load(0, false)}
         onSettingsChanged={onChanged}
       />
     );
@@ -317,6 +318,20 @@ export default function ActivityPage({
           <option value="failed">Failed</option>
           <option value="unknown">Unknown</option>
         </select>
+        <button
+          type="button"
+          className={`filter-toggle${filters.important_only ? " is-active" : ""}`}
+          aria-pressed={filters.important_only ?? false}
+          onClick={() =>
+            setFilters((f) => ({
+              ...f,
+              important_only: f.important_only ? null : true,
+            }))
+          }
+          title="Show only starred commands"
+        >
+          ★ Important
+        </button>
       </div>
 
       {error && (
@@ -414,6 +429,13 @@ export default function ActivityPage({
                         aria-label={`Show details for: ${c.command_text}`}
                       >
                         <span className="command-text">{c.command_text}</span>
+                        <span
+                          className="command-star"
+                          title={c.important ? "Starred" : undefined}
+                          aria-hidden="true"
+                        >
+                          {c.important ? "★" : ""}
+                        </span>
                         <span className="command-time">{formatTime(c.occurred_at)}</span>
                         <span
                           className={`command-status${

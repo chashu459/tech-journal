@@ -274,6 +274,8 @@ export interface CommandActivity {
   status: string;
   /** Groups commands from one shell process; plain text, no FK. */
   terminal_session_id: string | null;
+  /** Starred at ingestion (matched the important list then) or by hand. */
+  important: boolean;
   /** Which integration wrote the record, e.g. "zsh-hook/1". */
   source: string;
   created_at: string;
@@ -284,6 +286,8 @@ export interface CommandFilters {
   device_id?: string | null;
   shell?: string | null;
   status?: string | null;
+  /** Only starred commands. */
+  important_only?: boolean | null;
   query?: string | null;
   date_from?: string | null;
   date_to?: string | null;
@@ -300,6 +304,10 @@ export interface CollectionSettings {
   exclude_commands: string[];
   /** Directory prefixes: a command run under any of these is not recorded. */
   exclude_directories: string[];
+  /** Substring patterns: a command containing any of these is starred at ingestion. */
+  important_commands: string[];
+  /** Directory prefixes: a command run under any of these is starred at ingestion. */
+  important_directories: string[];
 }
 
 export interface QueueDrainReport {

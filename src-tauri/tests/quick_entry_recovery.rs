@@ -35,7 +35,7 @@ fn entry(title: &str) -> NewJournalEntry {
 fn fresh_db_is_schema_version_3() {
     let (_dir, db) = open_test_db();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
 }
 
 #[test]
@@ -63,9 +63,9 @@ fn migration_0003_applies_to_a_0002_database_and_keeps_old_data() {
     }
     // Opening through Db must migrate 2 -> 3, idempotently.
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 5);
+    assert_eq!(db2.schema_version().unwrap(), 6);
 
     let old = db
         .get_journal_entry("00000000-0000-0000-0000-000000000001")

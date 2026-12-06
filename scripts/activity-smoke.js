@@ -50,12 +50,12 @@ async function main() {
 
     const SEED = [
       { id: "cmd-1", text: "git status", at: isoMinutesAgo(5) },
-      { id: "cmd-2", text: "cargo test", at: isoMinutesAgo(12), shell: "bash", shell_version: "5.2.21", status: "failed", exit_code: 1, duration_ms: null },
+      { id: "cmd-2", text: "cargo test", at: isoMinutesAgo(12), shell: "bash", shell_version: "5.2.21", status: "failed", exit_code: 1, duration_ms: null, star: true },
       { id: "cmd-3", text: "npm run build", at: isoMinutesAgo(30), cwd: "/Users/chashu/tech-journal" },
       { id: "cmd-4", text: "Get-ChildItem", at: isoMinutesAgo(45), shell: "powershell", shell_version: "7.4", cwd: "C:\\Users\\chashu" },
       { id: "cmd-5", text: LONG_CMD, at: isoMinutesAgo(70) },
       { id: "cmd-6", text: "git log --oneline -5", at: isoDaysAgo(1, 10) },
-      { id: "cmd-7", text: "ls -la /private/tmp", at: isoDaysAgo(1, 40), cwd: "/Users/chashu/secret-project" },
+      { id: "cmd-7", text: "ls -la /private/tmp", at: isoDaysAgo(1, 40), cwd: "/Users/chashu/secret-project", star: true },
       { id: "cmd-8", text: "cargo fmt --check", at: isoDaysAgo(1, 90), status: "failed", exit_code: 2 },
       { id: "cmd-9", text: "echo hello", at: isoDaysAgo(1, 130), shell: "bash", duration_ms: null },
       { id: "cmd-10", text: "git pull", at: isoDaysAgo(3, 5) },
@@ -77,7 +77,9 @@ async function main() {
         status: s.status ?? "success",
         terminal_session_id: "sess-1",
         source: "zsh-hook/1",
+        important: !!s.star,
         created_at: s.at,
+        updated_at: s.at,
       }));
       window.__tj = {
         commands: C,
@@ -85,6 +87,8 @@ async function main() {
           enabled: true, paused: false,
           exclude_commands: ["SECRET"],
           exclude_directories: ["/private"],
+          important_commands: ["terraform apply"],
+          important_directories: ["/Users/chashu/infra"],
         },
         queued: 2,
         integrations: [
@@ -100,6 +104,7 @@ async function main() {
         if (filters.device_id) rows = rows.filter((c) => c.device_id === filters.device_id);
         if (filters.shell) rows = rows.filter((c) => c.shell === filters.shell);
         if (filters.status) rows = rows.filter((c) => c.status === filters.status);
+        if (filters.important_only) rows = rows.filter((c) => c.important);
         if (filters.query) {
           const q = filters.query.toLowerCase();
           rows = rows.filter(
@@ -127,6 +132,16 @@ async function main() {
               tj.settings.exclude_commands = args.excludeCommands;
               tj.settings.exclude_directories = args.excludeDirectories;
               return { ...tj.settings };
+            case "set_important_patterns":
+              tj.settings.important_commands = args.importantCommands;
+              tj.settings.important_directories = args.importantDirectories;
+              return { ...tj.settings };
+            case "set_command_activity_important": {
+              const row = tj.commands.find((c) => c.id === args.id);
+              if (!row) return false;
+              row.important = args.important;
+              return true;
+            }
             case "queued_command_count": return tj.queued;
             case "drain_command_queue":
               tj.queued = 0;
@@ -204,6 +219,25 @@ async function main() {
     const failedStatus = await page.locator(".command-row", { hasText: "cargo test" }).locator(".command-status").first().textContent();
     check("failed row shows exit code", failedStatus.trim() === "✕ 1", JSON.stringify(failedStatus));
     await page.screenshot({ path: `${SHOTS}/activity-list.png` });
+
+    // --- stars: markers, Important-only filter, manual star from detail
+    const starCount = await page.locator(".command-star", { hasText: "★" }).count();
+    check("starred rows show a star marker", starCount === 2, `got ${starCount}`);
+    await page.locator(".filter-toggle").click();
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 2, null, { timeout: 5000 });
+    check("Important filter narrows to starred rows", true);
+    await page.locator(".filter-toggle").click();
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 12, null, { timeout: 5000 });
+    check("Important filter off restores all rows", true);
+    await page.locator(".command-main", { hasText: "git pull" }).first().click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "☆ Star this command" }).click();
+    await page.getByRole("button", { name: "★ Unstar this command" }).waitFor({ timeout: 5000 });
+    check("detail star toggle flips to starred", true);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    const starCountAfter = await page.locator(".command-star", { hasText: "★" }).count();
+    check("starred row shows marker after manual star", starCountAfter === 3, `got ${starCountAfter}`);
 
     // --- selection: single, shift-range, select all, clear
     const boxes = page.locator(".row-checkbox");
@@ -300,6 +334,16 @@ async function main() {
     check("settings lists new command exclusion", settingsText.includes("npm run build"));
     check("settings lists new directory exclusion", settingsText.includes("/Users/chashu/secret-project"));
     check("settings explains future-only", /future collection only/.test(settingsText));
+    check("settings lists important patterns", settingsText.includes("terraform apply") && settingsText.includes("/Users/chashu/infra"));
+    check("settings explains ingestion-time stars", /never changes stars on commands already captured/.test(settingsText));
+    const importantSection = page.locator(".settings-section", { hasText: "Important" });
+    await importantSection.locator("#important-command").fill("rm -rf");
+    await importantSection.getByRole("button", { name: "Add" }).first().click();
+    await page.waitForFunction(() => document.querySelector("main").textContent.includes("rm -rf"), null, { timeout: 5000 });
+    check("settings add important pattern", true);
+    await page.getByRole("button", { name: "Remove important pattern rm -rf" }).click();
+    await page.waitForFunction(() => !document.querySelector("main").textContent.includes("rm -rf"), null, { timeout: 5000 });
+    check("settings remove important pattern", true);
     await page.screenshot({ path: `${SHOTS}/settings.png` });
 
     // --- collecting dot + disable still work

@@ -457,6 +457,22 @@ pre {
   padding: 7px 4px;
 }
 
+.filter-toggle {
+  padding: 6px 10px;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.filter-toggle.is-active {
+  border-color: var(--accent);
+  color: var(--accent-dark);
+  background: var(--accent-soft);
+}
+
 /* ------------------------------------------------------------ entry list */
 .date-group {
   margin-top: 24px;
@@ -1314,6 +1330,16 @@ pre {
   font-size: 12px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+}
+
+/* Fixed width so the time and status stay aligned whether or not the
+ * command is starred. */
+.command-star {
+  flex: none;
+  width: 18px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--accent);
 }
 
 .command-status {

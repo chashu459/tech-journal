@@ -6,13 +6,16 @@ mod common;
 
 use common::open_test_db;
 use std::io::Write;
-use tech_journal::db::{validate_queued_command, Db, DbError, CURRENT_SCHEMA_VERSION};
+use tech_journal::db::{
+    command_matches_important, validate_queued_command, Db, DbError, CURRENT_SCHEMA_VERSION,
+};
 use tech_journal::models::{CommandFilters, NewDevice, NewJournalEntry, QueuedCommand};
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_journal_editor_fields.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_recovery_instructions.sql");
 const MIGRATION_0004: &str = include_str!("../migrations/0004_session_outcome.sql");
+const MIGRATION_0005: &str = include_str!("../migrations/0005_command_activity.sql");
 
 fn queued(id: &str, command_text: &str) -> QueuedCommand {
     QueuedCommand {
@@ -95,7 +98,7 @@ fn migration_0005_applies_to_a_0004_database_and_keeps_old_data() {
     // new tables must exist and be empty.
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
     assert_eq!(
         db.list_command_activity(&CommandFilters::default())
             .unwrap()
@@ -112,7 +115,64 @@ fn migration_0005_applies_to_a_0004_database_and_keeps_old_data() {
         .is_some());
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 5);
+    assert_eq!(db2.schema_version().unwrap(), 6);
+}
+
+// ------------------------------------------------------- migration 0006
+#[test]
+fn migration_0006_applies_to_a_0005_database_and_old_rows_are_unstarred() {
+    use rusqlite::Connection;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("techjournal.db");
+    {
+        // Build a 0005-only database by hand, with one captured
+        // command (written against the 0005 column list, which has no
+        // `important` column).
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATION_0001).unwrap();
+        conn.execute_batch(MIGRATION_0002).unwrap();
+        conn.execute_batch(MIGRATION_0003).unwrap();
+        conn.execute_batch(MIGRATION_0004).unwrap();
+        conn.execute_batch(MIGRATION_0005).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-12-01T00:00:00Z');
+             INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-12-05T00:00:00Z');
+             INSERT INTO schema_migrations (version, applied_at) VALUES (3, '2026-12-05T00:00:00Z');
+             INSERT INTO schema_migrations (version, applied_at) VALUES (4, '2026-12-05T00:00:00Z');
+             INSERT INTO schema_migrations (version, applied_at) VALUES (5, '2026-12-05T00:00:00Z');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO command_activity
+                (id, device_id, device_identifier, command_text, occurred_at, duration_ms,
+                 working_directory, shell, shell_version, exit_code, status,
+                 terminal_session_id, source, created_at, updated_at)
+             VALUES ('00000000-0000-4000-8000-000000000001', NULL, 'test-mac', 'ls',
+                     '2026-12-05T10:00:00Z', 120, '/Users/chashu/projects', 'zsh', '5.9',
+                     0, 'success', 'session-1', 'zsh-hook/1',
+                     '2026-12-05T10:00:00Z', '2026-12-05T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+    // Opening through Db must migrate 5 -> 6, and the pre-existing
+    // row must read back unstarred (DEFAULT 0).
+    let db = Db::open(&path).unwrap();
+    assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
+    let rows = db
+        .list_command_activity(&CommandFilters::default())
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].important);
+    let settings = db.get_collection_settings().unwrap();
+    assert!(settings.important_commands.is_empty());
+    assert!(settings.important_directories.is_empty());
+    drop(db);
+    let db2 = Db::open(&path).unwrap();
+    assert_eq!(db2.schema_version().unwrap(), 6);
 }
 
 // ------------------------------------------------------------------ ingest
@@ -593,4 +653,195 @@ fn commands_persist_after_close_and_reopen() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].command_text, "ls");
+}
+
+// -------------------------------------------------------------- important
+fn starred(db: &Db, id: &str) -> bool {
+    db.get_command_activity(id)
+        .unwrap()
+        .expect("command should exist")
+        .important
+}
+
+#[test]
+fn important_matching_is_substring_on_text_and_prefix_on_directory() {
+    let mut q = queued(&uuid(1), "terraform apply -auto-approve");
+    assert!(command_matches_important(
+        &q,
+        &["terraform apply".to_string()],
+        &[]
+    ));
+    assert!(!command_matches_important(
+        &q,
+        &["terraform plan".to_string()],
+        &[]
+    ));
+    // Directory prefix: the command itself matches nothing, but its
+    // working directory is under the important directory.
+    q.command_text = "ls".to_string();
+    q.working_directory = Some("/Users/chashu/infra/modules".to_string());
+    assert!(command_matches_important(
+        &q,
+        &[],
+        &["/Users/chashu/infra".to_string()]
+    ));
+    assert!(!command_matches_important(
+        &q,
+        &[],
+        &["/Users/chashu/other".to_string()]
+    ));
+    // No working directory: directory patterns cannot match.
+    q.working_directory = None;
+    assert!(!command_matches_important(
+        &q,
+        &[],
+        &["/Users/chashu".to_string()]
+    ));
+}
+
+#[test]
+fn drain_stars_commands_matching_the_important_list_at_ingestion() {
+    let (_dir, db) = open_test_db();
+    db.set_important_patterns(
+        &["terraform apply".to_string()],
+        &["/Users/chashu/infra".to_string()],
+    )
+    .unwrap();
+
+    let qdir = tempfile::tempdir().unwrap();
+    let matching_text = queued(&uuid(1), "terraform apply -auto-approve");
+    let mut matching_dir = queued(&uuid(2), "ls");
+    matching_dir.working_directory = Some("/Users/chashu/infra".to_string());
+    let plain = queued(&uuid(3), "git status");
+    let queue = write_queue(
+        &qdir,
+        &[
+            queue_line(&matching_text),
+            queue_line(&matching_dir),
+            queue_line(&plain),
+        ],
+    );
+    let report = db.drain_command_queue(&queue).unwrap();
+    assert_eq!(report.ingested, 3);
+    assert!(starred(&db, &uuid(1)));
+    assert!(starred(&db, &uuid(2)));
+    assert!(!starred(&db, &uuid(3)));
+}
+
+#[test]
+fn changing_the_important_list_never_changes_old_stars() {
+    let (_dir, db) = open_test_db();
+    db.set_important_patterns(&["terraform apply".to_string()], &[])
+        .unwrap();
+
+    let qdir = tempfile::tempdir().unwrap();
+    let queue = write_queue(&qdir, &[queue_line(&queued(&uuid(1), "terraform apply"))]);
+    db.drain_command_queue(&queue).unwrap();
+    assert!(starred(&db, &uuid(1)));
+
+    // Swap the list: "terraform apply" is no longer important, and a
+    // new pattern appears.
+    db.set_important_patterns(&["kubectl delete".to_string()], &[])
+        .unwrap();
+    let queue = write_queue(
+        &qdir,
+        &[
+            queue_line(&queued(&uuid(2), "kubectl delete pod/x")),
+            queue_line(&queued(&uuid(3), "terraform apply")),
+        ],
+    );
+    db.drain_command_queue(&queue).unwrap();
+    // The old star survives the list change; the new command matching
+    // the new list is starred; the new command matching only the old
+    // list is not.
+    assert!(starred(&db, &uuid(1)));
+    assert!(starred(&db, &uuid(2)));
+    assert!(!starred(&db, &uuid(3)));
+}
+
+#[test]
+fn set_command_activity_important_toggles_and_returns_false_for_unknown() {
+    let (_dir, db) = open_test_db();
+    let qdir = tempfile::tempdir().unwrap();
+    let queue = write_queue(&qdir, &[queue_line(&queued(&uuid(1), "ls"))]);
+    db.drain_command_queue(&queue).unwrap();
+    assert!(!starred(&db, &uuid(1)));
+
+    assert!(db.set_command_activity_important(&uuid(1), true).unwrap());
+    assert!(starred(&db, &uuid(1)));
+    assert!(db.set_command_activity_important(&uuid(1), false).unwrap());
+    assert!(!starred(&db, &uuid(1)));
+    assert!(!db.set_command_activity_important(&uuid(9), true).unwrap());
+}
+
+#[test]
+fn list_important_only_returns_only_starred_commands() {
+    let (_dir, db) = open_test_db();
+    db.set_important_patterns(&["terraform apply".to_string()], &[])
+        .unwrap();
+    let qdir = tempfile::tempdir().unwrap();
+    let queue = write_queue(
+        &qdir,
+        &[
+            queue_line(&queued(&uuid(1), "terraform apply")),
+            queue_line(&queued(&uuid(2), "ls")),
+        ],
+    );
+    db.drain_command_queue(&queue).unwrap();
+    // One more star added by hand, after ingestion.
+    db.set_command_activity_important(&uuid(2), true).unwrap();
+
+    let starred_rows = db
+        .list_command_activity(&CommandFilters {
+            important_only: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(starred_rows.len(), 2);
+    let all = db
+        .list_command_activity(&CommandFilters::default())
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    // important_only absent (None) does not filter either.
+    let unfiltered = db
+        .list_command_activity(&CommandFilters {
+            important_only: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(unfiltered.len(), 2);
+}
+
+#[test]
+fn important_patterns_round_trip_and_validate_like_exclusions() {
+    let (_dir, db) = open_test_db();
+    let settings = db.get_collection_settings().unwrap();
+    assert!(settings.important_commands.is_empty());
+    assert!(settings.important_directories.is_empty());
+
+    let saved = db
+        .set_important_patterns(&["rm -rf".to_string()], &["/srv".to_string()])
+        .unwrap();
+    assert_eq!(saved.important_commands, vec!["rm -rf".to_string()]);
+    assert_eq!(saved.important_directories, vec!["/srv".to_string()]);
+    // Other settings are untouched.
+    assert!(!saved.enabled);
+    assert!(saved.exclude_commands.is_empty());
+
+    assert!(matches!(
+        db.set_important_patterns(&["".to_string()], &[]),
+        Err(DbError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        db.set_important_patterns(&["x".repeat(501)], &[]),
+        Err(DbError::InvalidInput(_))
+    ));
+    let many: Vec<String> = (0..101).map(|i| format!("p{i}")).collect();
+    assert!(matches!(
+        db.set_important_patterns(&many, &[]),
+        Err(DbError::InvalidInput(_))
+    ));
+    // A failed update leaves the stored lists untouched.
+    let settings = db.get_collection_settings().unwrap();
+    assert_eq!(settings.important_commands, vec!["rm -rf".to_string()]);
 }

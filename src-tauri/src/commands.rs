@@ -419,6 +419,31 @@ pub fn set_collection_exclusions(
     Ok(settings)
 }
 
+/// Replace both important lists. The lists are evaluated at
+/// ingestion only, so this never changes stars on commands already
+/// stored, and the hooks never see them — no state-file rewrite.
+#[tauri::command]
+pub fn set_important_patterns(
+    db: State<'_, Db>,
+    important_commands: Vec<String>,
+    important_directories: Vec<String>,
+) -> Result<CollectionSettings, String> {
+    db.set_important_patterns(&important_commands, &important_directories)
+        .map_err(|e| e.to_string())
+}
+
+/// Star or unstar one captured command by hand. Returns false when
+/// the id does not exist.
+#[tauri::command]
+pub fn set_command_activity_important(
+    db: State<'_, Db>,
+    id: String,
+    important: bool,
+) -> Result<bool, String> {
+    db.set_command_activity_important(&id, important)
+        .map_err(|e| e.to_string())
+}
+
 /// Drain the command queue file into the database. Called on app
 /// start and periodically by the frontend; also backing the Activity
 /// view's refresh.

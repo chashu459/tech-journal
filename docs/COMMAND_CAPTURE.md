@@ -119,6 +119,17 @@ already captured. Review or remove them in Settings → Exclusions.
 There is no allowlist; see `docs/DECISIONS.md` for the design
 considered and why it was not built.
 
+## Important commands (stars)
+
+From **Settings → Important**, add command patterns (substring) or
+directory prefixes. A command matching the lists is starred when it
+is captured — starred rows show a ★ in Activity, and the "★ Important"
+filter shows only starred commands. Stars are set at capture time:
+changing the lists never changes stars on commands already captured.
+To star or unstar a captured command, open its detail view and use
+"Star this command" / "Unstar this command". Stars never change what
+is collected, and they never delete anything.
+
 ## Installing and removing integrations
 
 From **Settings → Shell integrations**, per shell:

@@ -96,6 +96,13 @@ export const api = {
       excludeCommands,
       excludeDirectories,
     }),
+  setImportantPatterns: (importantCommands: string[], importantDirectories: string[]) =>
+    invoke<CollectionSettings>("set_important_patterns", {
+      importantCommands,
+      importantDirectories,
+    }),
+  setCommandActivityImportant: (id: string, important: boolean) =>
+    invoke<boolean>("set_command_activity_important", { id, important }),
   drainCommandQueue: () => invoke<QueueDrainReport>("drain_command_queue"),
   queuedCommandCount: () => invoke<number>("queued_command_count"),
   listCommandActivity: (filters: CommandFilters) =>

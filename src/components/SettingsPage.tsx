@@ -35,6 +35,8 @@ export default function SettingsPage({
   const [busy, setBusy] = useState(false);
   const [newCommandPattern, setNewCommandPattern] = useState("");
   const [newDirectoryPattern, setNewDirectoryPattern] = useState("");
+  const [newImportantCommand, setNewImportantCommand] = useState("");
+  const [newImportantDirectory, setNewImportantDirectory] = useState("");
   const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
 
   useEffect(() => {
@@ -157,6 +159,59 @@ export default function SettingsPage({
       saveExclusions(
         settings.exclude_commands,
         settings.exclude_directories.filter((p) => p !== value),
+      );
+    }
+  }
+
+  async function saveImportantPatterns(
+    importantCommands: string[],
+    importantDirectories: string[],
+  ) {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setImportantPatterns(importantCommands, importantDirectories);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function addImportantPattern(kind: "command" | "directory") {
+    if (!settings) return;
+    const value =
+      kind === "command" ? newImportantCommand.trim() : newImportantDirectory.trim();
+    if (!value) return;
+    if (kind === "command") {
+      if (settings.important_commands.includes(value)) return;
+      saveImportantPatterns(
+        [...settings.important_commands, value],
+        settings.important_directories,
+      );
+      setNewImportantCommand("");
+    } else {
+      if (settings.important_directories.includes(value)) return;
+      saveImportantPatterns(settings.important_commands, [
+        ...settings.important_directories,
+        value,
+      ]);
+      setNewImportantDirectory("");
+    }
+  }
+
+  function removeImportantPattern(kind: "command" | "directory", value: string) {
+    if (!settings) return;
+    if (kind === "command") {
+      saveImportantPatterns(
+        settings.important_commands.filter((p) => p !== value),
+        settings.important_directories,
+      );
+    } else {
+      saveImportantPatterns(
+        settings.important_commands,
+        settings.important_directories.filter((p) => p !== value),
       );
     }
   }
@@ -412,6 +467,105 @@ export default function SettingsPage({
           ))}
           {settings.exclude_directories.length === 0 && (
             <span className="field-hint">No directory exclusions.</span>
+          )}
+        </div>
+      </section>
+
+      <section className="settings-section">
+        <h3>Important</h3>
+        <p>
+          Commands containing one of these patterns, or run under one of these
+          directories, are starred when they are captured — use the “Important”
+          filter in Activity to show only starred commands. Patterns are plain
+          substrings, not regular expressions. Stars are set at capture time:
+          changing this list never changes stars on commands already captured —
+          star or unstar those from their detail view. Importance never changes
+          what is collected.
+        </p>
+        <div className="form-row">
+          <label htmlFor="important-command">Command contains</label>
+          <div className="tag-input-row">
+            <input
+              id="important-command"
+              type="text"
+              value={newImportantCommand}
+              onChange={(e) => setNewImportantCommand(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addImportantPattern("command");
+                }
+              }}
+              placeholder="e.g. terraform apply"
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={() => addImportantPattern("command")}
+              disabled={busy || !newImportantCommand.trim()}
+            >
+              Add
+            </button>
+          </div>
+        </div>
+        <div className="exclusion-list">
+          {settings.important_commands.map((p) => (
+            <span key={p} className="tag-pill">
+              {p}
+              <button
+                type="button"
+                onClick={() => removeImportantPattern("command", p)}
+                aria-label={`Remove important pattern ${p}`}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          {settings.important_commands.length === 0 && (
+            <span className="field-hint">No important command patterns.</span>
+          )}
+        </div>
+        <div className="form-row">
+          <label htmlFor="important-directory">Directory prefix</label>
+          <div className="tag-input-row">
+            <input
+              id="important-directory"
+              type="text"
+              value={newImportantDirectory}
+              onChange={(e) => setNewImportantDirectory(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addImportantPattern("directory");
+                }
+              }}
+              placeholder="e.g. /Users/you/infra"
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={() => addImportantPattern("directory")}
+              disabled={busy || !newImportantDirectory.trim()}
+            >
+              Add
+            </button>
+          </div>
+        </div>
+        <div className="exclusion-list">
+          {settings.important_directories.map((p) => (
+            <span key={p} className="tag-pill">
+              {p}
+              <button
+                type="button"
+                onClick={() => removeImportantPattern("directory", p)}
+                aria-label={`Remove important directory ${p}`}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          {settings.important_directories.length === 0 && (
+            <span className="field-hint">No important directories.</span>
           )}
         </div>
       </section>

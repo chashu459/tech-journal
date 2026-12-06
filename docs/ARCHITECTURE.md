@@ -270,6 +270,18 @@ preferences, currently collection settings). Indexes:
 grouping. `CURRENT_SCHEMA_VERSION` is 5; tests migrate a hand-built
 0004 database to 5 and verify old rows survive.
 
+Migration 0006 (`0006_command_important.sql`) adds `important`
+(INTEGER 0/1) to `command_activity` plus an index on
+`(important, occurred_at DESC)` for the Important-only filter. The
+flag is set at ingestion (the drain stars a command matching the
+important lists in force then) or by hand from a command's detail
+view — never computed from the current lists, so changing the lists
+never rewrites history. `CURRENT_SCHEMA_VERSION` is 6; tests migrate
+a hand-built 0005 database to 6 and verify old rows read back
+unstarred. New commands: `set_important_patterns`,
+`set_command_activity_important`; `CommandFilters.important_only`
+filters server-side.
+
 ## Full-text search (FTS5)
 
 - `journal_entries_fts` (title, description, reason, procedure, outcome)

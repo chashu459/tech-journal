@@ -484,6 +484,11 @@ pub struct CommandActivity {
     pub terminal_session_id: Option<String>,
     /// Which integration wrote the record, e.g. "zsh-hook/1".
     pub source: String,
+    /// Starred at ingestion when the command matched the important
+    /// list in force then, or starred manually later. Stored, not
+    /// computed: changing the important list never changes stars on
+    /// already-stored commands.
+    pub important: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -528,6 +533,9 @@ pub struct CommandFilters {
     pub device_id: Option<String>,
     pub shell: Option<String>,
     pub status: Option<String>,
+    /// Only commands starred at ingestion or manually (see
+    /// `CommandActivity.important`).
+    pub important_only: Option<bool>,
     pub query: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -552,6 +560,15 @@ pub struct CollectionSettings {
     /// Directory prefixes: a command run under any of these is not
     /// recorded.
     pub exclude_directories: Vec<String>,
+    /// Substring patterns: a command containing any of these is
+    /// starred when it is ingested. Evaluated once, at ingestion —
+    /// changing the lists later never changes stars on commands
+    /// already stored. Display-only: importance never changes what
+    /// is collected.
+    pub important_commands: Vec<String>,
+    /// Directory prefixes: a command run under any of these is
+    /// starred when it is ingested. Same ingestion-time semantics.
+    pub important_directories: Vec<String>,
 }
 
 /// Result of draining the command queue.

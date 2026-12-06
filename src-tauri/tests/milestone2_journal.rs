@@ -50,7 +50,7 @@ fn entry(title: &str, entry_type: &str) -> NewJournalEntry {
 fn fresh_db_is_schema_version_3() {
     let (_dir, db) = open_test_db();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
 }
 
 #[test]
@@ -76,9 +76,9 @@ fn migration_0002_applies_to_a_0001_database_and_keeps_old_data() {
     }
     // Opening through Db must migrate 1 -> 2, idempotently.
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 5);
+    assert_eq!(db2.schema_version().unwrap(), 6);
 
     // The old row survives, with the new columns NULL.
     let old = db
@@ -542,7 +542,7 @@ fn data_survives_reopening_the_same_database_file() {
     let path = dir.path().join("database").join("techjournal.db");
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 5);
+    assert_eq!(db2.schema_version().unwrap(), 6);
     let again = db2.get_journal_entry_detail(&created.id).unwrap().unwrap();
     assert_eq!(again.entry.title, "Persistent entry");
     assert_eq!(again.entry.commands.as_deref(), Some("defaults write x y"));
@@ -555,5 +555,5 @@ fn data_survives_reopening_the_same_database_file() {
     assert_eq!(db2.list_devices().unwrap().len(), 1);
     // And migrations on reopen are a no-op.
     let db3 = Db::open(&path).unwrap();
-    assert_eq!(db3.schema_version().unwrap(), 5);
+    assert_eq!(db3.schema_version().unwrap(), 6);
 }

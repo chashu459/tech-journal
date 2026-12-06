@@ -898,4 +898,36 @@ if a concrete need appears:
 
 No use case for it has been named yet — directory exclusions already
 cover "don't collect in this project" — so it stays a design note
-until one is.
+until one is. (Update 2026-12-05: Chashu instead asked for an
+"important list" — see the next section. That supersedes the
+allowlist direction: marking what matters, not restricting what is
+collected.)
+
+### Important list: stars set at ingestion, never retroactively
+
+An "important list" replaces the allowlist idea. It does not change
+what is collected — it stars commands that matter, so they are easy
+to find later when picking commands to attach to a journal entry.
+Design, as built (schema v6, migration `0006_command_important.sql`):
+
+- Two settings arrays, `important_commands` / `important_directories`,
+  in the same `app_settings` store as the exclusions (no new table).
+  Same substring/prefix semantics as exclusions.
+- The star is a stored column, `command_activity.important`, set
+  **once, at ingestion**: the drain reads the lists once per batch
+  and stars a command that matches them. Changing the lists later
+  never changes stars on already-stored commands — this was an
+  explicit user correction: an earlier draft computed importance at
+  display time from the current lists, which would have rewritten
+  history on every edit.
+- Manual starring: `set_command_activity_important` toggles one
+  command's star from its detail view. It is the only way to change
+  a star after ingestion.
+- Filtering: `CommandFilters.important_only` filters server-side
+  (`important = 1`), so paging stays correct; the Activity list has
+  a "★ Important" toggle and starred rows show a teal ★.
+- Deliberately not built: starring selected commands in bulk (the
+  user named it as a separate, future feature — star-all-by-filter),
+  and no "add to important list" action in the detail view (the
+  lists are managed in Settings → Important; the detail view only
+  stars the one command).

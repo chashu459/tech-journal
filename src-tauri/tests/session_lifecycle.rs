@@ -115,7 +115,7 @@ fn migration_0004_applies_to_a_0003_database_and_keeps_old_sessions() {
     }
     // Opening through Db must migrate 3 -> 5 (0004, then 0005), idempotently.
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
     let kept = db
         .get_experiment_session("00000000-0000-0000-0000-000000000001")
         .unwrap()
@@ -136,13 +136,13 @@ fn migration_0004_applies_to_a_0003_database_and_keeps_old_sessions() {
     assert_eq!(closed.outcome.as_deref(), Some("Done after the upgrade."));
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 5);
+    assert_eq!(db2.schema_version().unwrap(), 6);
 }
 
 #[test]
 fn create_retrieve_update_delete_session() {
     let (_dir, db) = open_test_db();
-    assert_eq!(db.schema_version().unwrap(), 5);
+    assert_eq!(db.schema_version().unwrap(), 6);
 
     let created = db
         .create_experiment_session(&session("Migrate app storage"))

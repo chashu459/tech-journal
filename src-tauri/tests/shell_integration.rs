@@ -26,6 +26,8 @@ fn settings_enabled() -> CollectionSettings {
         paused: false,
         exclude_commands: vec!["SECRET_TOKEN".to_string()],
         exclude_directories: vec!["/private/secret".to_string()],
+        important_commands: vec![],
+        important_directories: vec![],
     }
 }
 
@@ -174,6 +176,8 @@ fn state_files_carry_settings_in_both_shell_syntaxes() {
         paused: false,
         exclude_commands: vec!["it's secret".to_string(), "a b".to_string()],
         exclude_directories: vec!["/tmp/x".to_string()],
+        important_commands: vec![],
+        important_directories: vec![],
     };
     write_collection_state_files(&settings, &sb.shell_dir).unwrap();
     let sh = std::fs::read_to_string(sb.shell_dir.join("collection-state.sh")).unwrap();
@@ -436,6 +440,8 @@ fn hooks_record_nothing_when_disabled_or_paused() {
                 paused: false,
                 exclude_commands: vec![],
                 exclude_directories: vec![],
+                important_commands: vec![],
+                important_directories: vec![],
             },
         ),
         (
@@ -445,6 +451,8 @@ fn hooks_record_nothing_when_disabled_or_paused() {
                 paused: true,
                 exclude_commands: vec![],
                 exclude_directories: vec![],
+                important_commands: vec![],
+                important_directories: vec![],
             },
         ),
     ] {
