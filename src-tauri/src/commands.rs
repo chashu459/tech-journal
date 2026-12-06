@@ -460,6 +460,18 @@ pub fn set_important_patterns(
         .map_err(|e| e.to_string())
 }
 
+/// Replace the ignore list. Display-only — ignored commands are
+/// still captured and stored, and the hooks never see this list, so
+/// no state-file rewrite is needed (unlike exclusions).
+#[tauri::command]
+pub fn set_ignore_patterns(
+    db: State<'_, Db>,
+    ignore_commands: Vec<String>,
+) -> Result<CollectionSettings, String> {
+    db.set_ignore_patterns(&ignore_commands)
+        .map_err(|e| e.to_string())
+}
+
 /// Star or unstar one captured command by hand. Returns false when
 /// the id does not exist.
 #[tauri::command]
@@ -600,6 +612,102 @@ pub fn unlink_command_from_session(
 
 fn home_dir_or_err() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "could not determine the home directory".to_string())
+}
+
+// ---------------------------------------------------------- backup & restore
+/// Open the OS save dialog for a new backup and return the chosen
+/// destination path, or `None` when the user cancels. The suggested
+/// name is date-stamped; the backend refuses to overwrite an
+/// existing file, so picking an existing name must be followed by
+/// choosing a new one (the native dialog may also ask first).
+#[tauri::command]
+pub fn pick_backup_destination(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let date = crate::db::now_utc();
+    let default_name = format!(
+        "techjournal-backup-{}.{}",
+        &date[..10],
+        crate::backup::BACKUP_FILE_EXTENSION
+    );
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Create TechJournal backup")
+        .set_file_name(default_name)
+        .set_directory(paths::backups_dir())
+        .add_filter(
+            "TechJournal backup",
+            &[crate::backup::BACKUP_FILE_EXTENSION],
+        )
+        .blocking_save_file();
+    Ok(picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())))
+}
+
+/// Open the OS file picker for an existing backup and return the
+/// chosen path, or `None` when the user cancels.
+#[tauri::command]
+pub fn pick_backup_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Restore TechJournal backup")
+        .add_filter(
+            "TechJournal backup",
+            &[crate::backup::BACKUP_FILE_EXTENSION],
+        )
+        .blocking_pick_file();
+    Ok(picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())))
+}
+
+/// Create a backup archive at `destination` (chosen with
+/// `pick_backup_destination`). Refuses when the destination already
+/// exists. The archive is verified before success is reported —
+/// see `Db::create_backup`.
+#[tauri::command]
+pub fn create_backup(db: State<'_, Db>, destination: String) -> Result<BackupReport, String> {
+    db.create_backup(PathBuf::from(destination).as_path())
+        .map_err(|e| e.to_string())
+}
+
+/// Read-only preview of a backup file: validates the archive
+/// (structure, checksums, sizes) without touching live data, so
+/// the UI can show what a restore would install before the user
+/// confirms it. Does not open the staged database — the full
+/// preflight (integrity, schema version) runs inside
+/// `restore_backup`.
+#[tauri::command]
+pub fn inspect_backup(path: String) -> Result<crate::backup::BackupInfo, String> {
+    Db::inspect_backup(PathBuf::from(path).as_path()).map_err(|e| e.to_string())
+}
+
+/// Restore a backup, replacing the current data (see
+/// `Db::restore_backup`). After a successful restore the shell
+/// hook state files are rewritten from the restored collection
+/// settings, so the hooks see the restored enabled/paused state
+/// even though the app never restarted. A state-file failure is
+/// reported as a warning on the report, not as a restore failure
+/// — the data itself was already restored and verified.
+#[tauri::command]
+pub fn restore_backup(db: State<'_, Db>, path: String) -> Result<RestoreReport, String> {
+    let mut report = db
+        .restore_backup(PathBuf::from(path).as_path())
+        .map_err(|e| e.to_string())?;
+    match db.get_collection_settings() {
+        Ok(settings) => {
+            if let Err(e) = sync_collection_state_files(&settings) {
+                report.warnings.push(format!(
+                    "Restore succeeded, but the shell hook state files could not be rewritten ({e}); they will be rewritten on the next settings change or app restart."
+                ));
+            }
+        }
+        Err(e) => {
+            report.warnings.push(format!(
+                "Restore succeeded, but the restored collection settings could not be read ({e}); the shell hooks may use stale state until the next settings change."
+            ));
+        }
+    }
+    Ok(report)
 }
 
 /// Status of every shell integration, for the Settings view.

@@ -372,10 +372,18 @@ Resolved in `paths.rs` from the OS application-data directory
 override for development and tests. Attachments are addressed by
 relative path so the whole tree can move.
 
-Backup design (for a later milestone): copy the database file and the
-`attachments/` tree together, with the database copied via SQLite's
-backup API or after a checkpoint, so the two stay consistent. Not
-implemented in Milestone 1.
+Backup and Restore (implemented 2026-12-06; see
+`docs/BACKUP_AND_RESTORE.md` and `docs/DECISIONS.md`): a manual,
+versioned `.tjbackup` archive holding a `VACUUM INTO` database
+snapshot, the attachment files, and the undrained queue file,
+with a SHA-256 manifest — written to a temp file, independently
+verified, then renamed into place. Restore validates first, keeps
+a pre-restore safety backup in `backups/`, closes the live
+connection before replacing files, and rolls back to the safety
+backup on failure. The backup module is `src-tauri/src/backup.rs`
+(archive format, manifest, validation); orchestration lives in
+`Db::create_backup` / `Db::restore_backup` (`db.rs`) and the
+dialog + command layer in `commands.rs`.
 
 ## Encryption
 

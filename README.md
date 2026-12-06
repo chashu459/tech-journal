@@ -15,6 +15,8 @@ exclusions, migration 0005. See `docs/COMMAND_CAPTURE.md`. No sync,
 no AI, no server, and no other monitoring: filesystem, registry,
 service, and system monitoring are still out of scope.
 
+Backup and Restore (Settings → Backup and Restore) creates a verified, portable `.tjbackup` file — the whole database, attachments, and any commands still waiting in the queue — and restores it, replacing current data after a preview and confirmation, with a pre-restore safety backup kept in `backups/`. See [docs/BACKUP_AND_RESTORE.md](docs/BACKUP_AND_RESTORE.md). Backups are not encrypted.
+
 Milestone 2 delivered the Journal interface — a real app shell
 (sidebar navigation, Journal + Devices working, the other sections
 as clearly-marked placeholders), a journal editor with tags,

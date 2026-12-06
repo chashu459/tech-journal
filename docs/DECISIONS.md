@@ -666,6 +666,150 @@ before Backup and Restore is started.
   returns without submitting. State-based button disabling stays
   for user feedback. No backend idempotency-key system.
 
+
+## Backup and Restore (2026-12-06)
+
+### Consistency: VACUUM INTO, not a file copy — and not the backup API
+
+The live database file is never copied while the app runs: in WAL
+mode the file alone can be stale (uncheckpointed transactions live
+in `-wal`), and copying it mid-write can produce a corrupt or
+half-written database. Two supported mechanisms were considered:
+
+- rusqlite's online backup API needs the `backup` feature flag.
+  It is the textbook answer, but it would have meant a second
+  SQLite connection writing the destination while the app's
+  connection kept serving, plus API surface for progress and
+  failure modes the app does not need.
+- `VACUUM INTO` is a single statement on the existing connection:
+  it produces a self-contained, consistent snapshot of the live
+  WAL database (including uncheckpointed transactions) with no
+  extra connection and no file copy. The connection lock is held
+  for the whole snapshot phase (snapshot + attachment copies), so
+  no writer can interleave and the database and the attachment
+  files are one logical snapshot.
+
+`VACUUM INTO` was chosen. Cost: the snapshot rewrites the whole
+database file even for a small change (fine at this scale), and it
+cannot run inside a transaction — no `Db` method holds one across
+calls, and the lock guarantees none starts during a backup.
+
+### What's in the backup — and what isn't
+
+The archive holds the database snapshot, every attachment file
+referenced by an `attachments` row, and the undrained queue file
+(`activity-queue/commands.jsonl`) when it exists. The queue is
+included because commands waiting there are real user data that
+is not yet in the database; after a restore the app drains them
+normally (ingestion is idempotent, so a re-drain is harmless).
+Settings live in `app_settings`, so they travel inside the
+database snapshot — no separate settings file is needed.
+
+Excluded, deliberately: `config/shell/` (installed hook scripts
+are bundled and reinstallable; state files are regenerated from
+`app_settings` on startup and on every settings change),
+`backups/` itself, orphaned files under `attachments/` (referenced
+by no row — counted in the report, never included), the theme
+(browser `localStorage`), and shell rc-file edits. There is no
+persistent user data outside the data directory that a backup
+could include; the theme is the only user-facing state left out,
+and it is a display preference, not data.
+
+### Verification before success is reported
+
+A backup is written to a temp file in the destination directory,
+then independently re-validated before the rename into place:
+the archive is re-read and every entry's size and SHA-256 are
+checked against the manifest, and the staged database is opened
+for `integrity_check` plus a row-count comparison against the
+manifest. Only then is the file renamed to the destination.
+A missing attachment file, a file that changes mid-backup, or a
+failed verification aborts with no destination file left behind.
+An existing destination is never silently overwritten — the
+backend refuses it, and the UI asks the user to pick a new name.
+
+### Restore: validate first, safety copy, swap, verify, roll back
+
+Restore is replacement, never merge, and the order is fixed:
+
+1. **Preflight, live data untouched.** The archive is validated
+   into a staging directory (magic, format version, manifest,
+   entry order, paths, sizes, SHA-256, no trailing bytes), the
+   staged database is opened for `integrity_check` +
+   `foreign_key_check`, and its schema version is compared with
+   the manifest. A schema newer than this build is rejected; an
+   older one is migrated on the staged copy with the normal
+   migration runner, then checkpointed so the single `.db` file is
+   self-contained. Entry paths are validated on read (no absolute
+   paths, no `..`, only the three expected locations), so a
+   crafted archive cannot write outside staging.
+2. **Safety copy.** A full backup of the current state is written
+   to `backups/pre-restore-<timestamp>-<id>.tjbackup` and kept
+   after a successful restore, so a restore can be undone by
+   restoring that file. If the safety copy cannot be written, the
+   restore aborts before touching anything.
+3. **Swap.** The live connection is closed first (replaced with a
+   dummy in-memory connection while files move) — required on
+   Windows, where an open file cannot be replaced, and correct
+   everywhere, since the old connection must not keep pointing at
+   the replaced file. Attachments are swapped by rename, the
+   queue by temp-file + rename (or removed when the backup has
+   none), and the database last (it is the source of truth for
+   which files exist). The live database is then reopened on the
+   new file, migrations run (no-op when current), and integrity +
+   row counts are verified against the manifest.
+4. **Rollback.** Any failure in the swap reinstalls the safety
+   backup the same way and reopens the original connection. If
+   rollback itself fails, the error names the safety backup path —
+   the on-disk files are the pre-restore state, so a restart plus
+   a manual restore recovers.
+
+After success the command layer rewrites the hook state files
+from the restored settings, and the frontend reloads all lists —
+no app restart is needed. The `Db` holds its path (new `db_path`
+field) so restore can reopen exactly that file; the connection
+itself cannot be swapped live by replacing the file underneath
+it, which is why the close-and-reopen step exists.
+
+### Schema compatibility
+
+- Backup schema == current: restore as-is.
+- Backup schema older (>= 1): the normal migrations run on the
+  staged copy before installation. Tested with a hand-built
+  schema-8 database (migrations 0001–0008) restored into a
+  schema-9 build.
+- Backup schema newer: rejected with an update-the-app message.
+  Never silently downgraded, and no migration path is invented
+  for versions the app does not know.
+- Format version newer than 1: rejected the same way. A future
+  writer must keep version-1 archives readable.
+
+### Encryption: still none, and backups make it visible
+
+Backups are not encrypted — the database is plaintext SQLite and
+there is no reusable key mechanism in the architecture (see
+"Encryption / SQLCipher" above). The Settings UI says so plainly
+next to the buttons, and the report path is a file the user chose.
+Adding encryption later means a key-management design first, not
+a flag on the archive writer.
+
+### Known limitations of this milestone
+
+- The swap is not crash-atomic across the database file and the
+  attachment tree: a crash between the attachment rename and the
+  database install can leave an inconsistent tree. The safety
+  backup is the recovery path; the window is small but real.
+- An install failure (as opposed to a validation failure) is
+  covered by the rollback code path, but it could not be forced
+  in tests on this VM — as root, filesystem permission tricks do
+  not fail — so the rollback-after-install path is code-reviewed
+  and exercised only through the safety-backup round trip, not
+  by an injected install failure.
+- Restore has not been verified live on macOS or Windows; only
+  the Linux test suite exercises the replacement steps. Verify
+  on a Mac before relying on restore there.
+- No incremental backup: every backup is a full snapshot.
+
 ## Outstanding decisions (not decided in Milestone 1)
 
 1. **Encryption / SQLCipher.** The database file is currently plaintext
@@ -682,10 +826,19 @@ before Backup and Restore is started.
    for deletes, and a defined conflict policy (last-writer-wins per
    field? manual merge?). None of this is implemented; do not assume
    the current schema "just syncs".
-3. **Backup/restore UX.** The layout reserves `backups/`, but the copy
-   procedure (SQLite backup API vs. file copy after checkpoint, plus
-   the `attachments/` tree, plus restore semantics) is not designed or
-   implemented.
+3. **Backup/restore UX — decided in the Backup and Restore milestone
+   (2026-12-06).** See `docs/BACKUP_AND_RESTORE.md` for the user-facing
+   version. Manual create/restore only, from Settings; no scheduling,
+   cloud, NAS sync, or backup history. Format is a versioned,
+   std-only archive (`.tjbackup`, format version 1): magic +
+   manifest JSON (format/app/schema version, UTC creation time,
+   per-entry size + SHA-256, per-table row counts) + length-framed
+   entries. No zip/tar dependency was added — the format is small
+   enough to write and validate with std I/O plus the `sha2` crate
+   already present, and a future reader can parse version 1 from
+   its version field alone. `tempfile` moved from dev-dependencies
+   to dependencies (already in Cargo.lock): backup/restore stages
+   files in temp dirs at runtime.
 4. **Attachment file handling — decided in Milestone 2.** Copying a
    user-picked file into `attachments/` is implemented
    (`Db::add_attachment_for_entry`): unique `<uuid>_<name>` filenames,
@@ -872,6 +1025,23 @@ plainly. No redaction engine was built: silently altering stored
 command text would make the record unreliable, and a generic secret
 detector cannot be trusted to catch everything. Per-command delete
 and clear-all are the correction mechanism.
+
+### Pattern matching semantics (block list)
+
+Canonical description: `docs/COMMAND_CAPTURE.md`, "Pattern matching
+semantics". Summary: the built-in denylist is anchored at the start
+of the command (first word / first two words); user command
+exclusions are unanchored substrings, identical in hooks, Rust, and
+the Activity preview; directory exclusions use the M7 boundary
+rule; important lists reuse the exclusion semantics at ingestion
+time. All matching is case-sensitive. One known layer difference:
+zsh/bash implement the denylist with `case` globs (`passwd*`
+matches `passwdfoo` — no token boundary), while PowerShell uses
+`-cmatch` regexes requiring whitespace or end-of-line after the
+matched words (`passwdfoo` does not match). Best-effort either way;
+left as is. The Ignore list deliberately uses a fourth rule —
+command-token prefix matching — because substring matching is too
+blunt for hiding routine commands; see its own section below.
 
 ### UUIDs even without uuidgen
 
@@ -1407,3 +1577,143 @@ retroactive device reconciliation. Consequences:
 - Command associations must use command IDs and must not depend on
   `device_id`: the association design has to work with `NULL`
   `device_id` rows and with merged or split device history.
+
+## Decisions made in the Command Ignore List milestone (2026-12-06)
+
+Motivation: the existing block list is too severe for routine
+commands like `ls`, `cd`, `pwd` — useful occasionally, but noise
+in the Activity view. The Ignore list hides them from the view
+without deleting them or stopping their capture. User-facing
+semantics live in `COMMAND_CAPTURE.md` ("Ignore list" and
+"Pattern matching semantics"); this section records the design
+decisions behind them.
+
+### Block vs ignore: different mechanisms, deliberately
+
+- **Block list (unchanged):** enforced at capture time by the
+  shell hooks and by the Rust drain. A blocked command is never
+  recorded. Matching is unanchored substring, case-sensitive
+  (`secret` matches `topsecret`), kept for backward compatibility.
+- **Ignore list (new):** enforced only at display/filter time.
+  An ignored command is captured and stored exactly like any
+  other command and can be inspected again via the "Show ignored"
+  toggle. Matching is command-token prefix matching, not
+  substring — substring matching is too blunt for hiding
+  routine commands (ignoring `ls` by substring would also hide
+  `gls` and `false`).
+- No block patterns were migrated into the Ignore list, and
+  there are no default ignore patterns and no automatic
+  categorization.
+
+### Tokenizer and matching (token-prefix, case-sensitive)
+
+The tokenizer (`Db::tokenize_command` in Rust, mirrored in
+`src/lib/commandTokens.ts` for the frontend preview) splits on
+ASCII whitespace, respecting single and double quotes: a quoted
+segment is one token with the quotes stripped; an unmatched
+quote runs to the end of the command; backslashes are kept
+literally. A pattern matches when its tokens match the
+beginning of the command's tokens, token for token,
+case-sensitively (the same case-sensitive policy as the rest of
+capture matching). Arguments after the matched prefix do not
+affect the match. The pattern's own tokens are normalized the
+same way as the command's — the same tokenizer runs on both
+sides.
+
+Explicit limits, kept simple rather than pretending to be a
+shell parser:
+
+- No stripping of a leading `sudo` or environment assignments:
+  `sudo passwd` does not match the pattern `passwd` (the
+  pattern would have to be `sudo passwd`). Stripping would
+  silently broaden patterns in a way the user did not ask for.
+- No splitting of pipelines, `;`, or `&&` chains: a pattern
+  only ever matches the first command in the line. (Matching
+  later segments would need real shell parsing; the first
+  command is the routine-noise case this list exists for.)
+- Leading whitespace is irrelevant (tokenization skips it);
+  an empty pattern never matches.
+- The examples table in `COMMAND_CAPTURE.md` is the contract:
+  `ls` matches `ls -la` but not `gls -la`; `git fetch`
+  matches `git fetch origin` but not `git pull origin` or
+  `git fetch-all`; `git` matches `git status`.
+
+### Display/filter layer: filtering inside the Rust list query
+
+Ignore filtering happens in `Db::list_command_activity`, not
+in the frontend. The frontend-only alternative was rejected
+because pagination and counts would go strange (a page of 100
+rows could shrink to a handful, and the "N commands" count
+would count rows the user cannot see). With backend filtering,
+`offset`/`limit` count matching rows only: the filtered path
+pages through unfiltered rows in 500-row chunks and applies
+the Rust matcher, so a page is always a full page of visible
+rows and the count is the visible count.
+
+- `CommandFilters.include_ignored: Option<bool>` — absent or
+  false means ignored rows are excluded; true means they are
+  included. The Activity "Show ignored" toggle sets it; when
+  it is on, ignored rows carry a muted "Ignored" badge.
+- An `include_ignored: true` list also filters out rows the
+  other filters exclude, exactly like a normal list.
+- Ignored rows are still fully inspectable: opening one shows
+  its detail view, and the detail reports which ignore pattern
+  is hiding it, with a "Remove that pattern" action.
+- The Activity list reloads when an ignore rule is saved from
+  a detail view, because the rule changes which rows the list
+  shows (unlike a block rule, which only affects future
+  collection and needs no reload). Removing a pattern makes
+  matching commands visible again with no other action.
+
+### Persistence: a settings key, no migration
+
+Ignore patterns live in `app_settings` under the key
+`collection.ignore_commands`, alongside the block and
+important lists (`CollectionSettings.ignore_commands`).
+`store_collection_settings` now writes seven keys, and
+`Db::set_ignore_patterns` goes through the existing
+`update_collection_settings` path with a dedicated
+`set_ignore_patterns` Tauri command. No schema change was
+needed: the patterns are display-only state, not per-command
+data, so a column or a table would have been the wrong shape.
+Validation reuses the exclusion limits (non-empty, ≤500
+characters, ≤100 patterns) with its own error wording.
+
+### Hooks never see the list
+
+The shell hooks receive no ignore state: nothing is excluded
+at capture time, so there is nothing for the hooks to enforce,
+and `write_collection_state_files` does not write the list.
+(The `set_ignore_patterns` command likewise does not call
+`sync_collection_state_files`, mirroring `set_important_patterns`.)
+Backups carry the patterns automatically because they travel
+inside `app_settings` in the database.
+
+### Detail prefill: the first token
+
+The CommandDetail "Ignore similar commands" action prefills
+the command's **first token** (the executable), not the full
+command text: under token-prefix matching the full text would
+be an over-specific pattern that hides only that exact
+invocation (and its argument tail). The live preview shows
+exactly which loaded commands the draft would hide, with a
+broadness warning at ≥5 matches, so the user can extend the
+draft (e.g. `git` → `git fetch`) before saving. The same
+prefill logic (`firstCommandToken`) lives in
+`src/lib/commandTokens.ts` next to the TS matcher.
+
+### Proposal: migrate block matching to token-prefix (future, not implemented)
+
+The block list's substring matching and the Ignore list's
+token-prefix matching now disagree by design, and the
+difference is documented in `COMMAND_CAPTURE.md`. A future
+milestone could migrate block matching to the same
+token-prefix rule for consistency — `secret` would stop
+matching `topsecret`, and the denylist's first-word matching
+would become a one-token prefix match. That migration needs
+care: existing user exclusion patterns were written under
+substring semantics, so it would have to either re-interpret
+them (a silent behavior change for patterns that relied on
+substring matching) or ask the user to review them. It is
+recorded here as a proposal only; this milestone deliberately
+did not change block semantics.

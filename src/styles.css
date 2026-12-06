@@ -1342,6 +1342,19 @@ pre {
   color: var(--accent);
 }
 
+/* Shown only when "Show ignored" is on, marking rows the ignore
+ * list hides from the normal view. Muted and small — it labels the
+ * row, it does not shout. */
+.command-ignored {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+  margin-right: 4px;
+}
+
 .command-status {
   flex: none;
   width: 36px;

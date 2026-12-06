@@ -437,6 +437,11 @@ const SETTING_EXCLUDE_COMMANDS: &str = "collection.exclude_commands";
 const SETTING_EXCLUDE_DIRECTORIES: &str = "collection.exclude_directories";
 const SETTING_IMPORTANT_COMMANDS: &str = "collection.important_commands";
 const SETTING_IMPORTANT_DIRECTORIES: &str = "collection.important_directories";
+/// Display-only ignore patterns (see [`command_matches_ignore`]).
+/// Stored like the other pattern lists, but never delivered to the
+/// shell hooks — ignored commands are still captured, so the hooks
+/// have nothing to enforce.
+const SETTING_IGNORE_COMMANDS: &str = "collection.ignore_commands";
 
 /// SELECT list for command activity. Every query that maps through
 /// [`row_command_activity`] MUST use this exact list, in this order.
@@ -710,6 +715,7 @@ fn get_collection_settings_conn(conn: &Connection) -> Result<CollectionSettings>
         exclude_directories: setting_string_list(conn, SETTING_EXCLUDE_DIRECTORIES)?,
         important_commands: setting_string_list(conn, SETTING_IMPORTANT_COMMANDS)?,
         important_directories: setting_string_list(conn, SETTING_IMPORTANT_DIRECTORIES)?,
+        ignore_commands: setting_string_list(conn, SETTING_IGNORE_COMMANDS)?,
     })
 }
 
@@ -743,6 +749,11 @@ fn store_collection_settings(conn: &Connection, settings: &CollectionSettings) -
         conn,
         SETTING_IMPORTANT_DIRECTORIES,
         &serde_json::to_string(&settings.important_directories)?,
+    )?;
+    set_setting(
+        conn,
+        SETTING_IGNORE_COMMANDS,
+        &serde_json::to_string(&settings.ignore_commands)?,
     )?;
     Ok(())
 }
@@ -809,6 +820,112 @@ pub fn command_matches_important(
         }
     }
     false
+}
+
+/// Split a command (or pattern) into tokens for token-prefix
+/// matching. Tokens are separated by ASCII whitespace; a single- or
+/// double-quoted segment is one token with the quotes removed, and
+/// an unmatched quote runs to the end of the input. Backslashes are
+/// kept literally, and a leading `sudo` or environment assignment
+/// is NOT stripped — the tokenizer is deliberately naive (see
+/// `docs/COMMAND_CAPTURE.md`, "Ignore list"): `sudo passwd` does
+/// not match the pattern `passwd`, and a pattern only ever matches
+/// the first command in a pipeline or `&&` chain. Pure, so it is
+/// easy to test; the frontend mirrors it in `src/lib/commandTokens.ts`.
+pub fn tokenize_command(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch.is_ascii_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Whether a command matches one ignore pattern under token-prefix
+/// matching: the pattern's tokens must match the beginning of the
+/// command's tokens, token for token, case-sensitively. Arguments
+/// after the matched prefix do not affect the match, and token
+/// boundaries are respected — `git fetch` matches `git fetch
+/// origin` but not `git pull` or `git fetch-all`, and `ls` matches
+/// `ls -la` but not `gls`. An empty pattern (no tokens) never
+/// matches. This is deliberately different from the block list's
+/// substring matching (see `docs/COMMAND_CAPTURE.md`, "Pattern
+/// matching semantics"): substring `ls` would also hide `gls` and
+/// `false`.
+pub fn matches_token_prefix(command_text: &str, pattern: &str) -> bool {
+    let pattern_tokens = tokenize_command(pattern);
+    if pattern_tokens.is_empty() {
+        return false;
+    }
+    let command_tokens = tokenize_command(command_text);
+    if command_tokens.len() < pattern_tokens.len() {
+        return false;
+    }
+    command_tokens
+        .iter()
+        .zip(pattern_tokens.iter())
+        .all(|(c, p)| c == p)
+}
+
+/// Whether a command is hidden by any ignore pattern. Pure, so it
+/// is easy to test and to reuse. Evaluated at read time, in
+/// `list_command_activity` — changing the list takes effect on the
+/// next list load, and ignored commands stay stored.
+pub fn command_matches_ignore(command_text: &str, ignore_commands: &[String]) -> bool {
+    ignore_commands
+        .iter()
+        .any(|p| matches_token_prefix(command_text, p))
+}
+
+/// Validate ignore patterns: non-empty, bounded length and count.
+/// Same limits as the exclusion lists (see
+/// [`validate_exclusion_patterns`]).
+pub fn validate_ignore_patterns(patterns: &[String]) -> Result<()> {
+    if patterns.len() > MAX_EXCLUSION_PATTERNS {
+        return Err(DbError::InvalidInput(format!(
+            "at most {MAX_EXCLUSION_PATTERNS} ignore patterns"
+        )));
+    }
+    for p in patterns {
+        if p.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "ignore patterns must not be empty".to_string(),
+            ));
+        }
+        if p.chars().count() > 500 {
+            return Err(DbError::InvalidInput(
+                "ignore patterns must be at most 500 characters".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Store one validated queued command. Resolves
@@ -884,6 +1001,12 @@ fn ingest_queued_command_conn(
 // ------------------------------------------------------------------ Db struct
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Filesystem path of the live database file. Needed by backup
+    /// and restore: the data directory (attachments, queue, backups)
+    /// is derived from it, and restore reopens this exact path.
+    /// Stored once at open; the database never moves while the app
+    /// runs.
+    db_path: PathBuf,
     /// Serialises drain (and clear) operations within this process.
     /// Cross-process safety does not depend on this lock: queue
     /// rotation is an atomic rename and ingestion is idempotent
@@ -911,6 +1034,7 @@ impl Db {
         let _ = crate::paths::restrict_file_permissions(path);
         let db = Db {
             conn: Mutex::new(conn),
+            db_path: path.to_path_buf(),
             drain_lock: Mutex::new(()),
         };
         db.run_migrations()?;
@@ -928,6 +1052,14 @@ impl Db {
     /// `CURRENT_SCHEMA_VERSION`.
     pub fn run_migrations(&self) -> Result<()> {
         let mut conn = self.conn.lock().expect("db mutex poisoned");
+        Self::run_migrations_conn(&mut conn)
+    }
+
+    /// Migration runner on a caller-held connection. Split out of
+    /// [`Db::run_migrations`] so restore can run the same migrations
+    /// on a freshly opened connection while it already holds the
+    /// `Db` lock (calling `run_migrations` there would deadlock).
+    fn run_migrations_conn(conn: &mut Connection) -> Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (
                 version    INTEGER PRIMARY KEY,
@@ -2279,11 +2411,11 @@ impl Db {
     }
 
     /// Apply a mutation to the collection settings atomically (M5):
-    /// the read, the mutation, and the six-key write happen under
+    /// the read, the mutation, and the seven-key write happen under
     /// one connection lock inside one transaction, so concurrent
     /// updates cannot clobber each other and a failure mid-write
     /// rolls back instead of leaving half the keys updated. The
-    /// four `set_collection_*` methods below all go through this.
+    /// five `set_collection_*` methods below all go through this.
     pub fn update_collection_settings<F>(&self, f: F) -> Result<CollectionSettings>
     where
         F: FnOnce(&mut CollectionSettings),
@@ -2340,6 +2472,20 @@ impl Db {
         self.update_collection_settings(|s| {
             s.important_commands = important_commands;
             s.important_directories = important_directories;
+        })
+    }
+
+    /// Replace the ignore list. Returns the updated settings.
+    /// Display-only, like the important lists: ignored commands are
+    /// still captured and stored, and the hooks never see this list
+    /// — no state-file rewrite is needed. The new list takes effect
+    /// on the next Activity load, because matching happens at read
+    /// time in `list_command_activity`.
+    pub fn set_ignore_patterns(&self, ignore_commands: &[String]) -> Result<CollectionSettings> {
+        validate_ignore_patterns(ignore_commands)?;
+        let ignore_commands = ignore_commands.to_vec();
+        self.update_collection_settings(|s| {
+            s.ignore_commands = ignore_commands;
         })
     }
 
@@ -2583,6 +2729,16 @@ impl Db {
     /// optional; `query` is a case-insensitive substring match on
     /// command text and working directory. `limit` defaults to 500
     /// and is clamped to 1..=1000; `offset` defaults to 0.
+    ///
+    /// Ignore filtering happens here, in the list query — not in
+    /// the frontend — so pagination and the row count stay coherent:
+    /// unless `include_ignored` is true, commands matching the
+    /// ignore list are excluded before paging. The filter is
+    /// token-prefix matching (`command_matches_ignore`), which SQL
+    /// cannot express, so the filtered path pages through the
+    /// unfiltered rows in chunks and applies the matcher in Rust;
+    /// `offset` and `limit` count matching rows only. Ignored
+    /// commands stay stored — they are only hidden from this list.
     pub fn list_command_activity(&self, filters: &CommandFilters) -> Result<Vec<CommandActivity>> {
         let mut conditions: Vec<String> = Vec::new();
         let mut values: Vec<String> = Vec::new();
@@ -2649,20 +2805,73 @@ impl Db {
         };
         let limit = filters.limit.unwrap_or(500).clamp(1, 1000);
         let offset = filters.offset.unwrap_or(0).max(0);
-        let sql = format!(
+        let base_sql = format!(
             "SELECT {COMMAND_ACTIVITY_COLUMNS} FROM command_activity
-             {where_clause} ORDER BY occurred_at DESC, seq DESC, id DESC LIMIT ? OFFSET ?"
+             {where_clause} ORDER BY occurred_at DESC, seq DESC, id DESC"
         );
-        values.push(limit.to_string());
-        values.push(offset.to_string());
         let conn = self.conn.lock().expect("db mutex poisoned");
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params_from_iter(values.iter()),
-            row_command_activity,
-        )?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(DbError::from)
+        // Ignore patterns are read under the same lock as the list
+        // query, so a concurrent settings change cannot make one
+        // page filter with the old list and the next with the new.
+        let ignore_patterns = get_collection_settings_conn(&conn)?.ignore_commands;
+        let filter_ignored = filters.include_ignored != Some(true) && !ignore_patterns.is_empty();
+        if !filter_ignored {
+            let sql = format!("{base_sql} LIMIT ? OFFSET ?");
+            values.push(limit.to_string());
+            values.push(offset.to_string());
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(values.iter()),
+                row_command_activity,
+            )?;
+            return rows
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(DbError::from);
+        }
+        // Filtered path: fetch unfiltered rows in chunks and apply
+        // the token-prefix matcher in Rust. `offset` counts matching
+        // rows only, so Show More pages through the visible list
+        // exactly as it does without ignore patterns. Single-user
+        // scale: a chunk is 500 rows, and the loop stops as soon as
+        // the page is full.
+        let mut collected: Vec<CommandActivity> = Vec::new();
+        let mut skipped: i64 = 0;
+        let mut sql_offset: i64 = 0;
+        loop {
+            let sql = format!("{base_sql} LIMIT 500 OFFSET ?");
+            let mut chunk_values = values.clone();
+            chunk_values.push(sql_offset.to_string());
+            let mut stmt = conn.prepare(&sql)?;
+            let chunk = stmt
+                .query_map(
+                    rusqlite::params_from_iter(chunk_values.iter()),
+                    row_command_activity,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(DbError::from)?;
+            let chunk_len = chunk.len() as i64;
+            if chunk_len == 0 {
+                break;
+            }
+            sql_offset += chunk_len;
+            for row in chunk {
+                if command_matches_ignore(&row.command_text, &ignore_patterns) {
+                    continue;
+                }
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                collected.push(row);
+                if collected.len() as i64 >= limit {
+                    break;
+                }
+            }
+            if collected.len() as i64 >= limit || chunk_len < 500 {
+                break;
+            }
+        }
+        Ok(collected)
     }
 
     pub fn get_command_activity(&self, id: &str) -> Result<Option<CommandActivity>> {
@@ -3059,6 +3268,627 @@ impl Db {
     pub fn queued_command_count(&self, queue_path: &Path) -> Result<i64> {
         Ok(count_pending_lines(queue_path))
     }
+
+    // ------------------------------------------------------- backup & restore
+    // See src-tauri/src/backup.rs for the archive format. The methods
+    // here orchestrate it against the live database:
+    //   create_backup — VACUUM INTO snapshot + attachments + queue,
+    //     written to a temp file, independently verified, then
+    //     atomically renamed into place.
+    //   restore_backup — validate first (never touching live data),
+    //     migrate an older staged schema, keep a pre-restore safety
+    //     backup, then swap the live connection and install the
+    //     staged files, rolling back to the safety backup on failure.
+
+    /// Path of the live database file this `Db` was opened on.
+    pub fn database_path(&self) -> PathBuf {
+        self.db_path.clone()
+    }
+
+    /// The application-data directory (`.../TechJournal`), derived
+    /// from the database path (`.../TechJournal/database/...`).
+    pub fn data_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.db_path.clone())
+    }
+
+    /// Create a backup archive at `dest`.
+    ///
+    /// Consistency: the connection lock is held for the whole
+    /// snapshot phase, so no writer can interleave between the
+    /// `VACUUM INTO` snapshot and the attachment copies — the
+    /// database and the attachment files are one logical snapshot.
+    /// `VACUUM INTO` reads a consistent snapshot of a WAL database
+    /// (including uncheckpointed transactions) without copying the
+    /// live file and without requiring the app to close.
+    ///
+    /// Safety: `dest` must not already exist (an existing backup is
+    /// never silently overwritten); the archive is written to a
+    /// temp file in the same directory, fully re-validated
+    /// (checksums, sizes, staged-database integrity), and only then
+    /// renamed into place. A missing attachment file, a file that
+    /// changes mid-backup, or a failed verification aborts with no
+    /// destination file left behind.
+    pub fn create_backup(&self, dest: &Path) -> Result<BackupReport> {
+        use crate::backup as bk;
+        if dest.exists() {
+            return Err(DbError::InvalidInput(format!(
+                "backup destination already exists: {}; choose a different name instead of overwriting it",
+                dest.display()
+            )));
+        }
+        let parent = dest.parent().ok_or_else(|| {
+            DbError::InvalidInput(format!(
+                "backup destination has no parent directory: {}",
+                dest.display()
+            ))
+        })?;
+        if !parent.is_dir() {
+            return Err(DbError::InvalidInput(format!(
+                "backup destination directory does not exist: {}",
+                parent.display()
+            )));
+        }
+        let data_dir = self.data_dir();
+        let attachments_dir = data_dir.join("attachments");
+        let queue_path = data_dir.join("activity-queue").join("commands.jsonl");
+        let staging = tempfile::tempdir().map_err(|e| {
+            DbError::InvalidInput(format!("could not create staging directory: {e}"))
+        })?;
+        let staging_db_dir = staging.path().join("database");
+        std::fs::create_dir_all(&staging_db_dir)?;
+        let snapshot_path = staging_db_dir.join("techjournal.db");
+
+        // --- snapshot phase (connection lock held throughout) ---
+        let (manifest, files) = {
+            let conn = self.conn.lock().expect("db mutex poisoned");
+            // VACUUM INTO produces a self-contained, consistent copy
+            // of the live WAL database. It cannot run inside a
+            // transaction; no Db method holds one across calls, and
+            // the lock guarantees no other call starts one now.
+            let snapshot_str = snapshot_path.to_string_lossy().into_owned();
+            conn.execute("VACUUM INTO ?1", params![snapshot_str])?;
+            let schema_version: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |r| r.get(0),
+            )?;
+            let record_counts = bk::table_counts(&conn);
+            // Attachment rows, in database order: the snapshot and
+            // the file list come from the same locked connection.
+            let mut stmt =
+                conn.prepare("SELECT relative_path FROM attachments ORDER BY relative_path")?;
+            let rel_paths: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+            // The connection lock stays held until the attachment
+            // and queue copies below are done: the snapshot and the
+            // files are one logical snapshot only while no writer
+            // can interleave.
+
+            let mut attachments: Vec<bk::BackupFileEntry> = Vec::new();
+            let mut files: Vec<(String, PathBuf)> = Vec::new();
+            let staging_attachments = staging.path().join("attachments");
+            for rel in &rel_paths {
+                let entry_path = format!("{}{rel}", bk::ATTACHMENTS_ENTRY_PREFIX);
+                bk::validate_archive_path(&entry_path).map_err(|e| {
+                    DbError::InvalidInput(format!(
+                        "attachment {rel} has an unsafe stored path and cannot be backed up: {e}"
+                    ))
+                })?;
+                let source = attachments_dir.join(rel);
+                let staged = staging_attachments.join(rel);
+                if !source.is_file() {
+                    return Err(DbError::InvalidInput(format!(
+                        "attachment file is missing from disk: {}; the backup is aborted rather than written incomplete",
+                        source.display()
+                    )));
+                }
+                if let Some(parent) = staged.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&source, &staged)?;
+                let size = std::fs::metadata(&staged)?.len();
+                let sha256 = bk::sha256_of_file(&staged).map_err(|e| {
+                    DbError::InvalidInput(format!("could not hash {entry_path}: {e}"))
+                })?;
+                attachments.push(bk::BackupFileEntry {
+                    path: entry_path.clone(),
+                    size_bytes: size,
+                    sha256,
+                });
+                files.push((entry_path, staged));
+            }
+            // Orphaned files: present on disk, referenced by no row.
+            // Counted for the report, never included (see backup.rs).
+            let orphaned = count_orphaned_attachment_files(&attachments_dir, &rel_paths);
+            let mut queue_entry: Option<bk::BackupFileEntry> = None;
+            if queue_path.is_file() {
+                let staged_queue = staging.path().join("activity-queue").join("commands.jsonl");
+                if let Some(parent) = staged_queue.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&queue_path, &staged_queue)?;
+                let size = std::fs::metadata(&staged_queue)?.len();
+                let sha256 = bk::sha256_of_file(&staged_queue).map_err(|e| {
+                    DbError::InvalidInput(format!("could not hash the command queue: {e}"))
+                })?;
+                queue_entry = Some(bk::BackupFileEntry {
+                    path: bk::QUEUE_ENTRY_PATH.to_string(),
+                    size_bytes: size,
+                    sha256,
+                });
+                files.push((bk::QUEUE_ENTRY_PATH.to_string(), staged_queue));
+            }
+            drop(conn);
+            let db_size = std::fs::metadata(&snapshot_path)?.len();
+            let db_sha = bk::sha256_of_file(&snapshot_path).map_err(|e| {
+                DbError::InvalidInput(format!("could not hash the database snapshot: {e}"))
+            })?;
+            let created_at = now_utc();
+            let manifest = bk::BackupManifest {
+                format_version: bk::BACKUP_FORMAT_VERSION,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+                schema_version,
+                created_at: created_at.clone(),
+                database: bk::BackupFileEntry {
+                    path: bk::DATABASE_ENTRY_PATH.to_string(),
+                    size_bytes: db_size,
+                    sha256: db_sha,
+                },
+                attachments,
+                queue: queue_entry,
+                record_counts,
+            };
+            let mut all_files: Vec<(String, PathBuf)> =
+                vec![(bk::DATABASE_ENTRY_PATH.to_string(), snapshot_path.clone())];
+            all_files.extend(files);
+            let report = BackupReport {
+                path: dest.to_string_lossy().to_string(),
+                created_at,
+                schema_version,
+                database_size_bytes: db_size,
+                attachment_count: manifest.attachments.len(),
+                attachment_bytes: manifest.attachments.iter().map(|a| a.size_bytes).sum(),
+                queue_included: manifest.queue.is_some(),
+                orphaned_attachment_files: orphaned,
+                total_size_bytes: db_size
+                    + manifest
+                        .attachments
+                        .iter()
+                        .map(|a| a.size_bytes)
+                        .sum::<u64>()
+                    + manifest.queue.as_ref().map(|q| q.size_bytes).unwrap_or(0),
+            };
+            (manifest, (all_files, report))
+        };
+        let (files, report) = files;
+
+        // --- write to a temp file in the destination directory, then
+        // verify the archive independently before it may be reported
+        // complete. The temp file is removed on any failure.
+        let tmp_dest = parent.join(format!(
+            ".techjournal-backup-tmp-{}-{}",
+            std::process::id(),
+            new_uuid()
+        ));
+        let write_result = (|| -> Result<()> {
+            bk::write_archive(&tmp_dest, &manifest, &files).map_err(DbError::InvalidInput)?;
+            let verify_dir = tempfile::tempdir().map_err(|e| {
+                DbError::InvalidInput(format!("could not create verification directory: {e}"))
+            })?;
+            let verified = bk::validate_archive_to_dir(&tmp_dest, verify_dir.path())
+                .map_err(DbError::InvalidInput)?;
+            if verified != manifest {
+                return Err(DbError::InvalidInput(
+                    "backup verification failed: the written archive does not match its manifest"
+                        .to_string(),
+                ));
+            }
+            let (v_schema, v_counts) =
+                bk::check_database_file(&verify_dir.path().join(bk::DATABASE_ENTRY_PATH))
+                    .map_err(DbError::InvalidInput)?;
+            if v_schema != manifest.schema_version {
+                return Err(DbError::InvalidInput(format!(
+                    "backup verification failed: staged database schema is {v_schema}, manifest says {}",
+                    manifest.schema_version
+                )));
+            }
+            if v_counts != manifest.record_counts {
+                return Err(DbError::InvalidInput(
+                    "backup verification failed: staged database row counts differ from the manifest"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_dest);
+            return Err(e);
+        }
+        std::fs::rename(&tmp_dest, dest)?;
+        let _ = crate::paths::restrict_file_permissions(dest);
+        Ok(report)
+    }
+
+    /// Read-only preview of a backup file: full structural,
+    /// checksum, and size validation, without touching live data.
+    /// Does not check the staged database's integrity or schema
+    /// version — [`Db::restore_backup`] does that during preflight.
+    pub fn inspect_backup(archive_path: &Path) -> Result<crate::backup::BackupInfo> {
+        crate::backup::inspect_archive(archive_path).map_err(DbError::InvalidInput)
+    }
+
+    /// Restore a backup archive, replacing the current data.
+    ///
+    /// Phases, in order — nothing live is touched before phase 1
+    /// and 2 have fully succeeded:
+    /// 1. Preflight: validate the archive (structure, manifest,
+    ///    checksums, sizes) into a staging directory; open the
+    ///    staged database and run `integrity_check` +
+    ///    `foreign_key_check`; reject a schema newer than this
+    ///    build; migrate an older staged schema with the normal
+    ///    migration runner, then checkpoint it so the single `.db`
+    ///    file is self-contained.
+    /// 2. Safety copy: write a pre-restore backup of the current
+    ///    state into `backups/` (kept after a successful restore,
+    ///    so the restore can be undone by restoring it).
+    /// 3. Swap: drop the live connection (closing the database
+    ///    file — required on Windows, where an open file cannot be
+    ///    replaced), install the staged files, reopen the live
+    ///    database on the new file, run migrations (no-op when
+    ///    already current), and verify integrity + row counts
+    ///    against the manifest. On any failure in this phase the
+    ///    safety backup is installed instead and the original
+    ///    connection reopened, and the error is returned.
+    ///
+    /// The caller (see `commands::restore_backup`) refreshes the
+    /// hook state files from the restored settings and the frontend
+    /// reloads all lists, so the UI reflects the restored data
+    /// without restarting the app.
+    pub fn restore_backup(&self, archive_path: &Path) -> Result<RestoreReport> {
+        use crate::backup as bk;
+        let data_dir = self.data_dir();
+        let staging = tempfile::tempdir().map_err(|e| {
+            DbError::InvalidInput(format!("could not create staging directory: {e}"))
+        })?;
+        // --- phase 1: preflight (live data untouched) ---
+        let manifest = bk::validate_archive_to_dir(archive_path, staging.path())
+            .map_err(DbError::InvalidInput)?;
+        let staged_db = staging.path().join(bk::DATABASE_ENTRY_PATH);
+        let (staged_schema, _) =
+            bk::check_database_file(&staged_db).map_err(DbError::InvalidInput)?;
+        if staged_schema != manifest.schema_version {
+            return Err(DbError::InvalidInput(format!(
+                "backup manifest says schema version {}, but its database reports {staged_schema}; the backup is inconsistent",
+                manifest.schema_version
+            )));
+        }
+        if staged_schema > CURRENT_SCHEMA_VERSION {
+            return Err(DbError::InvalidInput(format!(
+                "backup was made by a newer TechJournal (schema version {staged_schema}); this app supports up to schema version {CURRENT_SCHEMA_VERSION}. Update the app to restore it"
+            )));
+        }
+        if staged_schema < 1 {
+            return Err(DbError::InvalidInput(
+                "backup database has no schema version; it is not a TechJournal database"
+                    .to_string(),
+            ));
+        }
+        let migrated_from = if staged_schema < CURRENT_SCHEMA_VERSION {
+            // Run the normal migrations on the staged copy only.
+            // Dropping the temporary Db closes its connection.
+            let staged_db_handle = Db::open(&staged_db)?;
+            drop(staged_db_handle);
+            bk::checkpoint_database_file(&staged_db).map_err(DbError::InvalidInput)?;
+            let (after_schema, _) =
+                bk::check_database_file(&staged_db).map_err(DbError::InvalidInput)?;
+            if after_schema != CURRENT_SCHEMA_VERSION {
+                return Err(DbError::InvalidInput(format!(
+                    "migrating the backup from schema {staged_schema} did not reach schema {CURRENT_SCHEMA_VERSION} (stopped at {after_schema})"
+                )));
+            }
+            Some(staged_schema)
+        } else {
+            bk::checkpoint_database_file(&staged_db).map_err(DbError::InvalidInput)?;
+            None
+        };
+        // Migration must not change row counts — except in
+        // `schema_migrations` itself, which legitimately grows by
+        // one row per applied migration. (A real older backup's
+        // manifest counts it at the old version, so comparing it
+        // here would reject every migrated restore.)
+        let staged_counts_after = bk::check_database_file(&staged_db)
+            .map_err(DbError::InvalidInput)?
+            .1;
+        for (table, count) in &manifest.record_counts {
+            if table == "schema_migrations" {
+                continue;
+            }
+            if let Some(after) = staged_counts_after.get(table) {
+                if after != count {
+                    return Err(DbError::InvalidInput(format!(
+                        "backup database changed during migration: {table} went from {count} to {after} rows"
+                    )));
+                }
+            }
+        }
+
+        // --- phase 2: safety copy of the current state ---
+        let backups_dir = data_dir.join("backups");
+        std::fs::create_dir_all(&backups_dir)?;
+        let safety_name = format!(
+            "pre-restore-{}-{}.{}",
+            now_utc().replace([':', 'T'], "-").replace('Z', ""),
+            &new_uuid()[..8],
+            bk::BACKUP_FILE_EXTENSION
+        );
+        let safety_path = backups_dir.join(safety_name);
+        self.create_backup(&safety_path).map_err(|e| {
+            DbError::InvalidInput(format!(
+                "could not write the pre-restore safety backup (restore aborted, current data untouched): {e}"
+            ))
+        })?;
+
+        // --- phase 3: swap + install + verify, with rollback ---
+        let install = |staging_dir: &Path| -> Result<()> {
+            install_staged_backup(staging_dir, &data_dir, &self.db_path)
+        };
+        let reopen = |conn_guard: &mut std::sync::MutexGuard<'_, Connection>| -> Result<()> {
+            let mut new_conn = open_connection_at(&self.db_path)?;
+            Self::run_migrations_conn(&mut new_conn)?;
+            **conn_guard = new_conn;
+            Ok(())
+        };
+        let verify_live = |conn: &Connection| -> Result<()> {
+            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            if integrity != "ok" {
+                return Err(DbError::InvalidInput(format!(
+                    "restored database fails integrity_check: {integrity}"
+                )));
+            }
+            let counts = bk::table_counts(conn);
+            for (table, expected) in &manifest.record_counts {
+                // `schema_migrations` grows by one row per applied
+                // migration (see the preflight check above); every
+                // other table must match the manifest exactly.
+                if table == "schema_migrations" {
+                    continue;
+                }
+                if let Some(actual) = counts.get(table) {
+                    if actual != expected {
+                        return Err(DbError::InvalidInput(format!(
+                            "restored database row count mismatch: {table} has {actual} rows, backup says {expected}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let mut guard = self.conn.lock().expect("db mutex poisoned");
+        // Close the live connection first: on Windows the open
+        // database file cannot be replaced, and on every platform
+        // the old connection must not keep pointing at the replaced
+        // file. A dummy in-memory connection holds the slot while
+        // files are swapped, so no other thread can use a stale
+        // connection in the meantime.
+        let old_conn = std::mem::replace(
+            &mut *guard,
+            Connection::open_in_memory().map_err(DbError::from)?,
+        );
+        drop(old_conn);
+        let swap_result = (|| -> Result<()> {
+            install(staging.path())?;
+            reopen(&mut guard)?;
+            verify_live(&guard)?;
+            Ok(())
+        })();
+        if let Err(swap_err) = swap_result {
+            // Roll back to the pre-restore safety backup: install
+            // it from a fresh staging directory, then reopen.
+            let rollback = (|| -> Result<()> {
+                let rb_staging = tempfile::tempdir().map_err(|e| {
+                    DbError::InvalidInput(format!("could not create rollback staging: {e}"))
+                })?;
+                let rb_manifest = bk::validate_archive_to_dir(&safety_path, rb_staging.path())
+                    .map_err(DbError::InvalidInput)?;
+                let rb_db = rb_staging.path().join(bk::DATABASE_ENTRY_PATH);
+                bk::checkpoint_database_file(&rb_db).map_err(DbError::InvalidInput)?;
+                let _ = rb_manifest;
+                install(rb_staging.path())?;
+                reopen(&mut guard)?;
+                Ok(())
+            })();
+            return match rollback {
+                Ok(()) => Err(DbError::InvalidInput(format!(
+                    "restore failed and the previous data was put back: {swap_err}"
+                ))),
+                Err(rb_err) => Err(DbError::InvalidInput(format!(
+                    "restore failed ({swap_err}) and automatic rollback also failed ({rb_err}). Your data before the restore is preserved in the safety backup at {}; restore it with the Restore Backup action",
+                    safety_path.display()
+                ))),
+            };
+        }
+        drop(guard);
+        let _ = crate::paths::restrict_file_permissions(&self.db_path);
+        Ok(RestoreReport {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            migrated_from,
+            restored_from_created_at: manifest.created_at,
+            attachment_count: manifest.attachments.len(),
+            record_counts: manifest.record_counts,
+            pre_restore_backup_path: safety_path.to_string_lossy().to_string(),
+            warnings: Vec::new(),
+        })
+    }
+}
+
+// ------------------------------------------- backup & restore helpers
+/// Open a connection on `path` with the same pragmas as
+/// [`Db::open`]. Used by restore to reopen the live database after
+/// its file has been replaced.
+fn open_connection_at(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    let _ = crate::paths::restrict_file_permissions(path);
+    Ok(conn)
+}
+
+/// Count files under `attachments_dir` that no attachment row
+/// references (relative path, `/`-separated, not in `rel_paths`).
+/// A missing directory counts as zero orphans.
+fn count_orphaned_attachment_files(attachments_dir: &Path, rel_paths: &[String]) -> usize {
+    use std::collections::HashSet;
+    let known: HashSet<&str> = rel_paths.iter().map(|s| s.as_str()).collect();
+    if !attachments_dir.is_dir() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut stack = vec![attachments_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                let rel = entry
+                    .path()
+                    .strip_prefix(attachments_dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if !known.contains(rel.as_str()) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Install a staged backup (a directory produced by
+/// `backup::validate_archive_to_dir`) as the live data:
+///
+/// * `database/techjournal.db` is copied to a temp file in the
+///   database directory and renamed over the live file (the old
+///   file and its `-wal`/`-shm` sidecars are removed first — the
+///   live connection has already been closed by the caller, which
+///   is what makes this safe on Windows, where an open file cannot
+///   be replaced).
+/// * `attachments/` is swapped by rename: the staged tree is
+///   copied to a fresh directory, the current tree is renamed
+///   aside, the fresh tree is renamed into place, and the old tree
+///   is deleted. The rename swap is the commit point for the
+///   attachment tree; a failure before it leaves the old tree in
+///   place, a failure after it is repaired by the caller's
+///   rollback (which reinstalls the safety backup the same way).
+/// * the queue file is installed the same way as the database
+///   (temp + rename), or removed when the backup has none — a
+///   restore replaces the queue, it never merges with it.
+///
+/// The database is installed LAST: it is the source of truth for
+/// which attachment files and queue lines exist. A crash between
+/// the attachment swap and the database install can still leave
+/// an inconsistent tree; that window is small, and the safety
+/// backup in `backups/` (written before the swap) is the recovery
+/// path — see `Db::restore_backup` and docs/BACKUP_AND_RESTORE.md.
+fn install_staged_backup(staging_dir: &Path, data_dir: &Path, db_path: &Path) -> Result<()> {
+    use crate::backup as bk;
+    let staged_db = staging_dir.join(bk::DATABASE_ENTRY_PATH);
+    if !staged_db.is_file() {
+        return Err(DbError::InvalidInput(format!(
+            "staged backup has no database file: {}",
+            staged_db.display()
+        )));
+    }
+    let attachments_dir = data_dir.join("attachments");
+    let staged_attachments = staging_dir.join("attachments");
+    let queue_path = data_dir.join("activity-queue").join("commands.jsonl");
+    let staged_queue = staging_dir.join(bk::QUEUE_ENTRY_PATH);
+
+    // Attachments first: copy the staged tree to a fresh directory
+    // in the data directory, then swap by rename.
+    let fresh_attachments = data_dir.join(format!("attachments.new-{}", new_uuid()));
+    let old_attachments = data_dir.join(format!("attachments.old-{}", new_uuid()));
+    if staged_attachments.is_dir() {
+        bk::copy_dir_recursive(&staged_attachments, &fresh_attachments)
+            .map_err(DbError::InvalidInput)?;
+    } else {
+        std::fs::create_dir_all(&fresh_attachments)?;
+    }
+    let attachments_swapped = (|| -> Result<()> {
+        if attachments_dir.exists() {
+            std::fs::rename(&attachments_dir, &old_attachments)?;
+        }
+        match std::fs::rename(&fresh_attachments, &attachments_dir) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Put the old tree back if it was moved aside.
+                if old_attachments.exists() {
+                    let _ = std::fs::rename(&old_attachments, &attachments_dir);
+                }
+                Err(e.into())
+            }
+        }
+    })();
+    if let Err(e) = attachments_swapped {
+        let _ = std::fs::remove_dir_all(&fresh_attachments);
+        return Err(e);
+    }
+    if old_attachments.exists() {
+        let _ = std::fs::remove_dir_all(&old_attachments);
+    }
+    let _ = crate::paths::restrict_dir_permissions(&attachments_dir);
+
+    // Queue: install, or remove when the backup has none.
+    let queue_dir = data_dir.join("activity-queue");
+    std::fs::create_dir_all(&queue_dir)?;
+    if staged_queue.is_file() {
+        let tmp_queue = queue_dir.join(format!(".commands.jsonl.tmp-{}", new_uuid()));
+        std::fs::copy(&staged_queue, &tmp_queue)?;
+        let _ = std::fs::remove_file(&queue_path);
+        if let Err(e) = std::fs::rename(&tmp_queue, &queue_path) {
+            let _ = std::fs::remove_file(&tmp_queue);
+            return Err(e.into());
+        }
+        let _ = crate::paths::restrict_file_permissions(&queue_path);
+    } else {
+        let _ = std::fs::remove_file(&queue_path);
+    }
+
+    // Database last (see the doc comment above).
+    let db_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(db_dir)?;
+    let tmp_db = db_dir.join(format!(".techjournal.db.tmp-{}", new_uuid()));
+    std::fs::copy(&staged_db, &tmp_db)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        let _ = std::fs::remove_file(sidecar);
+    }
+    if let Err(e) = std::fs::rename(&tmp_db, db_path) {
+        let _ = std::fs::remove_file(&tmp_db);
+        return Err(e.into());
+    }
+    let _ = crate::paths::restrict_file_permissions(db_path);
+    Ok(())
 }
 
 // ------------------------------------------- insert helpers (take &Connection)

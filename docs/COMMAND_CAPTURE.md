@@ -212,6 +212,95 @@ matching the hooks use (substring on command text, directory-boundary
 match on working directory, case-sensitive), over the commands
 currently loaded in the Activity list.
 
+## Pattern matching semantics
+
+Three different rules, depending on the list. All matching is
+case-sensitive everywhere — `SECRET` never matches `secret`, and
+`Passwd` never matches the `passwd` denylist entry.
+
+- **Built-in denylist — anchored at the start of the command.**
+  It matches the first word (or first two words) of the command as
+  typed: `passwd`, `aws configure`, `gcloud auth`, `az login`,
+  `vault login`, `gh auth`, `npm login`, `docker login`,
+  `security`. The shells implement the anchor slightly differently:
+  zsh/bash use shell `case` globs (`passwd*`, `aws\ configure*`),
+  which match anything starting with those characters — `passwdfoo`
+  matches, because there is no token boundary. PowerShell uses
+  `-cmatch` regexes requiring whitespace or end-of-line after the
+  matched words (`^(passwd|security)(\s|$)`), so `passwdfoo` does
+  **not** match there. That is a known minor inconsistency between
+  shells; the denylist is best-effort either way, and the bypasses
+  above apply to both.
+- **Your command exclusions (the block list) — unanchored
+  substring.** A pattern matches if it appears anywhere in the
+  command text, with no token boundaries: `secret` matches
+  `topsecret` and `echo $SECRET_KEY`. The rule is identical in
+  every layer — zsh/bash `case *"$pat"*`, PowerShell
+  `$cmd.Contains(...)` (ordinal), the Rust backend's `str::contains`
+  (used for the important lists too), and the Activity preview's
+  `.includes`. Note the asymmetry with the denylist: a block pattern
+  `passwd` also matches `sudo passwd`, because the substring can
+  start anywhere — which is why a block pattern is the reliable
+  tool for a secret the denylist misses.
+- **Your directory exclusions — exact directory or descendant.**
+  A pattern matches the directory itself or anything under it;
+  `/Users/you/secret` does **not** match the sibling
+  `/Users/you/secret-project`. Identical in every layer (hooks,
+  Rust `matches_directory_pattern`, Activity preview).
+- **Important lists — same as the exclusions.** Command patterns
+  are substring matches, directory patterns use the boundary rule,
+  evaluated once at ingestion; changing the lists never changes
+  stars on commands already captured.
+
+The Ignore list (below) deliberately uses a fourth rule —
+command-token prefix matching — because substring matching is too
+blunt for hiding routine commands: ignoring `ls` by substring
+would also hide `gls` and `false`. See the Ignore list section.
+
+## Ignore list
+
+From **Settings → Ignore**, add command patterns for routine
+commands you do not want cluttering the Activity view (`ls`, `cd`,
+`pwd`, `git fetch`). Ignored commands are **still captured and
+stored** — they are only hidden from the normal Activity view, and
+you can see them again with the "Show ignored" toggle in Activity.
+This is the difference from the block list: blocked commands are
+never recorded at all, ignored commands are recorded but hidden.
+
+Matching is **command-token prefix matching**, not substring:
+
+- The command and the pattern are both split into tokens on
+  whitespace, respecting single and double quotes (a quoted segment
+  is one token; the quotes themselves are not part of the token).
+- A pattern matches when its tokens match the beginning of the
+  command's tokens, token for token, case-sensitively.
+- Arguments after the matched prefix do not affect the match.
+
+| Pattern | Command | Match |
+|---|---|---|
+| `ls` | `ls -la` | Yes |
+| `ls` | `gls -la` | No |
+| `git fetch` | `git fetch origin` | Yes |
+| `git fetch` | `git pull origin` | No |
+| `git fetch` | `git fetch-all` | No |
+| `git` | `git status` | Yes |
+
+So you can ignore `git fetch` without hiding `git pull`. Two
+limits of the tokenizer, by design: it does not strip a leading
+`sudo` or an environment assignment, so `sudo passwd` does not
+match the pattern `passwd` (use `sudo passwd` as the pattern); and
+it does not split pipelines or `&&` chains, so a pattern only ever
+matches the first command in the line. The detail view's "Ignore
+similar commands" action prefills the command's first token — the
+executable — and its live preview shows exactly which loaded
+commands the pattern would hide, so you can extend it (e.g. to
+`git fetch`) before saving.
+
+Ignore patterns live in the same Settings store as the block and
+important lists. The shell hooks never see them: nothing is
+excluded at capture time, so the hooks need no ignore state, and a
+backup restores them with the rest of the settings.
+
 ## Important commands (stars)
 
 From **Settings → Important**, add command patterns (substring) or

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
+import { commandMatchesIgnore } from "../lib/commandTokens";
 import { formatDate, formatTime, localDayKey } from "../lib/dates";
 import {
   entryTypeLabel,
@@ -109,6 +110,23 @@ export default function ActivityPage({
   const [queued, setQueued] = useState(0);
   const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
   const [busy, setBusy] = useState(false);
+  // Ignore patterns, for marking ignored rows when "Show ignored"
+  // is on. The backend does the actual filtering (in
+  // `list_command_activity`), so this state is display-only: it
+  // only decides which loaded rows get the Ignored badge. It is
+  // refreshed with every list load and whenever a detail view
+  // closes, so an ignore rule saved from a detail view is reflected
+  // as soon as the user is back on the list.
+  const [ignorePatterns, setIgnorePatterns] = useState<string[]>([]);
+  const refreshIgnorePatterns = useCallback(async () => {
+    try {
+      const s = await api.getCollectionSettings();
+      setIgnorePatterns(s.ignore_commands);
+    } catch {
+      // The list still loads without them — ignored rows just
+      // won't be badged until the next successful load.
+    }
+  }, []);
   // Link panel: which kind of target the selection is being linked
   // to, the loaded candidates, and the chosen target. The panel is
   // also the confirmation step — it names the target and the number
@@ -214,7 +232,8 @@ export default function ActivityPage({
     setDrainInfo(null);
     setLinkNotice(null);
     load(0, false);
-  }, [load, refreshToken]);
+    refreshIgnorePatterns();
+  }, [load, refreshToken, refreshIgnorePatterns]);
 
   const groups = useMemo<CommandGroup[]>(() => {
     const byDay = new Map<string, CommandGroup>();
@@ -505,14 +524,30 @@ export default function ActivityPage({
         commandId={selectedId}
         devicesById={devicesById}
         visibleCommands={rows}
-        onBack={() => setSelectedId(null)}
+        onBack={() => {
+          setSelectedId(null);
+          refreshIgnorePatterns();
+        }}
         onDeleted={() => {
           setSelectedId(null);
           load(0, false);
+          refreshIgnorePatterns();
           onChanged();
         }}
-        onStarred={() => load(0, false)}
-        onSettingsChanged={onChanged}
+        onStarred={() => {
+          load(0, false);
+          refreshIgnorePatterns();
+        }}
+        onSettingsChanged={() => {
+          // An ignore rule saved from the detail view changes which
+          // rows this list shows, so the list must reload — unlike
+          // a block rule, which only affects future collection.
+          // (A block save reloads too; harmless, and it keeps the
+          // one handler for both editors.)
+          refreshIgnorePatterns();
+          load(0, false);
+          onChanged();
+        }}
       />
     );
   }
@@ -644,6 +679,20 @@ export default function ActivityPage({
         >
           ★ Important
         </button>
+        <button
+          type="button"
+          className={`filter-toggle${filters.include_ignored ? " is-active" : ""}`}
+          aria-pressed={filters.include_ignored ?? false}
+          onClick={() =>
+            setFilters((f) => ({
+              ...f,
+              include_ignored: f.include_ignored ? null : true,
+            }))
+          }
+          title="Show commands hidden by the Ignore list"
+        >
+          Show ignored
+        </button>
       </div>
 
       {error && (
@@ -658,10 +707,25 @@ export default function ActivityPage({
       {loading ? (
         <p className="status-line">Loading commands…</p>
       ) : rows.length === 0 ? (
-        <EmptyState
-          title="No commands captured yet"
-          body="Enable collection in Settings, install a shell integration, and run a command in your terminal. Captured commands appear here — nothing is turned into a journal entry automatically."
-        />
+        <>
+          {ignorePatterns.length > 0 && !filters.include_ignored && (
+            <p className="status-line">
+              Ignore patterns are active — matching commands are hidden from
+              this list, not deleted.{" "}
+              <button
+                type="button"
+                className="btn btn-small"
+                onClick={() => setFilters((f) => ({ ...f, include_ignored: true }))}
+              >
+                Show ignored
+              </button>
+            </p>
+          )}
+          <EmptyState
+            title="No commands captured yet"
+            body="Enable collection in Settings, install a shell integration, and run a command in your terminal. Captured commands appear here — nothing is turned into a journal entry automatically."
+          />
+        </>
       ) : (
         <>
           <div className="list-toolbar">
@@ -918,6 +982,12 @@ export default function ActivityPage({
                         >
                           {c.important ? "★" : ""}
                         </span>
+                        {filters.include_ignored &&
+                          commandMatchesIgnore(c.command_text, ignorePatterns) && (
+                            <span className="command-ignored" title="Hidden from the normal Activity view by an ignore pattern">
+                              Ignored
+                            </span>
+                          )}
                         <span className="command-time">{formatTime(c.occurred_at)}</span>
                         <span
                           className={`command-status${

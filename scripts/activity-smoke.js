@@ -146,6 +146,7 @@ async function main() {
           exclude_directories: ["/private"],
           important_commands: ["terraform apply"],
           important_directories: ["/Users/chashu/infra"],
+          ignore_commands: [],
         },
         queued: 2,
         integrations: [
@@ -170,12 +171,49 @@ async function main() {
         tj[flag] = 0;
         return new Promise((r) => setTimeout(r, ms));
       }
+      // Token-prefix matching for the Ignore list — a small mirror of
+      // the Rust matcher (db.rs) and src/lib/commandTokens.ts, so the
+      // stubbed list filters like the real backend does. The stub
+      // implements the rule, so these checks verify the frontend
+      // wiring (toggle, badge, Settings/detail flows); the Rust
+      // tests verify the real matching semantics.
+      function tokenize(text) {
+        const tokens = [];
+        let current = "";
+        let inToken = false;
+        let quote = null;
+        for (const ch of text) {
+          if (quote !== null) {
+            if (ch === quote) quote = null;
+            else current += ch;
+          } else if (ch === "'" || ch === '"') {
+            quote = ch;
+            inToken = true;
+          } else if (/\s/.test(ch)) {
+            if (inToken) { tokens.push(current); current = ""; inToken = false; }
+          } else {
+            current += ch;
+            inToken = true;
+          }
+        }
+        if (inToken) tokens.push(current);
+        return tokens;
+      }
+      function matchesTokenPrefix(commandText, pattern) {
+        const p = tokenize(pattern);
+        if (p.length === 0) return false;
+        const c = tokenize(commandText);
+        return p.length <= c.length && p.every((t, i) => c[i] === t);
+      }
       function filterCommands(filters) {
         let rows = tj.commands.slice().sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1));
         if (filters.device_id) rows = rows.filter((c) => c.device_id === filters.device_id);
         if (filters.shell) rows = rows.filter((c) => c.shell === filters.shell);
         if (filters.status) rows = rows.filter((c) => c.status === filters.status);
         if (filters.important_only) rows = rows.filter((c) => c.important);
+        if (!filters.include_ignored && (tj.settings.ignore_commands || []).length) {
+          rows = rows.filter((c) => !tj.settings.ignore_commands.some((p) => matchesTokenPrefix(c.command_text, p)));
+        }
         if (filters.query) {
           const q = filters.query.toLowerCase();
           rows = rows.filter(
@@ -300,6 +338,9 @@ async function main() {
               tj.settings.important_commands = args.importantCommands;
               tj.settings.important_directories = args.importantDirectories;
               return { ...tj.settings };
+            case "set_ignore_patterns":
+              tj.settings.ignore_commands = args.ignoreCommands;
+              return { ...tj.settings };
             case "set_command_activity_important": {
               const row = tj.commands.find((c) => c.id === args.id);
               if (!row) return false;
@@ -380,6 +421,12 @@ async function main() {
               return before - tj.commands.length;
             }
             case "clear_command_activity": { const n = tj.commands.length; tj.commands = []; return n; }
+            // --- backup & restore (stubbed: no real files involved)
+            case "pick_backup_destination": return "/Users/chashu/backups/techjournal-backup-2026-12-06.tjbackup";
+            case "create_backup": return { path: args.destination, created_at: "2026-12-06T10:00:00Z", schema_version: 9, database_size_bytes: 123456, attachment_count: 2, attachment_bytes: 7890, queue_included: true, orphaned_attachment_files: 0, total_size_bytes: 131346 };
+            case "pick_backup_file": return "/Users/chashu/backups/techjournal-backup-2026-12-06.tjbackup";
+            case "inspect_backup": return { format_version: 1, app_version: "0.1.0", schema_version: 9, created_at: "2026-12-06T10:00:00Z", database_size_bytes: 123456, attachment_count: 2, attachment_bytes: 7890, queue_included: true, queue_size_bytes: 120, total_size_bytes: 131346, record_counts: { journal_entries: 4, experiment_sessions: 3, command_activity: 110 }, file_size_bytes: 132000 };
+            case "restore_backup": tj.restored = true; return { schema_version: 9, migrated_from: null, restored_from_created_at: "2026-12-06T10:00:00Z", attachment_count: 2, record_counts: { journal_entries: 4 }, pre_restore_backup_path: "/Users/chashu/Library/Application Support/TechJournal/backups/pre-restore-backup.tjbackup", warnings: [] };
             case "list_journal_entries_filtered": return tj.entries;
             case "list_shell_integrations": return tj.integrations;
             case "install_shell_integration": return tj.integrations.find((i) => i.shell === args.shell);
@@ -469,10 +516,10 @@ async function main() {
     // --- stars: markers, Important-only filter, manual star from detail
     const starCount = await page.locator(".command-star", { hasText: "★" }).count();
     check("starred rows show a star marker", starCount === 2, `got ${starCount}`);
-    await page.locator(".filter-toggle").click();
+    await page.getByRole("button", { name: "★ Important" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 2, null, { timeout: 5000 });
     check("Important filter narrows to starred rows", true);
-    await page.locator(".filter-toggle").click();
+    await page.getByRole("button", { name: "★ Important" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 12, null, { timeout: 5000 });
     check("Important filter off restores all rows", true);
     await page.locator(".command-main", { hasText: "git pull" }).first().click();
@@ -648,6 +695,72 @@ async function main() {
     await page.getByRole("button", { name: "Remove important pattern rm -rf" }).click();
     await page.waitForFunction(() => !document.querySelector("main").textContent.includes("rm -rf"), null, { timeout: 5000 });
     check("settings remove important pattern", true);
+
+    // --- ignore list: Settings add, Activity hides, Show ignored
+    // reveals with a badge, detail action + remove-from-detail.
+    // At this point 10 commands remain (cmd-1/cmd-2 bulk-deleted).
+    const ignoreSection = page.locator(".settings-section", { hasText: "Ignore" });
+    const ignoreText = await ignoreSection.textContent();
+    check("ignore section explains hidden-not-deleted", /still captured and stored/.test(ignoreText) && /Show ignored/.test(ignoreText), ignoreText.slice(0, 200));
+    await ignoreSection.locator("#ignore-command").fill("ls");
+    await ignoreSection.getByRole("button", { name: "Add" }).click();
+    await page.getByRole("button", { name: "Remove ignore pattern ls" }).waitFor({ timeout: 5000 });
+    check("settings add ignore pattern", true);
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    n = await page.locator(".command-row").count();
+    check("ignored command hidden from Activity", n === 9, `rows ${n}`);
+    check("hidden row is the ls one", (await page.locator(".command-row").allTextContents()).every((t) => !t.includes("ls -la")));
+    // Show ignored reveals it again, badged.
+    await page.getByRole("button", { name: "Show ignored" }).click();
+    await page.locator(".command-row", { hasText: "ls -la" }).first().waitFor({ timeout: 5000 });
+    n = await page.locator(".command-row").count();
+    check("show ignored reveals the row", n === 10, `rows ${n}`);
+    check("ignored row carries the badge", (await page.locator(".command-ignored").count()) === 1);
+    await page.getByRole("button", { name: "Show ignored" }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 9, null, { timeout: 5000 });
+    check("hiding again removes the row", true);
+    // Detail action: prefill is the first token, preview counts
+    // token-prefix matches over the loaded rows.
+    await page.locator(".command-main", { hasText: "git pull" }).first().click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "Ignore similar commands" }).click();
+    const ignoreDraft = await page.locator("#ignore-draft").inputValue();
+    check("ignore editor prefilled with first token", ignoreDraft === "git", JSON.stringify(ignoreDraft));
+    const ignorePreview = await page.locator(".exclusion-editor .field-hint").first().textContent();
+    check("ignore preview counts token-prefix matches", /Would hide 2 of 9 commands/.test(ignorePreview), ignorePreview);
+    await page.getByRole("button", { name: "Add to ignore list" }).click();
+    const ignoreNote = await page.locator(".detail .status-line").last().textContent();
+    check("ignore save confirms, stored-not-deleted", /Added to the ignore list/.test(ignoreNote) && /stay stored/.test(ignoreNote), ignoreNote);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 7, null, { timeout: 5000 });
+    check("git commands hidden after detail ignore", true);
+    // Show ignored, reopen the git pull detail: it reports the
+    // pattern hiding it, and removing the pattern re-shows it.
+    await page.getByRole("button", { name: "Show ignored" }).click();
+    await page.locator(".command-main", { hasText: "git pull" }).first().click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    const hiddenNote = await page.locator(".detail").textContent();
+    check("detail reports the hiding pattern", /hidden from Activity by ignore pattern/.test(hiddenNote) && hiddenNote.includes("“git”"), hiddenNote.slice(0, 300));
+    await page.getByRole("button", { name: "Remove that pattern" }).click();
+    await page.locator(".detail .status-line", { hasText: "Removed" }).waitFor({ timeout: 5000 });
+    check("detail remove-pattern restores visibility", true);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    // Back on the list with "Show ignored" still on: 10 rows, the
+    // ls row still badged, git rows plain again.
+    n = await page.locator(".command-row").count();
+    check("git rows visible again, ls still ignored", n === 10 && (await page.locator(".command-ignored").count()) === 1, `rows ${n}`);
+    // Clean up: remove the ls pattern in Settings; all 10 return.
+    await page.locator(".nav-item", { hasText: "Settings" }).click();
+    await page.getByRole("button", { name: "Remove ignore pattern ls" }).click();
+    await page.waitForFunction(() => !document.querySelector("main").textContent.includes("Remove ignore pattern ls"), null, { timeout: 5000 });
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    n = await page.locator(".command-row").count();
+    check("removing ignore pattern restores the row", n === 10, `rows ${n}`);
+    check("no ignored badges after cleanup", (await page.locator(".command-ignored").count()) === 0);
+
     await page.screenshot({ path: `${SHOTS}/settings.png` });
 
     // --- collecting dot + disable still work
@@ -1240,6 +1353,45 @@ async function main() {
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 110, null, { timeout: 5000 });
     const m3Rows = await page.locator(".command-row").count();
     check("double Show More appends the page once", m3Rows === 110, `got ${m3Rows}`);
+
+    // --- backup & restore section (stubbed backend)
+    await page.locator(".nav-item", { hasText: "Settings" }).click();
+    await page.locator(".settings-section h3", { hasText: "Backup and Restore" }).waitFor({ timeout: 5000 });
+    const backupSection = page.locator(".settings-section", { hasText: "Backup and Restore" });
+    check("backup section explains what is included", (await backupSection.textContent()).includes("journal entries and tags"));
+    check("backup section warns backups are not encrypted", /not encrypted/.test(await backupSection.textContent()));
+    await backupSection.getByRole("button", { name: "Create Backup" }).click();
+    await page.waitForFunction(
+      () => document.querySelector("main").textContent.includes("Backup created and verified"),
+      null, { timeout: 5000 },
+    );
+    check("create backup reports the verified file", true);
+    await backupSection.getByRole("button", { name: "Restore Backup…" }).click();
+    await page.waitForFunction(
+      () => document.querySelector("main").textContent.includes("4 journal entries"),
+      null, { timeout: 5000 },
+    );
+    check("restore shows a preview before confirming", true);
+    // Cancel first: the preview goes away and nothing is restored.
+    await backupSection.getByRole("button", { name: "Cancel" }).click();
+    await page.waitForFunction(
+      () => !document.querySelector("main").textContent.includes("4 journal entries"),
+      null, { timeout: 5000 },
+    );
+    check("restore preview cancel leaves data alone", (await page.evaluate(() => !window.__tj.restored)));
+    await backupSection.getByRole("button", { name: "Restore Backup…" }).click();
+    await page.waitForFunction(
+      () => document.querySelector("main").textContent.includes("4 journal entries"),
+      null, { timeout: 5000 },
+    );
+    // The native confirm is auto-accepted by the smoke harness.
+    await backupSection.getByRole("button", { name: "Restore this backup" }).click();
+    await page.waitForFunction(
+      () => document.querySelector("main").textContent.includes("Restore complete"),
+      null, { timeout: 5000 },
+    );
+    check("restore completes and reports the safety copy", (await page.evaluate(() => !!window.__tj.restored)) && (await page.locator("main").textContent()).includes("pre-restore-backup.tjbackup"));
+    check("restore confirm dialog appeared", dialogs.some((m) => /REPLACED/.test(m)), JSON.stringify(dialogs.slice(-3)));
 
     // --- clear all (last, destructive to the stub)
     await page.locator(".nav-item", { hasText: "Activity" }).click();

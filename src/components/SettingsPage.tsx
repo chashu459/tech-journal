@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import type {
+  BackupInfo,
+  BackupReport,
   CollectionSettings,
   QueueDrainReport,
+  RestoreReport,
   ShellIntegrationStatus,
 } from "../lib/types";
 
@@ -42,7 +45,12 @@ export default function SettingsPage({
   const [newDirectoryPattern, setNewDirectoryPattern] = useState("");
   const [newImportantCommand, setNewImportantCommand] = useState("");
   const [newImportantDirectory, setNewImportantDirectory] = useState("");
+  const [newIgnorePattern, setNewIgnorePattern] = useState("");
   const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupMessage, setBackupMessage] = useState<string | null>(null);
+  const [backupPreview, setBackupPreview] = useState<BackupInfo | null>(null);
+  const [backupPreviewPath, setBackupPreviewPath] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -221,6 +229,33 @@ export default function SettingsPage({
     }
   }
 
+  async function saveIgnorePatterns(ignoreCommands: string[]) {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setIgnorePatterns(ignoreCommands);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function addIgnorePattern() {
+    if (!settings) return;
+    const value = newIgnorePattern.trim();
+    if (!value) return;
+    if (settings.ignore_commands.includes(value)) return;
+    saveIgnorePatterns([...settings.ignore_commands, value]);
+    setNewIgnorePattern("");
+  }
+
+  function removeIgnorePattern(value: string) {
+    if (!settings) return;
+    saveIgnorePatterns(settings.ignore_commands.filter((p) => p !== value));
+  }
+
   async function drainNow() {
     setBusy(true);
     setError(null);
@@ -231,6 +266,88 @@ export default function SettingsPage({
       setError(String(e));
     } finally {
       setBusy(false);
+    }
+  }
+
+  function formatBytes(n: number): string {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function backupSummary(info: {
+    created_at: string;
+    schema_version: number;
+    record_counts: Record<string, number>;
+    attachment_count: number;
+    queue_included: boolean;
+  }): string {
+    const counts = info.record_counts;
+    const entries = counts["journal_entries"] ?? 0;
+    const sessions = counts["experiment_sessions"] ?? 0;
+    const commands = counts["command_activity"] ?? 0;
+    return `Created ${info.created_at} (schema v${info.schema_version}): ${entries} journal ${entries === 1 ? "entry" : "entries"}, ${sessions} experiment ${sessions === 1 ? "session" : "sessions"}, ${commands} captured ${commands === 1 ? "command" : "commands"}, ${info.attachment_count} ${info.attachment_count === 1 ? "attachment" : "attachments"}${info.queue_included ? ", plus commands still waiting in the queue" : ""}.`;
+  }
+
+  async function createBackup() {
+    setBackupBusy(true);
+    setBackupMessage(null);
+    setError(null);
+    try {
+      const destination = await api.pickBackupDestination();
+      if (!destination) return; // User cancelled the dialog.
+      const report: BackupReport = await api.createBackup(destination);
+      setBackupMessage(
+        `Backup created and verified: ${report.path} — ${report.attachment_count} ${report.attachment_count === 1 ? "attachment" : "attachments"}, ${formatBytes(report.total_size_bytes)} total${report.queue_included ? ", including commands still waiting in the queue" : ""}${report.orphaned_attachment_files > 0 ? `. Note: ${report.orphaned_attachment_files} unreferenced file(s) in the attachments folder were not included` : ""}. Store it somewhere safe — it is not encrypted.`,
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function pickBackupToRestore() {
+    setBackupBusy(true);
+    setBackupMessage(null);
+    setError(null);
+    try {
+      const path = await api.pickBackupFile();
+      if (!path) return; // User cancelled the dialog.
+      const info = await api.inspectBackup(path);
+      setBackupPreview(info);
+      setBackupPreviewPath(path);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBackupBusy(false);
+    }
+  }
+
+  async function confirmRestore() {
+    if (!backupPreview || !backupPreviewPath) return;
+    if (
+      !window.confirm(
+        "Restore this backup? Your current journal entries, sessions, captured commands, settings, and attachments will be REPLACED with the backup's contents. Anything created since the backup was made will be lost. A safety copy of your current data is kept in the app's backups folder first.",
+      )
+    ) {
+      return;
+    }
+    setBackupBusy(true);
+    setBackupMessage(null);
+    setError(null);
+    try {
+      const report: RestoreReport = await api.restoreBackup(backupPreviewPath);
+      setBackupPreview(null);
+      setBackupPreviewPath(null);
+      setBackupMessage(
+        `Restore complete: data from ${report.restored_from_created_at} is now live${report.migrated_from !== null ? ` (backup schema v${report.migrated_from} migrated to v${report.schema_version})` : ""}. A safety copy of your previous data was kept at ${report.pre_restore_backup_path}.${report.warnings.length > 0 ? ` Warning: ${report.warnings.join(" ")}` : ""}`,
+      );
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBackupBusy(false);
     }
   }
 
@@ -486,6 +603,63 @@ export default function SettingsPage({
       </section>
 
       <section className="settings-section">
+        <h3>Ignore</h3>
+        <p>
+          Commands starting with one of these patterns are still captured and
+          stored, but hidden from the normal Activity view — use the “Show
+          ignored” toggle in Activity to see them again. Patterns match the
+          start of the command, token by token: <code>git fetch</code> hides{" "}
+          <code>git fetch origin</code> but not <code>git pull</code> or{" "}
+          <code>git fetch-all</code>. This is different from the block list
+          above: blocked commands are never recorded at all. Removing a
+          pattern makes matching commands visible again immediately.
+        </p>
+        <div className="form-row">
+          <label htmlFor="ignore-command">Command starts with</label>
+          <div className="tag-input-row">
+            <input
+              id="ignore-command"
+              type="text"
+              value={newIgnorePattern}
+              onChange={(e) => setNewIgnorePattern(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addIgnorePattern();
+                }
+              }}
+              placeholder="e.g. ls"
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={addIgnorePattern}
+              disabled={busy || !newIgnorePattern.trim()}
+            >
+              Add
+            </button>
+          </div>
+        </div>
+        <div className="exclusion-list">
+          {settings.ignore_commands.map((p) => (
+            <span key={p} className="tag-pill">
+              {p}
+              <button
+                type="button"
+                onClick={() => removeIgnorePattern(p)}
+                aria-label={`Remove ignore pattern ${p}`}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+          {settings.ignore_commands.length === 0 && (
+            <span className="field-hint">No ignore patterns.</span>
+          )}
+        </div>
+      </section>
+
+      <section className="settings-section">
         <h3>Important</h3>
         <p>
           Commands containing one of these patterns, or run under one of these
@@ -600,6 +774,73 @@ export default function SettingsPage({
           as part of any other command is stored like any other command text — use
           exclusions above, pause collection, or delete the record afterwards.
         </p>
+      </section>
+
+      <section className="settings-section">
+        <h3>Backup and Restore</h3>
+        <p>
+          A backup is a single portable file holding a verified copy of your
+          database — journal entries and tags, experiment sessions and
+          outcomes, change records and configuration history, devices,
+          captured commands and their links to entries and sessions,
+          application settings and exclusions, and every attachment file —
+          plus any commands still waiting in the queue. Restoring replaces
+          your current data with the backup; it never merges.
+        </p>
+        <p>
+          <strong>
+            Backups contain private data, including captured command text,
+            and are not encrypted. Store them somewhere only you can reach.
+          </strong>
+        </p>
+        <div className="btn-row">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={createBackup}
+            disabled={backupBusy}
+          >
+            {backupBusy ? "Working…" : "Create Backup"}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={pickBackupToRestore}
+            disabled={backupBusy}
+          >
+            Restore Backup…
+          </button>
+        </div>
+        {backupPreview && backupPreviewPath && (
+          <div>
+            <p className="status-line">{backupSummary(backupPreview)}</p>
+            <p className="field-hint">
+              File: {backupPreviewPath} ({formatBytes(backupPreview.file_size_bytes)})
+            </p>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={confirmRestore}
+                disabled={backupBusy}
+              >
+                Restore this backup
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setBackupPreview(null);
+                  setBackupPreviewPath(null);
+                }}
+                disabled={backupBusy}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {backupMessage && <p className="status-line">{backupMessage}</p>}
       </section>
 
       <section className="settings-section">

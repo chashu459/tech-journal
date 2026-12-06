@@ -28,6 +28,7 @@ fn settings_enabled() -> CollectionSettings {
         exclude_directories: vec!["/private/secret".to_string()],
         important_commands: vec![],
         important_directories: vec![],
+        ignore_commands: vec![],
     }
 }
 
@@ -276,6 +277,7 @@ fn state_files_carry_settings_in_both_shell_syntaxes() {
         exclude_directories: vec!["/tmp/x".to_string()],
         important_commands: vec![],
         important_directories: vec![],
+        ignore_commands: vec![],
     };
     write_collection_state_files(&settings, &sb.shell_dir).unwrap();
     let sh = std::fs::read_to_string(sb.shell_dir.join("collection-state.sh")).unwrap();
@@ -633,6 +635,7 @@ fn hooks_record_nothing_when_disabled_or_paused() {
                 exclude_directories: vec![],
                 important_commands: vec![],
                 important_directories: vec![],
+                ignore_commands: vec![],
             },
         ),
         (
@@ -644,6 +647,7 @@ fn hooks_record_nothing_when_disabled_or_paused() {
                 exclude_directories: vec![],
                 important_commands: vec![],
                 important_directories: vec![],
+                ignore_commands: vec![],
             },
         ),
     ] {
@@ -721,6 +725,7 @@ fn directory_exclusion_respects_segment_boundaries_in_live_shells() {
             exclude_directories: vec![secret.to_string_lossy().to_string()],
             important_commands: vec![],
             important_directories: vec![],
+            ignore_commands: vec![],
         };
         let (rows, stderr) = run_live_shell_with_settings(
             &sb,

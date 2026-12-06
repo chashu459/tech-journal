@@ -301,6 +301,9 @@ export interface CommandFilters {
   status?: string | null;
   /** Only starred commands. */
   important_only?: boolean | null;
+  /** Include commands hidden by the ignore list. Absent/false:
+   * ignored commands are excluded from the list. */
+  include_ignored?: boolean | null;
   query?: string | null;
   date_from?: string | null;
   date_to?: string | null;
@@ -340,6 +343,10 @@ export interface CollectionSettings {
   important_commands: string[];
   /** Directory prefixes: a command run under any of these is starred at ingestion. */
   important_directories: string[];
+  /** Token-prefix patterns: a command whose tokens start with any of
+   * these is hidden from the normal Activity view. Display-only —
+   * the commands are still captured and stored. */
+  ignore_commands: string[];
 }
 
 export interface QueueDrainReport {
@@ -402,4 +409,44 @@ export const SESSION_TERMINAL_STATUSES = ["successful", "failed", "abandoned"];
 
 export function isSessionClosed(status: string): boolean {
   return status !== "in_progress";
+}
+
+/** Read-only preview of a backup file (from `inspect_backup`). */
+export interface BackupInfo {
+  format_version: number;
+  app_version: string;
+  schema_version: number;
+  created_at: string;
+  database_size_bytes: number;
+  attachment_count: number;
+  attachment_bytes: number;
+  queue_included: boolean;
+  queue_size_bytes: number;
+  total_size_bytes: number;
+  record_counts: Record<string, number>;
+  file_size_bytes: number;
+}
+
+/** Result of a successful `create_backup`. */
+export interface BackupReport {
+  path: string;
+  created_at: string;
+  schema_version: number;
+  database_size_bytes: number;
+  attachment_count: number;
+  attachment_bytes: number;
+  queue_included: boolean;
+  orphaned_attachment_files: number;
+  total_size_bytes: number;
+}
+
+/** Result of a successful `restore_backup`. */
+export interface RestoreReport {
+  schema_version: number;
+  migrated_from: number | null;
+  restored_from_created_at: string;
+  attachment_count: number;
+  record_counts: Record<string, number>;
+  pre_restore_backup_path: string;
+  warnings: string[];
 }

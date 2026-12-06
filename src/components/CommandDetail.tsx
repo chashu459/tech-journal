@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
+import {
+  commandMatchesIgnore,
+  firstCommandToken,
+  matchesTokenPrefix,
+} from "../lib/commandTokens";
 import { formatDateTime } from "../lib/dates";
 import {
   commandStatusLabel,
@@ -57,6 +62,17 @@ export default function CommandDetail({
   const [draft, setDraft] = useState("");
   const [savedNote, setSavedNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // Ignore editor: parallel to the blocklist editor above, but for
+  // the display-only Ignore list. The prefill is the command's
+  // first token (the executable) — the full command text would be
+  // too specific under token-prefix matching, and the first token
+  // is the "routine command" the user means to hide. The preview
+  // uses token-prefix matching, so the user can extend it (e.g. to
+  // `git fetch`) and see the effect before saving.
+  const [ignoreEditor, setIgnoreEditor] = useState(false);
+  const [ignoreDraft, setIgnoreDraft] = useState("");
+  const [ignoreNote, setIgnoreNote] = useState<string | null>(null);
+  const [ignoreSaving, setIgnoreSaving] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -130,6 +146,73 @@ export default function CommandDetail({
         ? command.command_text
         : (command.working_directory ?? ""),
     );
+  }
+
+  function openIgnoreEditor() {
+    if (!command) return;
+    setIgnoreNote(null);
+    setIgnoreEditor(true);
+    setIgnoreDraft(firstCommandToken(command.command_text));
+  }
+
+  /** How many of the loaded commands this ignore draft would hide,
+   * under token-prefix matching — mirroring `matches_token_prefix`
+   * in the Rust backend. Unlike the block preview, the current
+   * command is counted too: it is the example the user is looking
+   * at, and hiding it is the point. */
+  function ignorePreview(pattern: string) {
+    if (!pattern) return { count: 0, example: null as string | null };
+    const matched = visibleCommands.filter((c) =>
+      matchesTokenPrefix(c.command_text, pattern),
+    );
+    const other = matched.find((c) => c.id !== command?.id);
+    return { count: matched.length, example: other?.command_text ?? null };
+  }
+
+  async function saveIgnore() {
+    if (!settings) return;
+    const value = ignoreDraft.trim();
+    if (!value) return;
+    if (settings.ignore_commands.includes(value)) {
+      setIgnoreNote(`“${value}” is already in the ignore list.`);
+      setIgnoreEditor(false);
+      return;
+    }
+    setIgnoreSaving(true);
+    setError(null);
+    try {
+      const next = [...settings.ignore_commands, value];
+      await api.setIgnorePatterns(next);
+      setSettings({ ...settings, ignore_commands: next });
+      setIgnoreNote(
+        `Added to the ignore list — commands starting with “${value}” stay stored but are hidden from the normal Activity view. Use “Show ignored” in Activity to see them again.`,
+      );
+      setIgnoreEditor(false);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setIgnoreSaving(false);
+    }
+  }
+
+  /** Remove one pattern from the ignore list (used when this very
+   * command is currently hidden by it). */
+  async function removeIgnorePattern(value: string) {
+    if (!settings) return;
+    setIgnoreSaving(true);
+    setError(null);
+    try {
+      const next = settings.ignore_commands.filter((p) => p !== value);
+      await api.setIgnorePatterns(next);
+      setSettings({ ...settings, ignore_commands: next });
+      setIgnoreNote(`Removed “${value}” from the ignore list — matching commands are visible in Activity again.`);
+      onSettingsChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setIgnoreSaving(false);
+    }
   }
 
   /** How many of the loaded commands this draft would exclude,
@@ -361,6 +444,112 @@ export default function CommandDetail({
           </div>
         )}
         {savedNote && <p className="status-line">{savedNote}</p>}
+      </section>
+
+      <section>
+        <h3>Ignore list</h3>
+        <p className="field-hint">
+          Hide similar commands from the normal Activity view without
+          deleting them or stopping collection. Ignored commands stay
+          stored — use “Show ignored” in Activity to see them again.
+          This is different from blocking above: blocked commands are
+          never recorded at all.
+        </p>
+        {!settings ? (
+          <p className="field-hint">Collection settings could not be loaded.</p>
+        ) : (
+          <>
+            {(() => {
+              const ignoredBy =
+                settings.ignore_commands.find((p) =>
+                  commandMatchesIgnore(command.command_text, [p]),
+                ) ?? null;
+              return ignoredBy ? (
+                <p className="field-hint">
+                  This command is currently hidden from Activity by ignore
+                  pattern “{ignoredBy}”.{" "}
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    onClick={() => removeIgnorePattern(ignoredBy)}
+                    disabled={ignoreSaving}
+                  >
+                    Remove that pattern
+                  </button>
+                </p>
+              ) : null;
+            })()}
+            {ignoreEditor ? (
+              <div className="exclusion-editor">
+                <label htmlFor="ignore-draft">
+                  Ignore future commands starting with
+                </label>
+                <input
+                  id="ignore-draft"
+                  type="text"
+                  value={ignoreDraft}
+                  onChange={(e) => setIgnoreDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      saveIgnore();
+                    }
+                    if (e.key === "Escape") setIgnoreEditor(false);
+                  }}
+                />
+                {(() => {
+                  const preview = ignorePreview(ignoreDraft.trim());
+                  if (!ignoreDraft.trim()) return null;
+                  return (
+                    <>
+                      <p className="field-hint">
+                        Would hide {preview.count} of {visibleCommands.length} commands
+                        shown here
+                        {preview.example ? `, e.g. “${preview.example}”` : ""}.
+                      </p>
+                      {preview.count >= 5 && (
+                        <p className="warning-line">
+                          Broad pattern — this would also hide {preview.count - 1} other
+                          {preview.count - 1 === 1 ? " command" : " commands"} shown here.
+                          Narrow it down if that is not what you want.
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
+                <p className="field-hint">
+                  Token-prefix matching: “git fetch” hides “git fetch origin” but
+                  not “git pull” or “git fetch-all”.
+                </p>
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => saveIgnore()}
+                    disabled={ignoreSaving || !ignoreDraft.trim()}
+                  >
+                    Add to ignore list
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setIgnoreEditor(false)}
+                    disabled={ignoreSaving}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="btn-row">
+                <button type="button" className="btn" onClick={openIgnoreEditor}>
+                  Ignore similar commands
+                </button>
+              </div>
+            )}
+            {ignoreNote && <p className="status-line">{ignoreNote}</p>}
+          </>
+        )}
       </section>
 
       <section>

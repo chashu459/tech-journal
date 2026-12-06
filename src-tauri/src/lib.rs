@@ -6,6 +6,7 @@
 //! The frontend never touches the database directly.
 
 pub mod atomic_file;
+pub mod backup;
 pub mod commands;
 pub mod db;
 pub mod device_detect;
@@ -111,6 +112,7 @@ pub fn run() {
             commands::set_collection_paused,
             commands::set_collection_exclusions,
             commands::set_important_patterns,
+            commands::set_ignore_patterns,
             commands::set_command_activity_important,
             commands::drain_command_queue,
             commands::queued_command_count,
@@ -126,6 +128,11 @@ pub fn run() {
             commands::list_shell_integrations,
             commands::install_shell_integration,
             commands::uninstall_shell_integration,
+            commands::pick_backup_destination,
+            commands::pick_backup_file,
+            commands::create_backup,
+            commands::inspect_backup,
+            commands::restore_backup,
             commands::seed_icloud_scenario,
         ])
         .run(tauri::generate_context!())
@@ -175,6 +182,7 @@ pub fn run() {
             commands::set_collection_paused,
             commands::set_collection_exclusions,
             commands::set_important_patterns,
+            commands::set_ignore_patterns,
             commands::set_command_activity_important,
             commands::drain_command_queue,
             commands::queued_command_count,
@@ -190,6 +198,11 @@ pub fn run() {
             commands::list_shell_integrations,
             commands::install_shell_integration,
             commands::uninstall_shell_integration,
+            commands::pick_backup_destination,
+            commands::pick_backup_file,
+            commands::create_backup,
+            commands::inspect_backup,
+            commands::restore_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

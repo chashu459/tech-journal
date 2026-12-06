@@ -559,6 +559,12 @@ pub struct CommandFilters {
     /// Only commands starred at ingestion or manually (see
     /// `CommandActivity.important`).
     pub important_only: Option<bool>,
+    /// Include commands hidden by the ignore list (see
+    /// `command_matches_ignore`). Absent or false: ignored commands
+    /// are excluded from the list. True: they are returned like any
+    /// other row, so the Activity view can offer a "Show ignored"
+    /// toggle.
+    pub include_ignored: Option<bool>,
     pub query: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -618,6 +624,12 @@ pub struct CollectionSettings {
     /// Directory prefixes: a command run under any of these is
     /// starred when it is ingested. Same ingestion-time semantics.
     pub important_directories: Vec<String>,
+    /// Token-prefix patterns (see `command_matches_ignore` in
+    /// db.rs): a command whose tokens start with any of these is
+    /// hidden from the normal Activity view. Display-only — the
+    /// commands are still captured and stored, and the hooks never
+    /// see this list (no state-file delivery).
+    pub ignore_commands: Vec<String>,
 }
 
 /// Result of draining the command queue.
@@ -691,4 +703,39 @@ pub struct NewEntryRelationship {
     pub from_entry_id: String,
     pub to_entry_id: String,
     pub relationship_type: String,
+}
+
+// ---------------------------------------------------------- Backup & Restore
+/// Result of a successful `create_backup`: what was written, where,
+/// and what it contains. `path` is the destination the user chose.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupReport {
+    pub path: String,
+    pub created_at: String,
+    pub schema_version: i64,
+    pub database_size_bytes: u64,
+    pub attachment_count: usize,
+    pub attachment_bytes: u64,
+    pub queue_included: bool,
+    pub orphaned_attachment_files: usize,
+    pub total_size_bytes: u64,
+}
+
+/// Result of a successful `restore_backup`. `migrated_from` is set
+/// when the backup's schema was older than this build's and the
+/// normal migrations ran on the staged copy. The pre-restore
+/// safety backup is kept at `pre_restore_backup_path` (inside the
+/// app's `backups/` directory) — it is the state the restore
+/// replaced, kept so a bad restore can be undone by restoring it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub schema_version: i64,
+    pub migrated_from: Option<i64>,
+    pub restored_from_created_at: String,
+    pub attachment_count: usize,
+    pub record_counts: std::collections::BTreeMap<String, i64>,
+    pub pre_restore_backup_path: String,
+    /// Non-fatal problems found after the restore itself succeeded
+    /// (e.g. the hook state files could not be rewritten).
+    pub warnings: Vec<String>,
 }

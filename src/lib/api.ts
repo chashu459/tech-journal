@@ -19,7 +19,10 @@ import type {
   NewDevice,
   NewExperimentSession,
   NewJournalEntry,
+  BackupInfo,
+  BackupReport,
   QueueDrainReport,
+  RestoreReport,
   SeedReport,
   SessionEntryCount,
   ShellIntegrationStatus,
@@ -101,6 +104,8 @@ export const api = {
       importantCommands,
       importantDirectories,
     }),
+  setIgnorePatterns: (ignoreCommands: string[]) =>
+    invoke<CollectionSettings>("set_ignore_patterns", { ignoreCommands }),
   setCommandActivityImportant: (id: string, important: boolean) =>
     invoke<boolean>("set_command_activity_important", { id, important }),
   drainCommandQueue: () => invoke<QueueDrainReport>("drain_command_queue"),
@@ -150,6 +155,21 @@ export const api = {
     invoke<Attachment>("add_attachment", { entryId, sourcePath }),
   listAttachments: (entryId: string) =>
     invoke<Attachment[]>("list_attachments", { entryId }),
+
+  // --- backup & restore
+  // The pick_* calls return null when the user cancels the dialog;
+  // create/restore take the path the picker returned. Inspecting a
+  // backup validates it without touching live data, so the UI can
+  // show a preview before the destructive restore is confirmed.
+  pickBackupDestination: () =>
+    invoke<string | null>("pick_backup_destination"),
+  createBackup: (destination: string) =>
+    invoke<BackupReport>("create_backup", { destination }),
+  pickBackupFile: () => invoke<string | null>("pick_backup_file"),
+  inspectBackup: (path: string) =>
+    invoke<BackupInfo>("inspect_backup", { path }),
+  restoreBackup: (path: string) =>
+    invoke<RestoreReport>("restore_backup", { path }),
 
   // --- seed (dev only; refuses unless the database is empty)
   // Gated on import.meta.env.DEV, which Vite replaces with `false`
