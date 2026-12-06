@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { formatBytes, formatDateTime } from "../lib/dates";
 import {
@@ -41,11 +41,20 @@ export default function EntryDetail({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // Monotonic id for the latest load() call. A related-entry hop
+  // reuses this mounted instance with a new entryId, so two loads
+  // can race — only the latest one's results may touch state, or a
+  // slower response for the earlier entry would overwrite the
+  // currently displayed one while actions target the new id (H1).
+  const loadRequestRef = useRef(0);
+
   const load = useCallback(async () => {
+    const requestId = ++loadRequestRef.current;
     setLoading(true);
     setError(null);
     try {
       const d = await api.getEntryDetail(entryId);
+      if (loadRequestRef.current !== requestId) return;
       if (!d) {
         setError("This entry no longer exists.");
         setDetail(null);
@@ -53,9 +62,10 @@ export default function EntryDetail({
         setDetail(d);
       }
     } catch (e) {
+      if (loadRequestRef.current !== requestId) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (loadRequestRef.current === requestId) setLoading(false);
     }
   }, [entryId]);
 
@@ -119,8 +129,13 @@ export default function EntryDetail({
     }
   }
 
-  if (loading) return <p className="status-line">Loading entry…</p>;
-  if (error || !detail) {
+  // A refresh that fails after the detail already loaded keeps the
+  // detail on screen with an inline, recoverable error (M9) — the
+  // full error screen is only for when nothing has ever loaded, so
+  // a successful unlink followed by a failed refetch does not look
+  // like a failed unlink.
+  if (loading && !detail) return <p className="status-line">Loading entry…</p>;
+  if (!detail) {
     return (
       <div>
         <button type="button" className="back-link" onClick={onBack}>
@@ -145,6 +160,19 @@ export default function EntryDetail({
       <button type="button" className="back-link" onClick={onBack}>
         ← Back to Journal
       </button>
+      {error && (
+        <div className="error-box">
+          <p>{error}</p>
+          <div className="btn-row">
+            <button type="button" className="btn" onClick={() => void load()}>
+              Retry
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       <div className="page-header">
         <div>
           <h2>{entry.title}</h2>

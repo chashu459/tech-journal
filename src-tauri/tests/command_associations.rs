@@ -912,3 +912,116 @@ fn detail_views_carry_the_associated_commands() {
     assert_eq!(session_detail.commands[1].command.id, b);
     assert!(!session_detail.commands[1].direct);
 }
+
+/// M2 (sessions audit): inherited visibility follows the entry's
+/// current session membership, because `commands_for_session`
+/// derives it at read time from `journal_entries.session_id`.
+/// Reassigning the entry moves the command between sessions, and
+/// unlinking the entry drops the inherited visibility — while the
+/// entry↔command link itself is never touched.
+#[test]
+fn entry_reassignment_moves_inherited_visibility_between_sessions() {
+    let (dir, db) = open_test_db();
+    let a = db.create_experiment_session(&session("Session A")).unwrap();
+    let b = db.create_experiment_session(&session("Session B")).unwrap();
+    let e = db
+        .create_journal_entry(&entry("Entry", Some(a.id.clone())))
+        .unwrap();
+    ingest(
+        &db,
+        &dir,
+        &[queued(
+            "00000000-0000-4000-8000-000000000001",
+            "git status",
+            "2026-12-05T10:00:00Z",
+            Some("test-mac"),
+        )],
+    );
+    let cmd = "00000000-0000-4000-8000-000000000001".to_string();
+    db.link_commands_to_entry(&e.id, std::slice::from_ref(&cmd))
+        .unwrap();
+    // Visible in A through the entry only — no direct link.
+    let in_a = db.commands_for_session(&a.id).unwrap();
+    assert_eq!(in_a.len(), 1);
+    assert_eq!(in_a[0].command.id, cmd);
+    assert!(!in_a[0].direct);
+    assert_eq!(in_a[0].via_entries.len(), 1);
+    assert_eq!(in_a[0].via_entries[0].entry_id, e.id);
+    assert!(db.commands_for_session(&b.id).unwrap().is_empty());
+    // Reassign the entry to B: the command follows it.
+    let moved = db.link_entry_to_session(&e.id, &b.id).unwrap();
+    assert_eq!(moved.session_id.as_deref(), Some(b.id.as_str()));
+    assert!(db.commands_for_session(&a.id).unwrap().is_empty());
+    let in_b = db.commands_for_session(&b.id).unwrap();
+    assert_eq!(in_b.len(), 1);
+    assert_eq!(in_b[0].command.id, cmd);
+    assert!(!in_b[0].direct);
+    // The entry↔command link itself is intact.
+    assert_eq!(
+        ids(&db.commands_for_journal_entry(&e.id).unwrap()),
+        vec![cmd.clone()]
+    );
+    // Unlink the entry from B: inherited visibility ends, the entry
+    // link survives.
+    let unlinked = db.unlink_entry_from_session(&e.id).unwrap();
+    assert!(unlinked.session_id.is_none());
+    assert!(db.commands_for_session(&b.id).unwrap().is_empty());
+    assert_eq!(
+        ids(&db.commands_for_journal_entry(&e.id).unwrap()),
+        vec![cmd.clone()]
+    );
+}
+
+/// M2: reassigning or unlinking an entry must not create, remove,
+/// or modify the session's DIRECT command associations.
+#[test]
+fn entry_reassignment_leaves_direct_session_links_untouched() {
+    let (dir, db) = open_test_db();
+    let a = db.create_experiment_session(&session("Session A")).unwrap();
+    let b = db.create_experiment_session(&session("Session B")).unwrap();
+    let e = db
+        .create_journal_entry(&entry("Entry", Some(a.id.clone())))
+        .unwrap();
+    ingest(
+        &db,
+        &dir,
+        &[queued(
+            "00000000-0000-4000-8000-000000000001",
+            "git status",
+            "2026-12-05T10:00:00Z",
+            Some("test-mac"),
+        )],
+    );
+    let cmd = "00000000-0000-4000-8000-000000000001".to_string();
+    db.link_commands_to_session(&a.id, std::slice::from_ref(&cmd))
+        .unwrap();
+    db.link_commands_to_entry(&e.id, std::slice::from_ref(&cmd))
+        .unwrap();
+    // Both sources in A.
+    let in_a = db.commands_for_session(&a.id).unwrap();
+    assert_eq!(in_a.len(), 1);
+    assert!(in_a[0].direct);
+    assert_eq!(in_a[0].via_entries.len(), 1);
+    // Move the entry to B: A keeps the direct link only, B gains
+    // the inherited one.
+    db.link_entry_to_session(&e.id, &b.id).unwrap();
+    let in_a = db.commands_for_session(&a.id).unwrap();
+    assert_eq!(in_a.len(), 1);
+    assert_eq!(in_a[0].command.id, cmd);
+    assert!(in_a[0].direct);
+    assert!(in_a[0].via_entries.is_empty());
+    let in_b = db.commands_for_session(&b.id).unwrap();
+    assert_eq!(in_b.len(), 1);
+    assert!(!in_b[0].direct);
+    // Unlinking the entry from B drops B's inherited row; A is
+    // untouched, and the entry↔command link survives.
+    db.unlink_entry_from_session(&e.id).unwrap();
+    assert!(db.commands_for_session(&b.id).unwrap().is_empty());
+    let in_a = db.commands_for_session(&a.id).unwrap();
+    assert_eq!(in_a.len(), 1);
+    assert!(in_a[0].direct);
+    assert_eq!(
+        ids(&db.commands_for_journal_entry(&e.id).unwrap()),
+        vec![cmd.clone()]
+    );
+}

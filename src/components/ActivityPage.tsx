@@ -83,6 +83,11 @@ export default function ActivityPage({
   onOpenSession,
 }: ActivityPageProps) {
   const [filters, setFilters] = useState<CommandFilters>({});
+  // The search box is debounced (H2): typing updates this local
+  // state immediately, and the filter (which triggers a reload)
+  // follows ~250 ms after the last keystroke, mirroring
+  // JournalPage. Every other filter applies immediately.
+  const [query, setQuery] = useState("");
   const [rows, setRows] = useState<CommandActivity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -90,6 +95,17 @@ export default function ActivityPage({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
   const lastIndexRef = useRef<number | null>(null);
+  // Monotonic id for the latest load() call (H2): a slow load for
+  // an older filter must not overwrite the rows, hasMore, selection
+  // pruning, anchor, error, loading, or queued count of a newer
+  // one — e.g. a slow "git" search followed by clearing the box.
+  const loadRequestRef = useRef(0);
+  // Dedicated append guard (M3): two Show More clicks before React
+  // re-renders would otherwise fetch and append the same offset
+  // twice. The ref is checked synchronously; the state drives the
+  // button's disabled attribute.
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadingMoreRef = useRef(false);
   const [queued, setQueued] = useState(0);
   const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
   const [busy, setBusy] = useState(false);
@@ -121,16 +137,45 @@ export default function ActivityPage({
   const [createTitle, setCreateTitle] = useState("");
   const [createDescription, setCreateDescription] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
+  // Synchronous in-flight guard (L12): state-based disabling is
+  // not enough — two confirmCreate calls in the same task (before
+  // React re-renders) would each create a session. The ref is set
+  // synchronously before the first await and released in finally.
+  const createInFlightRef = useRef(false);
+
+  // Debounce the search box: the filter — and therefore the reload
+  // — follows ~250 ms after the last keystroke. The first render
+  // skips the timeout so the initial (empty) query does not fire an
+  // extra load.
+  const firstQueryRenderRef = useRef(true);
+  useEffect(() => {
+    if (firstQueryRenderRef.current) {
+      firstQueryRenderRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setFilters((f) => ({ ...f, query: query === "" ? null : query }));
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
   const load = useCallback(
     async (offset: number, append: boolean) => {
+      const requestId = ++loadRequestRef.current;
       setError(null);
       try {
         const [list, pending] = await Promise.all([
           api.listCommandActivity({ ...filters, limit: PAGE_SIZE, offset }),
           api.queuedCommandCount(),
         ]);
-        setRows((prev) => (append ? [...prev, ...list] : list));
+        if (loadRequestRef.current !== requestId) return;
+        setRows((prev) => {
+          if (!append) return list;
+          // Extra safeguard (M3): never append a row already shown,
+          // even if two appends somehow fetched the same offset.
+          const seen = new Set(prev.map((c) => c.id));
+          return [...prev, ...list.filter((c) => !seen.has(c.id))];
+        });
         setHasMore(list.length === PAGE_SIZE);
         setQueued(pending);
         if (!append) {
@@ -151,9 +196,10 @@ export default function ActivityPage({
           });
         }
       } catch (e) {
+        if (loadRequestRef.current !== requestId) return;
         setError(String(e));
       } finally {
-        setLoading(false);
+        if (loadRequestRef.current === requestId) setLoading(false);
       }
     },
     [filters],
@@ -184,6 +230,22 @@ export default function ActivityPage({
     });
     return [...byDay.values()];
   }, [rows]);
+
+  /** Append the next page (M3): the ref guard makes a second call
+   * before React re-renders a no-op, so two rapid Show More clicks
+   * cannot fetch and append the same offset twice. Selection and
+   * the shift-click anchor are untouched by an append. */
+  async function loadMore() {
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      await load(rows.length, true);
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }
 
   async function refresh() {
     setBusy(true);
@@ -286,7 +348,14 @@ export default function ActivityPage({
     setError(null);
     try {
       await api.deleteCommandActivityBulk(ids);
-      setSelectedIds(new Set());
+      // M4: remove only the deleted ids — commands selected while
+      // the request was in flight stay selected (the fresh load
+      // below prunes only ids that are no longer visible).
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
       lastIndexRef.current = null;
       await load(0, false);
       onChanged();
@@ -358,6 +427,10 @@ export default function ActivityPage({
   async function confirmCreate() {
     const title = createTitle.trim();
     if (title === "") return;
+    // L12: synchronous guard — a second invocation while creation
+    // is in flight returns without submitting another request.
+    if (createInFlightRef.current) return;
+    createInFlightRef.current = true;
     const ids = [...selectedIds];
     setCreateBusy(true);
     setError(null);
@@ -367,8 +440,13 @@ export default function ActivityPage({
         createDescription.trim() === "" ? null : createDescription.trim(),
         ids,
       );
-      setSelectedIds(new Set());
-      lastIndexRef.current = null;
+      // M4: remove only the linked ids — commands selected while
+      // the request was in flight stay selected.
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
       setCreateOpen(false);
       onOpenSession(session.id);
     } catch (e) {
@@ -376,6 +454,7 @@ export default function ActivityPage({
       // above and the user can retry or fix the title.
       setError(String(e));
     } finally {
+      createInFlightRef.current = false;
       setCreateBusy(false);
     }
   }
@@ -402,8 +481,14 @@ export default function ActivityPage({
             : ""
         }.`,
       );
-      setSelectedIds(new Set());
-      lastIndexRef.current = null;
+      // M4: remove only the linked ids — commands selected while
+      // the request was in flight stay selected. The rows are
+      // unchanged by a link, so the shift-click anchor stays too.
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        ids.forEach((id) => next.delete(id));
+        return next;
+      });
       setLinkKind(null);
     } catch (e) {
       // Keep the selection and the panel open: the failure is shown
@@ -507,10 +592,8 @@ export default function ActivityPage({
           type="search"
           className="search-input"
           placeholder="Search commands or directories…"
-          value={filters.query ?? ""}
-          onChange={(e) =>
-            setFilters((f) => ({ ...f, query: e.target.value || null }))
-          }
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
           aria-label="Search commands"
         />
         <select
@@ -725,6 +808,7 @@ export default function ActivityPage({
                   type="button"
                   className="btn btn-quiet"
                   onClick={() => setLinkKind(null)}
+                  disabled={linkBusy}
                 >
                   Cancel
                 </button>
@@ -782,6 +866,7 @@ export default function ActivityPage({
                   type="button"
                   className="btn btn-quiet"
                   onClick={() => setCreateOpen(false)}
+                  disabled={createBusy}
                 >
                   Cancel
                 </button>
@@ -860,10 +945,10 @@ export default function ActivityPage({
               <button
                 type="button"
                 className="btn"
-                onClick={() => load(rows.length, true)}
-                disabled={busy}
+                onClick={() => void loadMore()}
+                disabled={busy || loadingMore}
               >
-                Show more
+                {loadingMore ? "Loading…" : "Show more"}
               </button>
             </div>
           )}

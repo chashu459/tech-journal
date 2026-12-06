@@ -47,6 +47,11 @@ async function main() {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     page.on("pageerror", (e) => console.log("  [pageerror]", String(e).slice(0, 200)));
     page.on("dialog", (d) => d.accept());
+    // A second listener records every dialog (the first still
+    // auto-accepts): the M8 checks assert a confirm did or did not
+    // appear, by message.
+    const dialogs = [];
+    page.on("dialog", (d) => { dialogs.push(d.message()); });
 
     const SEED = [
       { id: "cmd-1", text: "git status", at: isoMinutesAgo(5) },
@@ -69,9 +74,15 @@ async function main() {
       entries: [
         { id: "entry-1", device_id: "dev-mac", title: "Fix the iCloud junction", entry_type: "troubleshooting", description: "Move iCloud Photos to D: via a junction.", reason: null, procedure: null, outcome: null, recovery_instructions: null, commands: "mklink /J \"%USERPROFILE%\\Pictures\\iCloud Photos\" \"D:\\iCloud Photos\"", file_paths: null, session_id: "session-1", source: "manual", status: "published", occurred_at: isoDaysAgo(1), created_at: isoDaysAgo(1), updated_at: isoDaysAgo(1) },
         { id: "entry-2", device_id: null, title: "Investigate slow boot", entry_type: "system_change", description: null, reason: null, procedure: null, outcome: null, recovery_instructions: null, commands: null, file_paths: null, session_id: null, source: "manual", status: "published", occurred_at: isoDaysAgo(2), created_at: isoDaysAgo(2), updated_at: isoDaysAgo(2) },
+        { id: "entry-3", device_id: null, title: "Tune the fan curve", entry_type: "configuration", description: null, reason: null, procedure: null, outcome: null, recovery_instructions: null, commands: null, file_paths: null, session_id: null, source: "manual", status: "published", occurred_at: isoDaysAgo(2), created_at: isoDaysAgo(2), updated_at: isoDaysAgo(2) },
+        { id: "entry-4", device_id: null, title: "Draft: NAS rebuild notes", entry_type: "general_note", description: null, reason: null, procedure: null, outcome: null, recovery_instructions: null, commands: null, file_paths: null, session_id: null, source: "manual", status: "draft", occurred_at: isoDaysAgo(2), created_at: isoDaysAgo(2), updated_at: isoDaysAgo(2) },
       ],
       sessions: [
         { id: "session-1", device_id: "dev-mac", title: "Move iCloud Photos to D:", objective: "Free space on C:", description: "Move iCloud Photos to D: via a junction.", status: "in_progress", started_at: isoDaysAgo(1), completed_at: null, outcome: null, created_at: isoDaysAgo(1), updated_at: isoDaysAgo(1) },
+        { id: "session-2", device_id: "dev-mac", title: "Rebuild the NAS", objective: null, description: "Rebuild the NAS after the drive failure.", status: "in_progress", started_at: isoDaysAgo(1), completed_at: null, outcome: null, created_at: isoDaysAgo(1), updated_at: isoDaysAgo(1) },
+        // In progress WITH a carried-over outcome (reopened with a
+        // revised outcome) — the M1 close check uses this session.
+        { id: "session-3", device_id: "dev-mac", title: "Reopened drive recovery", objective: null, description: "Retry the recovery with a new drive.", status: "in_progress", started_at: isoDaysAgo(1), completed_at: null, outcome: "Retrying with a new drive", created_at: isoDaysAgo(1), updated_at: isoDaysAgo(1) },
       ],
     };
     await page.addInitScript((data) => {
@@ -112,6 +123,19 @@ async function main() {
         slowSessionList: false,
         // When set, the next create-session call throws (failure injection).
         failNextCreate: false,
+        // One-shot slowness injection (ms) for the remediation checks:
+        // the next list / detail / link / create call takes this long,
+        // then the flag clears itself.
+        slowNextListMs: 0,
+        slowNextEntryDetailMs: 0,
+        slowNextSessionDetailMs: 0,
+        slowNextLinkMs: 0,
+        slowNextCreateMs: 0,
+        // When set, the next detail load throws (M9 refresh-failure check).
+        failNextEntryDetail: false,
+        failNextSessionDetail: false,
+        // The last session patch submitted (M1 close check).
+        lastSessionPatch: null,
         // Per-command invocation counts, so the test can tell what a
         // background drain reloaded (H5: the journal list must not
         // reload on the 30s drain tick).
@@ -132,6 +156,20 @@ async function main() {
         ],
       };
       const tj = window.__tj;
+      // Related entries, by entry id (titles resolved from tj.entries
+      // so the fixtures stay the single source of truth).
+      const RELATED = {
+        "entry-1": ["entry-2"],
+        "entry-2": ["entry-1", "entry-3", "entry-4"],
+        "entry-3": ["entry-1"],
+        "entry-4": [],
+      };
+      function slowNext(flag) {
+        if (!tj[flag]) return Promise.resolve();
+        const ms = tj[flag];
+        tj[flag] = 0;
+        return new Promise((r) => setTimeout(r, ms));
+      }
       function filterCommands(filters) {
         let rows = tj.commands.slice().sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1));
         if (filters.device_id) rows = rows.filter((c) => c.device_id === filters.device_id);
@@ -168,15 +206,19 @@ async function main() {
             case "list_tags": return [];
             case "tags_for_entry": return [];
             case "get_journal_entry_detail": {
+              if (tj.failNextEntryDetail) { tj.failNextEntryDetail = false; throw new Error("entry detail failed (injected failure)"); }
+              await slowNext("slowNextEntryDetailMs");
               const e = tj.entries.find((x) => x.id === args.id);
               if (!e) return null;
               const cmds = [...(tj.entryLinks[e.id] || [])]
                 .map((id) => tj.commands.find((c) => c.id === id))
                 .filter(Boolean)
                 .sort((a, b) => (a.occurred_at < b.occurred_at ? -1 : 1));
-              return { entry: e, tags: [], session: tj.sessions.find((s) => s.id === e.session_id) || null, attachments: [], related: e.id === "entry-1" ? [{ entry_id: "entry-2", title: "Investigate slow boot", relationship_type: "references", direction: "to" }] : [], commands: cmds };
+              return { entry: e, tags: [], session: tj.sessions.find((s) => s.id === e.session_id) || null, attachments: [], related: (RELATED[e.id] || []).map((id) => { const t = tj.entries.find((x) => x.id === id); return t ? { entry_id: t.id, title: t.title, relationship_type: "references", direction: "to" } : null; }).filter(Boolean), commands: cmds };
             }
             case "get_experiment_session_detail": {
+              if (tj.failNextSessionDetail) { tj.failNextSessionDetail = false; throw new Error("session detail failed (injected failure)"); }
+              await slowNext("slowNextSessionDetailMs");
               const s = tj.sessions.find((x) => x.id === args.id);
               if (!s) return null;
               const entries = tj.entries.filter((e) => e.session_id === s.id);
@@ -201,6 +243,7 @@ async function main() {
             case "link_commands_to_entry":
             case "link_commands_to_session": {
               if (tj.failNextLink) { tj.failNextLink = false; throw new Error("link failed (injected failure)"); }
+              await slowNext("slowNextLinkMs");
               const isEntry = cmd === "link_commands_to_entry";
               const targetId = isEntry ? args.entryId : args.sessionId;
               const store = isEntry ? tj.entryLinks : tj.sessionLinks;
@@ -230,6 +273,7 @@ async function main() {
             }
             case "create_session_with_commands": {
               if (tj.failNextCreate) { tj.failNextCreate = false; throw new Error("create failed (injected failure)"); }
+              await slowNext("slowNextCreateMs");
               const title = (args.title || "").trim();
               if (!title) throw new Error("invalid input: session title must not be empty");
               if (!args.commandIds || args.commandIds.length === 0) throw new Error("invalid input: at least one command is required");
@@ -266,7 +310,64 @@ async function main() {
             case "drain_command_queue":
               tj.queued = 0;
               return { ingested: 0, duplicates: 0, invalid: 0, dropped_overflow: 0, remaining: 0 };
-            case "list_command_activity": return filterCommands(args.filters || {});
+            case "create_journal_entry": {
+              const now = new Date().toISOString();
+              const input = args.input || {};
+              const e = { id: "entry-" + (tj.entries.length + 1), device_id: input.device_id ?? null, title: input.title ?? "", entry_type: input.entry_type ?? "general_note", description: input.description ?? null, reason: input.reason ?? null, procedure: input.procedure ?? null, outcome: input.outcome ?? null, recovery_instructions: input.recovery_instructions ?? null, commands: input.commands ?? null, file_paths: input.file_paths ?? null, session_id: input.session_id ?? null, source: "manual", status: input.status ?? "draft", occurred_at: input.occurred_at ?? now, created_at: now, updated_at: now };
+              tj.entries.push(e);
+              return { ...e };
+            }
+            case "update_journal_entry": {
+              const e = tj.entries.find((x) => x.id === args.id);
+              if (!e) throw new Error("not found: " + args.id);
+              const p = args.patch || {};
+              for (const k of ["title", "entry_type", "description", "reason", "procedure", "outcome", "recovery_instructions", "commands", "file_paths", "status", "occurred_at", "device_id", "session_id"]) {
+                if (p[k] !== undefined) e[k] = p[k];
+              }
+              if (p.clear_device_id) e.device_id = null;
+              if (p.clear_session_id) e.session_id = null;
+              e.updated_at = new Date().toISOString();
+              return { ...e };
+            }
+            case "update_experiment_session": {
+              const s = tj.sessions.find((x) => x.id === args.id);
+              if (!s) throw new Error("not found: " + args.id);
+              tj.lastSessionPatch = args.patch;
+              const p = args.patch || {};
+              if (p.title !== undefined) s.title = p.title;
+              if (p.description !== undefined) s.description = p.description;
+              if (p.device_id !== undefined) s.device_id = p.device_id;
+              if (p.clear_device_id) s.device_id = null;
+              if (p.status !== undefined) {
+                const wasTerminal = s.status !== "in_progress";
+                const isTerminal = p.status !== "in_progress";
+                s.status = p.status;
+                if (isTerminal && !wasTerminal) s.completed_at = new Date().toISOString();
+                if (!isTerminal) s.completed_at = null;
+              }
+              if (p.clear_outcome) s.outcome = null;
+              else if (p.outcome !== undefined) s.outcome = p.outcome;
+              s.updated_at = new Date().toISOString();
+              return { ...s };
+            }
+            case "link_entry_to_session": {
+              const e = tj.entries.find((x) => x.id === args.entryId);
+              if (!e) throw new Error("not found: " + args.entryId);
+              e.session_id = args.sessionId;
+              e.updated_at = new Date().toISOString();
+              return { ...e };
+            }
+            case "unlink_entry_from_session": {
+              const e = tj.entries.find((x) => x.id === args.entryId);
+              if (!e) throw new Error("not found: " + args.entryId);
+              e.session_id = null;
+              e.updated_at = new Date().toISOString();
+              return { ...e };
+            }
+            case "list_command_activity": {
+              await slowNext("slowNextListMs");
+              return filterCommands(args.filters || {});
+            }
             case "get_command_activity":
               return tj.commands.find((c) => c.id === args.id) || null;
             case "delete_command_activity":
@@ -429,13 +530,33 @@ async function main() {
     await page.locator('select[aria-label="Filter by shell"]').selectOption("");
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
 
-    // --- search + selection
+    // --- search + selection (H2: the search box is debounced ~250ms)
     await page.locator('input[aria-label="Search commands"]').fill("git");
-    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await page.waitForTimeout(100);
     n = await page.locator(".command-row").count();
-    check("search narrows to git commands", n === 3, `got ${n}`);
+    check("search waits for the debounce before filtering", n === 12, `got ${n}`);
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 3, null, { timeout: 5000 });
+    check("search narrows to git commands", true);
+    // --- H2: a stale list response must not overwrite the newer one.
+    // Clear the search (debounced back to 12 rows), select row 0,
+    // then start a slow bash-filter load and immediately supersede
+    // it with a fast all-rows load. The slow response must be
+    // discarded: 12 rows and the selection survive.
     await page.locator('input[aria-label="Search commands"]').fill("");
-    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 12, null, { timeout: 5000 });
+    await boxes.nth(0).click();
+    await page.evaluate(() => { window.__tj.slowNextListMs = 600; });
+    await page.locator('select[aria-label="Filter by shell"]').selectOption("bash");
+    await page.locator('select[aria-label="Filter by shell"]').selectOption("");
+    await page.waitForTimeout(900);
+    n = await page.locator(".command-row").count();
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check(
+      "stale list response does not overwrite the newer filter result",
+      n === 12 && /1 of 12 selected/.test(toolbar),
+      `rows ${n}, toolbar ${toolbar}`,
+    );
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
 
     // --- H4: shift-click anchor resets when the rows are replaced.
     // Select row 0 (sets the anchor), then change the filter: the old
@@ -584,7 +705,32 @@ async function main() {
     await linkPanel.getByRole("button", { name: "Cancel" }).click();
     await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
 
-    // --- M1: link-panel candidate race + loading / false-empty states.
+    // --- M4/M5: selection added mid-link is preserved; Cancel is
+    // disabled while the link is in flight.
+    await boxes.nth(0).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Link to entry…" }).click();
+    await linkPanel.waitFor({ timeout: 5000 });
+    await page.locator("#link-target").selectOption("entry-1");
+    await page.evaluate(() => { window.__tj.slowNextLinkMs = 600; });
+    await linkPanel.getByRole("button", { name: "Link 1 command", exact: true }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Linking…"),
+      null, { timeout: 5000 },
+    );
+    check(
+      "link Cancel is disabled while the request is in flight",
+      await linkPanel.getByRole("button", { name: "Cancel" }).isDisabled(),
+    );
+    // Select another row while the link is in flight: it must
+    // survive the success — only the linked row leaves the selection.
+    await boxes.nth(1).click();
+    await page.waitForFunction(
+      () => document.querySelector(".status-line")?.textContent.includes("Linked 1 command"),
+      null, { timeout: 5000 },
+    );
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("selection added mid-link survives the success", /1 of 10 selected/.test(toolbar), toolbar);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
     // Slow the entry list so the panel sits in its loading state.
     await page.evaluate(() => { window.__tj.slowEntryList = true; });
     await boxes.nth(0).click();
@@ -653,6 +799,46 @@ async function main() {
       (await entryAssoc.textContent()).includes("npm run build"),
       await entryAssoc.textContent(),
     );
+
+    // --- H1: a stale entry-detail response must not overwrite the
+    // entry a faster hop already opened. From entry-1, hop to
+    // entry-2 (fast), then start a slow load of entry-3 and
+    // immediately hop back to entry-1 (fast). The slow entry-3
+    // response must be discarded.
+    await page.getByRole("button", { name: /Investigate slow boot/ }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Investigate slow boot",
+      null, { timeout: 5000 },
+    );
+    await page.evaluate(() => { window.__tj.slowNextEntryDetailMs = 600; });
+    await page.getByRole("button", { name: /Tune the fan curve/ }).click();
+    await page.getByRole("button", { name: /Fix the iCloud junction/ }).click();
+    await page.waitForTimeout(900);
+    check(
+      "stale entry detail does not overwrite the newer entry",
+      (await page.locator(".detail h2").textContent()) === "Fix the iCloud junction",
+      await page.locator(".detail h2").textContent(),
+    );
+
+    // --- H1: a stale editor-detail fetch must not open the wrong
+    // entry in the editor. Start a slow edit of entry-1, leave for
+    // the Journal list, then edit entry-2 (fast). The slow fetch
+    // must be discarded: the title input stays entry-2's.
+    await page.evaluate(() => { window.__tj.slowNextEntryDetailMs = 600; });
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.locator(".nav-item", { hasText: "Journal" }).click();
+    await page.locator(".entry-card", { hasText: "Investigate slow boot" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.locator("#editor-title").waitFor({ timeout: 5000 });
+    await page.waitForTimeout(900);
+    check(
+      "stale editor fetch does not overwrite the newer entry",
+      (await page.locator("#editor-title").inputValue()) === "Investigate slow boot",
+      await page.locator("#editor-title").inputValue(),
+    );
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.locator(".entry-card").first().waitFor({ timeout: 5000 });
 
     // --- link directly to the session from Activity
     await page.locator(".nav-item", { hasText: "Activity" }).click();
@@ -738,6 +924,32 @@ async function main() {
     );
     check("back from the entry returns to the session", true);
 
+    // --- M7: a related DRAFT entry opens in the editor, not
+    // read-only detail, and Cancel returns to the session.
+    await npmRow.getByRole("button", { name: "Fix the iCloud junction" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Fix the iCloud junction",
+      null, { timeout: 5000 },
+    );
+    await page.getByRole("button", { name: /Investigate slow boot/ }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Investigate slow boot",
+      null, { timeout: 5000 },
+    );
+    await page.getByRole("button", { name: /Draft: NAS rebuild notes/ }).click();
+    await page.locator("#editor-title").waitFor({ timeout: 5000 });
+    check(
+      "related draft entry opens in the editor",
+      (await page.locator("#editor-title").inputValue()) === "Draft: NAS rebuild notes",
+      await page.locator("#editor-title").inputValue(),
+    );
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Move iCloud Photos to D:",
+      null, { timeout: 5000 },
+    );
+    check("cancel from a related draft returns to the session", true);
+
     // --- create session from selection: failure preserves selection
     await page.locator(".nav-item", { hasText: "Activity" }).click();
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
@@ -756,7 +968,44 @@ async function main() {
     await createPanel.getByRole("button", { name: "Cancel" }).click();
     await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
 
+    // --- M5/L12: a double create in one task submits once, and
+    // Cancel is disabled while the create is in flight.
+    await boxes.nth(0).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Create session…" }).click();
+    await createPanel.waitFor({ timeout: 5000 });
+    await page.locator("#create-title").fill("Guard session");
+    const createsBefore = await page.evaluate(() => window.__tj.calls.create_session_with_commands || 0);
+    await page.evaluate(() => { window.__tj.slowNextCreateMs = 600; });
+    await page.evaluate(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Create session");
+      btn.click();
+      btn.click();
+    });
+    await page.waitForFunction(
+      () => [...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Creating…"),
+      null, { timeout: 5000 },
+    );
+    check(
+      "create Cancel is disabled while the request is in flight",
+      await createPanel.getByRole("button", { name: "Cancel" }).isDisabled(),
+    );
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Guard session",
+      null, { timeout: 5000 },
+    );
+    const createsAfter = await page.evaluate(() => window.__tj.calls.create_session_with_commands || 0);
+    check("double create submits only once", createsAfter === createsBefore + 1, `before ${createsBefore} after ${createsAfter}`);
+    await page.getByRole("button", { name: "← Back to Experiments" }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll(".session-main")].some((el) => el.textContent.includes("Guard session")),
+      null, { timeout: 5000 },
+    );
+    const guardCount = await page.locator(".session-main", { hasText: "Guard session" }).count();
+    check("exactly one Guard session exists", guardCount === 1, `got ${guardCount}`);
+
     // --- create session from selection: success opens the new session
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
     await boxes.nth(0).click();
     await boxes.nth(1).click();
     await page.locator(".list-toolbar").getByRole("button", { name: "Create session…" }).click();
@@ -798,6 +1047,199 @@ async function main() {
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
     toolbar = await page.locator(".toolbar-count").textContent();
     check("create success clears the selection", /10 commands/.test(toolbar), toolbar);
+
+    // --- M8(a): a new entry opened from a session must NOT prompt
+    // to move away from a session it was never saved into. Create
+    // from session-2, switch the picker to session-1, save — no
+    // confirm dialog, and the entry lands in session-1's timeline.
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.locator(".session-main", { hasText: "Rebuild the NAS" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "New entry in this session" }).click();
+    await page.locator("#editor-title").waitFor({ timeout: 5000 });
+    await page.locator("#editor-session").selectOption("session-1");
+    await page.locator("#editor-title").fill("M8 moved entry");
+    const dialogsBeforeM8a = dialogs.length;
+    await page.getByRole("button", { name: "Save Draft", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Rebuild the NAS",
+      null, { timeout: 5000 },
+    );
+    check(
+      "new entry from a session saves without a move prompt",
+      dialogs.length === dialogsBeforeM8a,
+      `dialogs: ${JSON.stringify(dialogs.slice(dialogsBeforeM8a))}`,
+    );
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.locator(".session-main", { hasText: "Move iCloud Photos to D:" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    check(
+      "new entry switched to the other session appears in its timeline",
+      (await page.locator(".timeline").textContent()).includes("M8 moved entry"),
+      await page.locator(".timeline").textContent(),
+    );
+
+    // --- M8(b): autosave-on-leave must NOT confirm a session move
+    // mid-navigation. Edit entry-1, switch it to session-2, then
+    // try to leave via the sidebar: navigation is blocked with a
+    // toast and no dialog. An explicit Save Draft then prompts, and
+    // the move lands in session-2.
+    await page.locator(".nav-item", { hasText: "Journal" }).click();
+    await page.locator(".entry-card", { hasText: "Fix the iCloud junction" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.locator("#editor-title").waitFor({ timeout: 5000 });
+    await page.locator("#editor-session").selectOption("session-2");
+    const dialogsBeforeM8b = dialogs.length;
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.waitForTimeout(300);
+    check(
+      "leaving with an unconfirmed session move is blocked",
+      (await page.locator("#editor-title").count()) === 1,
+      "editor is gone",
+    );
+    const m8Toast = await page.locator(".toast").textContent().catch(() => "");
+    check(
+      "blocked leave explains the move needs an explicit save",
+      /Session change needs confirmation/.test(m8Toast || ""),
+      m8Toast,
+    );
+    check(
+      "blocked leave shows no confirm dialog",
+      dialogs.length === dialogsBeforeM8b,
+      `dialogs: ${JSON.stringify(dialogs.slice(dialogsBeforeM8b))}`,
+    );
+    // Save with "Save entry" (publish) so entry-1 stays published
+    // for the M9 entry check below — "Save Draft" would demote it
+    // to a draft, and the Journal list would open it in the editor
+    // instead of the detail view.
+    await page.getByRole("button", { name: "Save entry", exact: true }).click();
+    await page.locator(".entry-card").first().waitFor({ timeout: 5000 });
+    check(
+      "explicit save prompts for the session move",
+      dialogs.slice(dialogsBeforeM8b).some((m) => m.includes("Move this entry from") && m.includes("Rebuild the NAS")),
+      JSON.stringify(dialogs.slice(dialogsBeforeM8b)),
+    );
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.locator(".session-main", { hasText: "Rebuild the NAS" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    check(
+      "moved entry appears in the new session timeline",
+      (await page.locator(".timeline").textContent()).includes("Fix the iCloud junction"),
+      await page.locator(".timeline").textContent(),
+    );
+
+    // --- M9 (session): a failed refresh after a successful unlink
+    // keeps the detail on screen with an inline error + Retry.
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.locator(".session-main", { hasText: "Move iCloud Photos to D:" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.evaluate(() => { window.__tj.failNextSessionDetail = true; });
+    await page.locator(".timeline-row", { hasText: "M8 moved entry" }).locator(".timeline-unlink").click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail .error-box")?.textContent.includes("session detail failed"),
+      null, { timeout: 5000 },
+    );
+    check(
+      "failed refresh keeps the session detail on screen",
+      (await page.locator(".detail h2").textContent()) === "Move iCloud Photos to D:",
+      await page.locator(".detail h2").textContent(),
+    );
+    await page.locator(".detail .error-box").getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(
+      () => ![...document.querySelectorAll(".timeline-row")].some((r) => r.textContent.includes("M8 moved entry")),
+      null, { timeout: 5000 },
+    );
+    check("retry after failed refresh shows the unlinked entry is gone", true);
+
+    // --- M9 (entry): same for the entry detail after unlinking a
+    // command — the detail stays, with an inline error + Retry.
+    await page.locator(".nav-item", { hasText: "Journal" }).click();
+    await page.locator(".entry-card", { hasText: "Fix the iCloud junction" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.evaluate(() => { window.__tj.failNextEntryDetail = true; });
+    await page.locator(".assoc-row", { hasText: "npm run build" }).getByRole("button", { name: "Unlink" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail .error-box")?.textContent.includes("entry detail failed"),
+      null, { timeout: 5000 },
+    );
+    check(
+      "failed refresh keeps the entry detail on screen",
+      (await page.locator(".detail h2").textContent()) === "Fix the iCloud junction",
+      await page.locator(".detail h2").textContent(),
+    );
+    await page.locator(".detail .error-box").getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(
+      () => ![...document.querySelectorAll(".assoc-row")].some((r) => r.textContent.includes("npm run build")),
+      null, { timeout: 5000 },
+    );
+    check("retry after failed refresh shows the unlinked command is gone", true);
+
+    // --- M1 (UI): closing a reopened session with a blank outcome
+    // clears the carried-over outcome instead of attaching the
+    // reopen rationale to the new verdict.
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.locator(".session-main", { hasText: "Reopened drive recovery" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    check(
+      "reopened session shows its previous outcome",
+      (await page.locator(".detail").textContent()).includes("Retrying with a new drive"),
+      await page.locator(".detail").textContent(),
+    );
+    await page.getByRole("button", { name: "Close session", exact: true }).click();
+    const closePanel = page.locator(".lifecycle-panel", { hasText: "Close session" });
+    await closePanel.waitFor({ timeout: 5000 });
+    // Leave the outcome blank (the default) and close.
+    await closePanel.getByRole("button", { name: "Close session", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail")?.textContent.includes("No outcome was recorded when this session was closed"),
+      null, { timeout: 5000 },
+    );
+    const lastPatch = await page.evaluate(() => window.__tj.lastSessionPatch);
+    check(
+      "blank close of a reopened session clears the carried-over outcome",
+      lastPatch && lastPatch.status === "successful" && lastPatch.clear_outcome === true,
+      JSON.stringify(lastPatch),
+    );
+
+    // --- M3: concurrent Show More requests cannot append the same
+    // page twice. Push 100 older stub commands, refresh to a full
+    // 100-row page, then double-click Show More in one task.
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await page.evaluate(() => {
+      const base = new Date(Date.now() - 4 * 86_400_000).toISOString();
+      for (let i = 0; i < 100; i++) {
+        window.__tj.commands.push({
+          id: "cmd-extra-" + i,
+          device_id: "dev-mac",
+          device_identifier: "test-mac",
+          command_text: "extra command " + i,
+          occurred_at: base,
+          duration_ms: 10,
+          working_directory: "/Users/chashu/projects",
+          shell: "zsh",
+          shell_version: "5.9",
+          exit_code: 0,
+          status: "success",
+          terminal_session_id: "sess-1",
+          source: "zsh-hook/1",
+          important: false,
+          created_at: base,
+          updated_at: base,
+        });
+      }
+    });
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 100, null, { timeout: 5000 });
+    await page.evaluate(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Show more");
+      btn.click();
+      btn.click();
+    });
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 110, null, { timeout: 5000 });
+    const m3Rows = await page.locator(".command-row").count();
+    check("double Show More appends the page once", m3Rows === 110, `got ${m3Rows}`);
 
     // --- clear all (last, destructive to the stub)
     await page.locator(".nav-item", { hasText: "Activity" }).click();

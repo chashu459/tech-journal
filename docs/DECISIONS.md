@@ -508,7 +508,7 @@ session reading successful / "Drive is dead"):
 
 | Transition | Outcome behaviour |
 |---|---|
-| In progress → Successful / Failed / Abandoned | Record the supplied outcome; supplying none is allowed, outcome stays `NULL` |
+| In progress → Successful / Failed / Abandoned | Record the supplied outcome; leaving it blank closes with no outcome — a blank close also clears any outcome carried over from a reopen (see below) |
 | Successful → Failed, Failed → Successful (and any other change between two different terminal statuses, including Abandoned) | Require a new, non-empty outcome in the same update |
 | Any terminal → In progress (reopen) | Clear the outcome by default, unless a revised one is supplied |
 | Edit outcome without changing status | Allowed; `completed_at` is preserved |
@@ -524,6 +524,22 @@ the status changes), and prompts the user to edit the text to
 explain the new result. "New" here means supplied in the same
 update; the UI does not police whether the wording differs from
 the old text.
+
+### Close-after-reopen outcome semantics
+
+Decided 2026-12-06, after the Sessions + Associations audit: a
+session reopened with a revised outcome carries that outcome while
+in progress, and closing it again with the outcome field left blank
+must NOT attach the reopen rationale to the new verdict — e.g.
+close "Drive is dead" → reopen "Retrying with a new drive" →
+close as Successful with a blank field must read Successful with
+no outcome, not Successful / "Retrying with a new drive". The
+close panel sends `clear_outcome: true` in that case (the backend
+already supported the flag); a fresh in-progress session can still
+close with no outcome, and reopening is unchanged. The close-panel
+hint says so plainly. Regression test:
+`closing_a_reopened_session_with_blank_outcome_clears_the_carried_over_outcome`
+in `src-tauri/tests/backend_session_fixes.rs`.
 
 ### Link / unlink are explicit operations, not side effects
 
@@ -580,6 +596,75 @@ bug found by the smoke test and fixed: a pre-linked session was
 hidden behind the editor's collapsed "More options" — it now opens
 that section. As before, this is frontend-only verification; the
 real Tauri webview on macOS is still unverified.
+
+## Session & Association Audit Remediation (2026-12-06)
+
+The 2026-12-06 independent audit of Sessions + Associations +
+Create Session returned CONDITIONAL PASS with two High and several
+Medium findings; the fixes below are the remediation, applied
+before Backup and Restore is started.
+
+- **Stale async responses (H1).** `EntryDetail` and
+  `SessionDetail` load data with a monotonic request id; only the
+  latest load may update detail, loading, or error state. The
+  same guard covers `App.editEntry()`'s editor-detail fetch. The
+  guard applies to READ responses only — it never cancels a valid
+  mutation.
+- **Activity debounce + stale-response guard (H2).** The search
+  box keeps a local `query` state and applies it to the filters
+  ~250 ms after the last keystroke (mirroring `JournalPage`); the
+  Activity `load()` carries the same monotonic request id as the
+  link panel, guarding rows, `hasMore`, selection pruning, the
+  shift-click anchor, error, loading, and the queued count.
+- **Close-after-reopen outcome (M1).** See "Close-after-reopen
+  outcome semantics" above: a blank close clears a carried-over
+  outcome.
+- **Inherited visibility moves with the entry (M2).** No model
+  change — `commands_for_session` derives inherited visibility
+  from the entry's current `session_id` at read time. Backend
+  tests now prove a reassignment moves the command between
+  sessions, unlinking drops the inherited visibility, the
+  entry↔command link survives both, and direct session links are
+  untouched by either operation.
+- **Show More duplicates (M3).** A synchronous `loadingMoreRef`
+  guard plus a `loadingMore` state disables the button while an
+  append is in flight, and appended rows are deduplicated by
+  command id as a second safeguard. Appends never reset the
+  selection or the shift-click anchor.
+- **Selection during mutations (M4).** Link, create-session, and
+  bulk delete snapshot the ids they mutate and, on success, remove
+  only those ids from the selection — commands selected while the
+  request was in flight stay selected. Failure leaves the
+  selection untouched.
+- **Cancel during in-flight requests (M5).** Both panels' Cancel
+  buttons are disabled while their request is in flight, so a
+  create cannot navigate to the new session after an apparent
+  cancel. No request is cancelled after the backend mutation has
+  begun.
+- **Draft-aware related-entry hop (M7).** `App.openRelatedEntry`
+  resolves the related entry's status first and routes through the
+  existing `openEntry()`, so a related draft opens in the editor;
+  the session return context is threaded through unchanged.
+- **Session reassignment and autosave (M8).** The editor's
+  confirmed-session ref now tracks only sessions the entry was
+  actually persisted with — a preset session on a new entry is not
+  confirmed until the first save, so changing it before then never
+  prompts. Autosave-on-leave defers an unconfirmed move: it
+  returns `{ ok: false }` with a toast explaining the move needs
+  an explicit save, and `leaveEditor()` shows that toast and keeps
+  the user in the editor. No `window.confirm` can appear
+  mid-navigation, and nothing is silently applied or discarded.
+- **Detail preserved after refresh failure (M9).** `EntryDetail`
+  and `SessionDetail` show the full error screen only when no
+  detail has ever loaded; with detail on screen, a failed refresh
+  renders an inline error with Retry and Dismiss instead, so a
+  successful mutation followed by a failed refetch does not look
+  like a failed mutation.
+- **Create-session in-flight guard (L12).** `confirmCreate` sets a
+  ref synchronously before the first await and releases it in
+  `finally`; a second invocation while creation is in flight
+  returns without submitting. State-based button disabling stays
+  for user feedback. No backend idempotency-key system.
 
 ## Outstanding decisions (not decided in Milestone 1)
 

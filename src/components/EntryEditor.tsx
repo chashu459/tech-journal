@@ -89,13 +89,13 @@ export default function EntryEditor({
   const [filePathsText, setFilePathsText] = useState((entry?.file_paths ?? []).join("\n"));
   const [tags, setTags] = useState<string[]>((initial?.tags ?? []).map((t) => t.name));
   const [sessionId, setSessionId] = useState(entry?.session_id ?? presetSessionId ?? "");
-  /** The session the entry belonged to when the editor opened (or
-   * was pre-linked to), as last confirmed by a save. A change from
-   * this session to a different one asks first (see
-   * `resolveSessionId` in saveInternal); the ref — not state — is
-   * used so the autosave closure always sees the latest confirmed
-   * value. */
-  const confirmedSessionIdRef = useRef(entry?.session_id ?? presetSessionId ?? "");
+  /** The session the entry was actually persisted with, as last
+   * confirmed by a save. A preset session (a new entry opened from
+   * a session) is NOT confirmed until the first save — changing it
+   * before then is a first link, not a move, and must not prompt
+   * (M8). The ref — not state — is used so the autosave closure
+   * always sees the latest confirmed value. */
+  const confirmedSessionIdRef = useRef(entry?.session_id ?? "");
   const [occurredAt, setOccurredAt] = useState(toDatetimeLocalValue(entry?.occurred_at));
   const [attachments, setAttachments] = useState<Attachment[]>(initial?.attachments ?? []);
   const [manualPath, setManualPath] = useState("");
@@ -265,11 +265,13 @@ export default function EntryEditor({
     /**
      * Reassignment guard: moving an entry from one session to a
      * different one asks first, naming the old session — on explicit
-     * save and before an autosave persists the change. Declining
-     * reverts just the session selector; the save continues with the
-     * old session so the other field changes are still persisted.
-     * First links (no session → a session) and unlinking (session →
-     * no session) do not ask.
+     * save only. Autosave never reaches this prompt: it defers an
+     * unconfirmed move instead (see autosave), so no window.confirm
+     * can appear mid-navigation (M8). Declining reverts just the
+     * session selector; the save continues with the old session so
+     * the other field changes are still persisted. First links (no
+     * session → a session) and unlinking (session → no session) do
+     * not ask.
      */
     const prevSessionId = confirmedSessionIdRef.current;
     let effectiveSessionId = sessionId;
@@ -391,6 +393,17 @@ export default function EntryEditor({
   async function autosave(): Promise<{ ok: boolean; toast: string | null }> {
     if (!dirtyRef.current) return { ok: true, toast: null };
     if (title.trim() === "" && description.trim() === "") return { ok: true, toast: null };
+    // M8: an unconfirmed session move must not be autosaved, and
+    // must not trigger a window.confirm mid-navigation. Decline the
+    // leave instead: the user stays in the editor with the selector
+    // unchanged, and an explicit save prompts for the move.
+    const prevSessionId = confirmedSessionIdRef.current;
+    if (prevSessionId !== "" && sessionId !== "" && sessionId !== prevSessionId) {
+      return {
+        ok: false,
+        toast: "Session change needs confirmation — save explicitly to confirm the move.",
+      };
+    }
     const status: "draft" | "published" | "archived" =
       entry?.status === "published" || entry?.status === "archived" ? entry.status : "draft";
     const savedEntry = await saveInternal(status, { allowDerivedTitle: true, exit: false });

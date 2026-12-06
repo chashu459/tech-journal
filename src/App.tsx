@@ -93,6 +93,11 @@ export default function App() {
   const [drainError, setDrainError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
   const toastTimer = useRef<number | null>(null);
+  // Monotonic guard (H1) for the editor-detail fetch in editEntry:
+  // rapid clicks between entries can leave two getEntryDetail calls
+  // in flight; only the latest may attach its detail, or the editor
+  // would open the wrong entry.
+  const editorLoadRef = useRef(0);
   /** The open editor's autosave, registered by EntryEditor after
    * every render. Null when no editor is open. */
   const editorAutosaveRef = useRef<(() => Promise<{ ok: boolean; toast: string | null }>) | null>(
@@ -225,7 +230,13 @@ export default function App() {
     try {
       const result = await autosave();
       if (!result.ok) {
-        showToast("Could not save draft — your changes are still in the editor.", "error");
+        // Autosave declined the navigation (M8: an unconfirmed
+        // session move). Stay in the editor and show the reason —
+        // never silently discard the change or prompt mid-leave.
+        showToast(
+          result.toast ?? "Could not save draft — your changes are still in the editor.",
+          "error",
+        );
         return false;
       }
       if (result.toast) showToast(result.toast, "success");
@@ -283,6 +294,32 @@ export default function App() {
     await openDetail(entry.id, fromSessionId);
   }
 
+  /** Draft-aware related-entry hop (M7): EntryDetail hands us an
+   * id, but the draft rule lives in openEntry, which needs the
+   * entry's status. Resolve it first, then route through openEntry
+   * so a related draft opens in the editor, not read-only detail.
+   * The session return context from the current detail view is
+   * threaded through untouched. The monotonic guard (H1) covers
+   * this fetch too: a slow hop must not navigate away from the
+   * entry a faster second hop already opened. */
+  const relatedEntryLoadRef = useRef(0);
+  async function openRelatedEntry(id: string) {
+    const requestId = ++relatedEntryLoadRef.current;
+    setLoadError(null);
+    try {
+      const d = await api.getEntryDetail(id);
+      if (relatedEntryLoadRef.current !== requestId) return;
+      if (!d) {
+        setLoadError("This entry no longer exists.");
+        return;
+      }
+      openEntry(d.entry, detailReturn.kind === "session" ? detailReturn.id : null);
+    } catch (e) {
+      if (relatedEntryLoadRef.current !== requestId) return;
+      setLoadError(String(e));
+    }
+  }
+
   async function openDetail(id: string, fromSessionId: string | null = null) {
     if (!(await leaveEditor())) return;
     setEditorDirty(false);
@@ -322,13 +359,17 @@ export default function App() {
     setEditorLoading(true);
     setSection("journal");
     setView({ kind: "editor-edit", id });
+    const requestId = ++editorLoadRef.current;
     try {
-      setEditorDetail(await api.getEntryDetail(id));
+      const d = await api.getEntryDetail(id);
+      if (editorLoadRef.current !== requestId) return;
+      setEditorDetail(d);
     } catch (e) {
+      if (editorLoadRef.current !== requestId) return;
       setLoadError(String(e));
       setEditorDetail(null);
     } finally {
-      setEditorLoading(false);
+      if (editorLoadRef.current === requestId) setEditorLoading(false);
     }
   }
 
@@ -444,13 +485,10 @@ export default function App() {
             onEdit={(id) =>
               editEntry(id, detailReturn.kind === "session" ? detailReturn.id : null)
             }
-            // Related entries keep the session return context: opening
-            // one from an entry that was itself opened from a session
-            // must still return to that session on Back (M2). Without
-            // this, openDetail would reset detailReturn to journal.
-            onOpenEntry={(id) =>
-              openDetail(id, detailReturn.kind === "session" ? detailReturn.id : null)
-            }
+            // Related entries keep the session return context and
+            // route through openEntry's draft rule (M7): a related
+            // draft opens in the editor, not read-only detail.
+            onOpenEntry={(id) => void openRelatedEntry(id)}
             onOpenSession={openSession}
             onChanged={refreshAll}
           />

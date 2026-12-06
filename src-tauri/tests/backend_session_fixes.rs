@@ -591,3 +591,58 @@ fn closing_from_in_progress_keeps_outcome_optional() {
     assert_eq!(closed.outcome, None);
     assert!(closed.completed_at.is_some());
 }
+
+/// M1 (sessions audit): a session reopened with a revised outcome
+/// carries that outcome while in progress. Closing it again with a
+/// blank outcome must NOT attach the reopen rationale to the new
+/// verdict — the close path sends `clear_outcome: true` in that
+/// case, and the backend clears it.
+#[test]
+fn closing_a_reopened_session_with_blank_outcome_clears_the_carried_over_outcome() {
+    let (_dir, db) = open_test_db();
+    let created = db
+        .create_experiment_session(&session("Fix the NAS"))
+        .unwrap();
+    let closed = db
+        .update_experiment_session(
+            &created.id,
+            &UpdateExperimentSession {
+                status: Some("failed".to_string()),
+                outcome: Some("Drive is dead".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(closed.outcome.as_deref(), Some("Drive is dead"));
+    let reopened = db
+        .update_experiment_session(
+            &created.id,
+            &UpdateExperimentSession {
+                status: Some("in_progress".to_string()),
+                outcome: Some("Retrying with a new drive".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(reopened.status, "in_progress");
+    assert_eq!(
+        reopened.outcome.as_deref(),
+        Some("Retrying with a new drive")
+    );
+    assert!(reopened.completed_at.is_none());
+    // Close again, blank outcome (the close panel's patch when the
+    // field is left empty and an outcome is carried over).
+    let closed_again = db
+        .update_experiment_session(
+            &created.id,
+            &UpdateExperimentSession {
+                status: Some("successful".to_string()),
+                clear_outcome: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(closed_again.status, "successful");
+    assert_eq!(closed_again.outcome, None);
+    assert!(closed_again.completed_at.is_some());
+}

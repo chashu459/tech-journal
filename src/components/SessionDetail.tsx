@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { formatDate, formatDateTime } from "../lib/dates";
 import {
@@ -68,7 +68,14 @@ export default function SessionDetail({
   const [editOutcome, setEditOutcome] = useState("");
   const [associateId, setAssociateId] = useState("");
 
+  // Monotonic id for the latest load() call. Loads can race when
+  // the user hops between sessions or a post-mutation refresh
+  // overlaps a new navigation — only the latest response may touch
+  // state (H1). It also guards the entries list loaded alongside.
+  const loadRequestRef = useRef(0);
+
   const load = useCallback(async () => {
+    const requestId = ++loadRequestRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -76,6 +83,7 @@ export default function SessionDetail({
         api.getSessionDetail(sessionId),
         api.listEntries(),
       ]);
+      if (loadRequestRef.current !== requestId) return;
       if (!d) {
         setError("This session no longer exists.");
         setDetail(null);
@@ -84,9 +92,10 @@ export default function SessionDetail({
       }
       setAllEntries(entries);
     } catch (e) {
+      if (loadRequestRef.current !== requestId) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (loadRequestRef.current === requestId) setLoading(false);
     }
   }, [sessionId]);
 
@@ -123,12 +132,19 @@ export default function SessionDetail({
 
   async function confirmClose() {
     if (!detail) return;
+    const trimmed = closeOutcome.trim();
+    // M1: closing an in-progress session with a blank outcome clears
+    // any outcome carried over from a reopen, instead of silently
+    // attaching the reopen rationale to the new verdict. The user
+    // can still close with no outcome.
+    const patch: UpdateExperimentSession = { status: closeStatus };
+    if (trimmed !== "") {
+      patch.outcome = trimmed;
+    } else if (detail.session.outcome != null) {
+      patch.clear_outcome = true;
+    }
     const saved = await mutate(
-      () =>
-        api.updateSession(detail.session.id, {
-          status: closeStatus,
-          outcome: closeOutcome.trim() === "" ? undefined : closeOutcome.trim(),
-        }),
+      () => api.updateSession(detail.session.id, patch),
       `Session closed as ${sessionStatusLabel(closeStatus).toLowerCase()}.`,
     );
     if (saved) {
@@ -288,8 +304,13 @@ export default function SessionDetail({
     );
   }
 
-  if (loading) return <p className="status-line">Loading session…</p>;
-  if (error || !detail) {
+  // A refresh that fails after the detail already loaded keeps the
+  // detail (and any open panel) on screen with a recoverable inline
+  // error (M9) — the full error screen is only for when nothing has
+  // ever loaded, so a successful mutation followed by a failed
+  // refetch does not look like a failed mutation.
+  if (loading && !detail) return <p className="status-line">Loading session…</p>;
+  if (!detail) {
     return (
       <div>
         <button type="button" className="back-link" onClick={onBack}>
@@ -315,6 +336,19 @@ export default function SessionDetail({
       <button type="button" className="back-link" onClick={onBack}>
         ← Back to Experiments
       </button>
+      {error && (
+        <div className="error-box">
+          <p>{error}</p>
+          <div className="btn-row">
+            <button type="button" className="btn" onClick={() => void load()}>
+              Retry
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
       <div className="page-header">
         <div>
           <h2>{session.title}</h2>
@@ -440,7 +474,8 @@ export default function SessionDetail({
               rows={2}
             />
             <span className="field-hint">
-              Leaving the outcome blank keeps any previously recorded outcome.
+              Leaving the outcome blank closes the session with no outcome —
+              any outcome carried over from reopening is cleared.
             </span>
           </div>
           <div className="btn-row">
