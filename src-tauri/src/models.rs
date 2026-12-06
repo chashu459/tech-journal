@@ -182,6 +182,11 @@ pub struct JournalEntryDetail {
     pub session: Option<ExperimentSession>,
     pub attachments: Vec<Attachment>,
     pub related: Vec<RelatedEntry>,
+    /// Captured commands explicitly linked to this entry, oldest
+    /// first. Separate from the entry's free-text `commands` field,
+    /// which is manually authored text and is never merged with
+    /// these rows.
+    pub commands: Vec<CommandActivity>,
 }
 
 /// Optional filters for the journal list. Every field is optional; an
@@ -273,6 +278,10 @@ pub struct ExperimentSessionDetail {
     pub session: ExperimentSession,
     pub entries: Vec<JournalEntry>,
     pub entry_count: i64,
+    /// The session's combined command list: directly linked commands
+    /// plus commands inherited through its entries, deduplicated
+    /// with their sources attached (see [`SessionCommand`]).
+    pub commands: Vec<SessionCommand>,
 }
 
 /// Journal-entry count for one session, for the Experiments list.
@@ -557,6 +566,32 @@ pub struct CommandFilters {
     /// Max rows returned (default 500). `offset` pages through older rows.
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+}
+
+/// One entry a session command is inherited through: the command is
+/// linked to this journal entry, and the entry belongs to the
+/// session. The title is carried in the read model so the session
+/// view can name its sources (and navigate to them) without a second
+/// query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionCommandEntry {
+    pub entry_id: String,
+    pub title: String,
+}
+
+/// One command in a session's combined command list, with its
+/// association sources attached. A command is listed once even when
+/// it has several sources: `direct` is true when the user linked it
+/// straight to the session, and `via_entries` names every entry in
+/// the session it is linked through (possibly empty). The two kinds
+/// of association are stored independently (see the 0009 migration)
+/// and only combined at read time, so removing the direct link
+/// leaves the inherited visibility intact, and vice versa.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionCommand {
+    pub command: CommandActivity,
+    pub direct: bool,
+    pub via_entries: Vec<SessionCommandEntry>,
 }
 
 /// Collection preferences, stored in `app_settings` as JSON values.

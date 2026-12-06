@@ -165,6 +165,9 @@ export interface ExperimentSessionDetail {
   /** Timeline entries, chronological and deterministic. */
   entries: JournalEntry[];
   entry_count: number;
+  /** Combined command list: direct links plus commands inherited
+   * through the session's entries, deduplicated with sources. */
+  commands: SessionCommand[];
 }
 
 export interface SessionEntryCount {
@@ -198,6 +201,9 @@ export interface JournalEntryDetail {
   session: ExperimentSession | null;
   attachments: Attachment[];
   related: RelatedEntry[];
+  /** Captured commands explicitly linked to this entry, oldest first.
+   * Separate from the entry's free-text `commands` field. */
+  commands: CommandActivity[];
 }
 
 export interface EntryFilters {
@@ -301,6 +307,25 @@ export interface CommandFilters {
   terminal_session_id?: string | null;
   limit?: number | null;
   offset?: number | null;
+}
+
+/** One entry a session command is inherited through. */
+export interface SessionCommandEntry {
+  entry_id: string;
+  title: string;
+}
+
+/**
+ * One command in a session's combined command list, with its
+ * association sources. `direct` is true when the user linked it
+ * straight to the session; `via_entries` names every entry in the
+ * session it is linked through (possibly empty). A command appears
+ * once even with several sources.
+ */
+export interface SessionCommand {
+  command: CommandActivity;
+  direct: boolean;
+  via_entries: SessionCommandEntry[];
 }
 
 /** Collection preferences (stored in app_settings). Opt-in: disabled by default. */

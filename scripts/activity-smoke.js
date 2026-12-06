@@ -62,7 +62,21 @@ async function main() {
       { id: "cmd-11", text: "vim notes.txt", at: isoDaysAgo(3, 50), cwd: "/Users/chashu/secret-project" },
       { id: "cmd-12", text: "python3 -m pytest", at: isoDaysAgo(3, 200), status: "unknown", exit_code: null },
     ];
-    await page.addInitScript((seed) => {
+    // Command-association fixtures: two entries (one in a session,
+    // one standalone) and one session. Links live in entryLinks /
+    // sessionLinks below, mirroring the 0009 junction tables.
+    const STUB_DATA = {
+      entries: [
+        { id: "entry-1", device_id: "dev-mac", title: "Fix the iCloud junction", entry_type: "troubleshooting", description: "Move iCloud Photos to D: via a junction.", reason: null, procedure: null, outcome: null, recovery_instructions: null, commands: "mklink /J \"%USERPROFILE%\\Pictures\\iCloud Photos\" \"D:\\iCloud Photos\"", file_paths: null, session_id: "session-1", source: "manual", status: "published", occurred_at: isoDaysAgo(1), created_at: isoDaysAgo(1), updated_at: isoDaysAgo(1) },
+        { id: "entry-2", device_id: null, title: "Investigate slow boot", entry_type: "system_change", description: null, reason: null, procedure: null, outcome: null, recovery_instructions: null, commands: null, file_paths: null, session_id: null, source: "manual", status: "published", occurred_at: isoDaysAgo(2), created_at: isoDaysAgo(2), updated_at: isoDaysAgo(2) },
+      ],
+      sessions: [
+        { id: "session-1", device_id: "dev-mac", title: "Move iCloud Photos to D:", objective: "Free space on C:", description: "Move iCloud Photos to D: via a junction.", status: "in_progress", started_at: isoDaysAgo(1), completed_at: null, outcome: null, created_at: isoDaysAgo(1), updated_at: isoDaysAgo(1) },
+      ],
+    };
+    await page.addInitScript((data) => {
+      const seed = data.seed;
+      const stub = data.stub;
       const C = seed.map((s) => ({
         id: s.id,
         device_id: "dev-mac",
@@ -83,6 +97,14 @@ async function main() {
       }));
       window.__tj = {
         commands: C,
+        entries: stub.entries,
+        sessions: stub.sessions,
+        // Association state, mirroring the 0009 junction tables:
+        // entry id -> command ids, session id -> command ids.
+        entryLinks: {},
+        sessionLinks: {},
+        // When set, the next link call throws (failure injection).
+        failNextLink: false,
         // Per-command invocation counts, so the test can tell what a
         // background drain reloaded (H5: the journal list must not
         // reload on the 30s drain tick).
@@ -126,8 +148,71 @@ async function main() {
           switch (cmd) {
             case "app_info": return { name: "TechJournal", version: "0.1.0", data_dir: "/Users/chashu/Library/Application Support/TechJournal", database_path: "/Users/chashu/Library/Application Support/TechJournal/database/techjournal.db", platform: "macos" };
             case "list_devices": return [{ id: "dev-mac", nickname: "MacBook Pro", platform: "macos", os_version: null, hardware_info: null, device_identifier: "test-mac", first_observed_at: null, last_observed_at: null, status: "active" }];
-            case "list_experiment_sessions": return [];
+            case "list_journal_entries": return tj.entries;
+            case "list_experiment_sessions": return tj.sessions;
             case "list_tags": return [];
+            case "tags_for_entry": return [];
+            case "get_journal_entry_detail": {
+              const e = tj.entries.find((x) => x.id === args.id);
+              if (!e) return null;
+              const cmds = [...(tj.entryLinks[e.id] || [])]
+                .map((id) => tj.commands.find((c) => c.id === id))
+                .filter(Boolean)
+                .sort((a, b) => (a.occurred_at < b.occurred_at ? -1 : 1));
+              return { entry: e, tags: [], session: tj.sessions.find((s) => s.id === e.session_id) || null, attachments: [], related: [], commands: cmds };
+            }
+            case "get_experiment_session_detail": {
+              const s = tj.sessions.find((x) => x.id === args.id);
+              if (!s) return null;
+              const entries = tj.entries.filter((e) => e.session_id === s.id);
+              const byId = new Map();
+              for (const id of tj.sessionLinks[s.id] || []) {
+                const c = tj.commands.find((x) => x.id === id);
+                if (c) byId.set(id, { command: c, direct: true, via_entries: [] });
+              }
+              for (const e of entries) {
+                for (const id of tj.entryLinks[e.id] || []) {
+                  const c = tj.commands.find((x) => x.id === id);
+                  if (!c) continue;
+                  const row = byId.get(id) || { command: c, direct: false, via_entries: [] };
+                  row.via_entries.push({ entry_id: e.id, title: e.title });
+                  byId.set(id, row);
+                }
+              }
+              const commands = [...byId.values()].sort((a, b) =>
+                (a.command.occurred_at < b.command.occurred_at ? -1 : 1));
+              return { session: s, entries, entry_count: entries.length, commands };
+            }
+            case "link_commands_to_entry":
+            case "link_commands_to_session": {
+              if (tj.failNextLink) { tj.failNextLink = false; throw new Error("link failed (injected failure)"); }
+              const isEntry = cmd === "link_commands_to_entry";
+              const targetId = isEntry ? args.entryId : args.sessionId;
+              const store = isEntry ? tj.entryLinks : tj.sessionLinks;
+              const exists = isEntry
+                ? tj.entries.some((e) => e.id === targetId)
+                : tj.sessions.some((e) => e.id === targetId);
+              if (!exists) throw new Error("not found: " + targetId);
+              for (const id of args.commandIds) {
+                if (!tj.commands.some((c) => c.id === id)) throw new Error("invalid input: unknown command: " + id);
+              }
+              const set = (store[targetId] = store[targetId] || new Set());
+              let created = 0;
+              for (const id of args.commandIds) { if (!set.has(id)) { set.add(id); created++; } }
+              return created;
+            }
+            case "unlink_command_from_entry": {
+              const set = tj.entryLinks[args.entryId];
+              if (!set || !set.has(args.commandId)) return false;
+              set.delete(args.commandId);
+              return true;
+            }
+            case "unlink_command_from_session": {
+              const set = tj.sessionLinks[args.sessionId];
+              if (!set || !set.has(args.commandId)) return false;
+              set.delete(args.commandId);
+              return true;
+            }
             case "device_entry_counts": return [];
             case "session_entry_counts": return [];
             case "get_collection_settings": return { ...tj.settings };
@@ -164,7 +249,7 @@ async function main() {
               return before - tj.commands.length;
             }
             case "clear_command_activity": { const n = tj.commands.length; tj.commands = []; return n; }
-            case "list_journal_entries_filtered": return [];
+            case "list_journal_entries_filtered": return tj.entries;
             case "list_shell_integrations": return tj.integrations;
             case "install_shell_integration": return tj.integrations.find((i) => i.shell === args.shell);
             case "uninstall_shell_integration": return tj.integrations.find((i) => i.shell === args.shell);
@@ -172,7 +257,7 @@ async function main() {
           }
         },
       };
-    }, SEED);
+    }, { seed: SEED, stub: STUB_DATA });
 
     // Wait for vite preview to answer.
     for (let i = 0; i < 30; i++) {
@@ -422,6 +507,136 @@ async function main() {
     await page.getByRole("button", { name: "Disable collection" }).click();
     const stateLabel = await page.locator(".settings-section h3").first().textContent();
     check("disable flips state label to Off", /Off/.test(stateLabel), stateLabel);
+
+    // --- command associations: link from Activity, entry + session detail
+    // At this point 10 commands remain (cmd-1/cmd-2 were bulk-deleted):
+    // cmd-3 "npm run build" is row 0, cmd-4 "Get-ChildItem" row 1,
+    // cmd-5 (the long cargo command) row 2.
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await boxes.nth(0).click();
+    await boxes.nth(1).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Link to entry…" }).click();
+    const linkPanel = page.locator(".lifecycle-panel");
+    await linkPanel.waitFor({ timeout: 5000 });
+    check(
+      "link panel names the entry target and count",
+      (await linkPanel.textContent()).includes("Link 2 commands to a journal entry"),
+      await linkPanel.textContent(),
+    );
+    await page.locator("#link-target").selectOption("entry-1");
+    let confirmText = await linkPanel.textContent();
+    check(
+      "confirmation names the target and count",
+      confirmText.includes("Link 2 commands to “Fix the iCloud junction”?"),
+      confirmText,
+    );
+    await linkPanel.getByRole("button", { name: "Link 2 commands", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".status-line")?.textContent.includes("Linked 2 commands"),
+      null, { timeout: 5000 },
+    );
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("link success clears the selection", /10 commands/.test(toolbar), toolbar);
+
+    // --- link failure preserves the selection
+    await page.evaluate(() => { window.__tj.failNextLink = true; });
+    await boxes.nth(2).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Link to session…" }).click();
+    await linkPanel.waitFor({ timeout: 5000 });
+    await page.locator("#link-target").selectOption("session-1");
+    await linkPanel.getByRole("button", { name: "Link 1 command", exact: true }).click();
+    await page.locator(".error-box").waitFor({ timeout: 5000 });
+    const linkError = await page.locator(".error-box").first().textContent();
+    check("link failure shows the error", /link failed/.test(linkError), linkError);
+    toolbar = await page.locator(".toolbar-count").textContent();
+    check("selection preserved after failed link", /1 of 10 selected/.test(toolbar), toolbar);
+    await linkPanel.getByRole("button", { name: "Cancel" }).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+
+    // --- entry detail shows linked commands and unlinks one
+    await page.locator(".nav-item", { hasText: "Journal" }).click();
+    await page.locator(".entry-card", { hasText: "Fix the iCloud junction" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    const entryAssoc = page.locator(".assoc-list");
+    check(
+      "entry detail lists linked commands",
+      (await entryAssoc.textContent()).includes("npm run build") &&
+        (await entryAssoc.textContent()).includes("Get-ChildItem"),
+      await entryAssoc.textContent(),
+    );
+    await page.locator(".assoc-row", { hasText: "Get-ChildItem" }).getByRole("button", { name: "Unlink" }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll(".assoc-row")].every((r) => !r.textContent.includes("Get-ChildItem")),
+      null, { timeout: 5000 },
+    );
+    check(
+      "unlink removes only that command from the entry",
+      (await entryAssoc.textContent()).includes("npm run build"),
+      await entryAssoc.textContent(),
+    );
+
+    // --- link directly to the session from Activity
+    await page.locator(".nav-item", { hasText: "Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await boxes.nth(0).click();
+    await boxes.nth(2).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Link to session…" }).click();
+    await linkPanel.waitFor({ timeout: 5000 });
+    await page.locator("#link-target").selectOption("session-1");
+    await linkPanel.getByRole("button", { name: "Link 2 commands", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".status-line")?.textContent.includes("Linked 2 commands"),
+      null, { timeout: 5000 },
+    );
+
+    // --- session detail shows direct + inherited, deduplicated
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.locator(".session-main", { hasText: "Move iCloud Photos to D:" }).click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    const npmRow = page.locator(".assoc-row", { hasText: "npm run build" });
+    check("session lists the directly linked command once", (await npmRow.count()) === 1, `got ${await npmRow.count()}`);
+    const npmText = await npmRow.textContent();
+    check(
+      "command linked both ways shows direct + via-entry sources",
+      npmText.includes("Direct link") && npmText.includes("Via entry:") && npmText.includes("Fix the iCloud junction"),
+      npmText,
+    );
+    const longRow = page.locator(".assoc-row", { hasText: "nocapture" });
+    const longText = await longRow.textContent();
+    check(
+      "direct-only command shows no via-entry source",
+      longText.includes("Direct link") && !longText.includes("Via entry:"),
+      longText,
+    );
+    check(
+      "command unlinked from the entry is gone from the session",
+      (await page.locator(".assoc-row", { hasText: "Get-ChildItem" }).count()) === 0,
+    );
+    // Unlinking the direct link leaves the inherited one.
+    await npmRow.getByRole("button", { name: "Unlink direct link" }).click();
+    await page.waitForFunction(
+      () => {
+        const row = [...document.querySelectorAll(".assoc-row")].find((r) => r.textContent.includes("npm run build"));
+        return row && !row.textContent.includes("Direct link") && row.textContent.includes("Via entry:");
+      },
+      null, { timeout: 5000 },
+    );
+    check("unlinking direct keeps the inherited association", true);
+    // The via-entry title navigates to the entry, and Back returns
+    // to this session.
+    await npmRow.getByRole("button", { name: "Fix the iCloud junction" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Fix the iCloud junction",
+      null, { timeout: 5000 },
+    );
+    check("via-entry link opens the entry", true);
+    await page.getByRole("button", { name: "← Back to Journal" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail h2")?.textContent === "Move iCloud Photos to D:",
+      null, { timeout: 5000 },
+    );
+    check("back from the entry returns to the session", true);
 
     // --- clear all (last, destructive to the stub)
     await page.locator(".nav-item", { hasText: "Activity" }).click();

@@ -10,18 +10,18 @@ use tech_journal::db::{Db, CURRENT_SCHEMA_VERSION};
 fn migrations_run_and_record_schema_version() {
     let (_dir, db) = open_test_db();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
 }
 
 #[test]
 fn migrations_are_idempotent_on_reopen() {
     let (dir, db) = open_test_db();
-    assert_eq!(db.schema_version().unwrap(), 8);
+    assert_eq!(db.schema_version().unwrap(), 9);
     drop(db);
     // Reopen the same file: running migrations again must be a no-op.
     let path = dir.path().join("database").join("techjournal.db");
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 8);
+    assert_eq!(db2.schema_version().unwrap(), 9);
     // And the schema must still be fully usable.
     assert_eq!(db2.list_devices().unwrap().len(), 0);
 }

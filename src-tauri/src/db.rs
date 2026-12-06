@@ -36,7 +36,7 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
@@ -47,6 +47,7 @@ const MIGRATION_0005: &str = include_str!("../migrations/0005_command_activity.s
 const MIGRATION_0006: &str = include_str!("../migrations/0006_command_important.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_device_raw_identifier.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_command_activity_seq.sql");
+const MIGRATION_0009: &str = include_str!("../migrations/0009_command_associations.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -442,6 +443,17 @@ const SETTING_IMPORTANT_DIRECTORIES: &str = "collection.important_directories";
 const COMMAND_ACTIVITY_COLUMNS: &str = "id, device_id, device_identifier, command_text, \
     occurred_at, duration_ms, working_directory, shell, shell_version, exit_code, status, \
     terminal_session_id, source, important, seq, created_at, updated_at";
+
+/// Same list, qualified with the `c` table alias, for queries that
+/// join `command_activity` (aliased `c`) to another table — the
+/// junction tables also have a `created_at` column, so the bare list
+/// is ambiguous there. Keep in the same order as
+/// [`COMMAND_ACTIVITY_COLUMNS`]; `row_command_activity` reads by
+/// position, so the two lists must select the same columns in the
+/// same order.
+const COMMAND_ACTIVITY_COLUMNS_C: &str = "c.id, c.device_id, c.device_identifier, c.command_text, \
+    c.occurred_at, c.duration_ms, c.working_directory, c.shell, c.shell_version, c.exit_code, c.status, \
+    c.terminal_session_id, c.source, c.important, c.seq, c.created_at, c.updated_at";
 
 fn row_command_activity(row: &Row) -> rusqlite::Result<CommandActivity> {
     Ok(CommandActivity {
@@ -937,6 +949,7 @@ impl Db {
             (6, MIGRATION_0006),
             (7, MIGRATION_0007),
             (8, MIGRATION_0008),
+            (9, MIGRATION_0009),
         ];
         for (version, sql) in migrations {
             if applied.contains(version) {
@@ -1226,12 +1239,14 @@ impl Db {
             }
         }
         related.sort_by(|a, b| a.title.cmp(&b.title));
+        let commands = self.commands_for_journal_entry(id)?;
         Ok(Some(JournalEntryDetail {
             entry,
             tags,
             session,
             attachments,
             related,
+            commands,
         }))
     }
 
@@ -1520,10 +1535,12 @@ impl Db {
         };
         let entries = self.list_journal_entries_for_session(id)?;
         let entry_count = entries.len() as i64;
+        let commands = self.commands_for_session(id)?;
         Ok(Some(ExperimentSessionDetail {
             session,
             entries,
             entry_count,
+            commands,
         }))
     }
 
@@ -2696,9 +2713,6 @@ impl Db {
         Ok(removed)
     }
 
-    /// Delete all captured commands. Returns how many rows were
-    /// removed. The queue file is untouched — lines still queued are
-    /// ingested by the next drain.
     /// Delete every persisted command record AND remove pending
     /// queued commands (the live queue file plus any leftover drain
     /// files), so nothing reappears on the next drain. Returns the
@@ -2730,6 +2744,236 @@ impl Db {
             conn.query_row("SELECT COUNT(*) FROM command_activity", [], |r| r.get(0))?;
         conn.execute("DELETE FROM command_activity", [])?;
         Ok(count)
+    }
+
+    // ----------------------------------------- command associations
+    // Two independent many-to-many relationships (migration 0009):
+    // journal_entry_commands and experiment_session_commands. Links
+    // are explicit only — nothing here auto-associates — and use
+    // command ids, never device_id, so commands with a NULL
+    // device_id link exactly like registered ones.
+
+    /// Link commands to a journal entry, in one transaction. Returns
+    /// how many NEW associations were created. The entry must exist
+    /// and every command id must exist, or nothing is written and a
+    /// readable error is returned; associations that already exist
+    /// are harmless no-ops (`INSERT OR IGNORE`). An empty list links
+    /// nothing. Linking a command to an entry never creates a
+    /// session link, even when the entry belongs to a session — the
+    /// session view derives inherited commands at read time.
+    pub fn link_commands_to_entry(&self, entry_id: &str, command_ids: &[String]) -> Result<i64> {
+        self.in_transaction(|tx| {
+            let entry_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM journal_entries WHERE id = ?1)",
+                params![entry_id],
+                |r| r.get(0),
+            )?;
+            if !entry_exists {
+                return Err(DbError::NotFound(format!("journal entry {entry_id}")));
+            }
+            // Validate every id first, so a missing command fails
+            // before anything is inserted and the bulk link is
+            // all-or-nothing.
+            let mut missing: Vec<String> = Vec::new();
+            for id in command_ids {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM command_activity WHERE id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    missing.push(id.clone());
+                }
+            }
+            if !missing.is_empty() {
+                return Err(DbError::InvalidInput(format!(
+                    "unknown command{}: {}",
+                    if missing.len() == 1 { "" } else { "s" },
+                    missing.join(", ")
+                )));
+            }
+            let now = now_utc();
+            let mut created = 0i64;
+            for id in command_ids {
+                created += tx.execute(
+                    "INSERT OR IGNORE INTO journal_entry_commands \
+                     (journal_entry_id, command_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![entry_id, id, now],
+                )? as i64;
+            }
+            Ok(created)
+        })
+    }
+
+    /// Link commands directly to an experiment session, in one
+    /// transaction. Same contract as
+    /// [`Db::link_commands_to_entry`]: the session and every command
+    /// must exist, existing links are no-ops, and the count returned
+    /// is the number of NEW associations. A direct session link is
+    /// independent of any entry link — linking here never touches
+    /// journal_entry_commands.
+    pub fn link_commands_to_session(
+        &self,
+        session_id: &str,
+        command_ids: &[String],
+    ) -> Result<i64> {
+        self.in_transaction(|tx| {
+            let session_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM experiment_sessions WHERE id = ?1)",
+                params![session_id],
+                |r| r.get(0),
+            )?;
+            if !session_exists {
+                return Err(DbError::NotFound(format!(
+                    "experiment session {session_id}"
+                )));
+            }
+            let mut missing: Vec<String> = Vec::new();
+            for id in command_ids {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM command_activity WHERE id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    missing.push(id.clone());
+                }
+            }
+            if !missing.is_empty() {
+                return Err(DbError::InvalidInput(format!(
+                    "unknown command{}: {}",
+                    if missing.len() == 1 { "" } else { "s" },
+                    missing.join(", ")
+                )));
+            }
+            let now = now_utc();
+            let mut created = 0i64;
+            for id in command_ids {
+                created += tx.execute(
+                    "INSERT OR IGNORE INTO experiment_session_commands \
+                     (session_id, command_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![session_id, id, now],
+                )? as i64;
+            }
+            Ok(created)
+        })
+    }
+
+    /// Remove one entry↔command association. Returns false when no
+    /// such association exists. Only the link is removed — the entry
+    /// and the command are untouched, and a direct session link for
+    /// the same command (if any) is unaffected.
+    pub fn unlink_command_from_entry(&self, entry_id: &str, command_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM journal_entry_commands \
+             WHERE journal_entry_id = ?1 AND command_id = ?2",
+            params![entry_id, command_id],
+        )? > 0)
+    }
+
+    /// Remove one direct session↔command association. Returns false
+    /// when no such association exists. Only the direct link is
+    /// removed — the command is untouched, and an inherited link
+    /// through an entry in this session (if any) keeps the command
+    /// visible in the session view.
+    pub fn unlink_command_from_session(&self, session_id: &str, command_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM experiment_session_commands \
+             WHERE session_id = ?1 AND command_id = ?2",
+            params![session_id, command_id],
+        )? > 0)
+    }
+
+    /// Commands linked to one journal entry, oldest first
+    /// (`occurred_at ASC, seq ASC, id ASC`) — chronological, like
+    /// the session timeline, so a reader follows the work in the
+    /// order it happened. (The Activity list is newest-first;
+    /// association views are oldest-first by design — see
+    /// docs/DECISIONS.md.)
+    pub fn commands_for_journal_entry(&self, entry_id: &str) -> Result<Vec<CommandActivity>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COMMAND_ACTIVITY_COLUMNS_C} FROM command_activity c \
+             JOIN journal_entry_commands jec ON jec.command_id = c.id \
+             WHERE jec.journal_entry_id = ?1 \
+             ORDER BY c.occurred_at ASC, c.seq ASC, c.id ASC"
+        ))?;
+        let rows = stmt.query_map(params![entry_id], row_command_activity)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
+    }
+
+    /// The combined command list for one session: commands linked
+    /// directly to the session, plus commands linked to journal
+    /// entries belonging to the session. Each command appears once,
+    /// with its sources attached: `direct` when explicitly linked to
+    /// the session, `via_entries` naming every entry in the session
+    /// it is linked through. The two kinds of association are stored
+    /// independently and only combined here, at read time, so
+    /// removing one kind never affects the other's visibility. Two
+    /// queries, no N+1: one for the commands (with a direct flag),
+    /// one for all the entry sources.
+    pub fn commands_for_session(&self, session_id: &str) -> Result<Vec<SessionCommand>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COMMAND_ACTIVITY_COLUMNS_C}, \
+                EXISTS(SELECT 1 FROM experiment_session_commands esc \
+                       WHERE esc.session_id = ?1 AND esc.command_id = c.id) \
+             FROM command_activity c \
+             WHERE c.id IN ( \
+                 SELECT command_id FROM experiment_session_commands WHERE session_id = ?1 \
+                 UNION \
+                 SELECT jec.command_id FROM journal_entry_commands jec \
+                   JOIN journal_entries je ON je.id = jec.journal_entry_id \
+                   WHERE je.session_id = ?1 \
+             ) \
+             ORDER BY c.occurred_at ASC, c.seq ASC, c.id ASC"
+        ))?;
+        // The EXISTS flag is column 17: COMMAND_ACTIVITY_COLUMNS has
+        // 17 columns (indices 0..16).
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row_command_activity(row)?, row.get::<_, bool>(17)?))
+        })?;
+        let mut pairs: Vec<(CommandActivity, bool)> = Vec::new();
+        for row in rows {
+            pairs.push(row?);
+        }
+        // All entry sources for this session in one query.
+        let mut stmt2 = conn.prepare(
+            "SELECT jec.command_id, je.id, je.title \
+             FROM journal_entry_commands jec \
+             JOIN journal_entries je ON je.id = jec.journal_entry_id \
+             WHERE je.session_id = ?1 \
+             ORDER BY je.title ASC, jec.command_id ASC",
+        )?;
+        let source_rows = stmt2.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                SessionCommandEntry {
+                    entry_id: row.get(1)?,
+                    title: row.get(2)?,
+                },
+            ))
+        })?;
+        let mut by_command: std::collections::HashMap<String, Vec<SessionCommandEntry>> =
+            std::collections::HashMap::new();
+        for row in source_rows {
+            let (command_id, entry) = row?;
+            by_command.entry(command_id).or_default().push(entry);
+        }
+        Ok(pairs
+            .into_iter()
+            .map(|(command, direct)| {
+                let via_entries = by_command.remove(&command.id).unwrap_or_default();
+                SessionCommand {
+                    command,
+                    direct,
+                    via_entries,
+                }
+            })
+            .collect())
     }
 
     /// How many commands are waiting to be drained: lines in the

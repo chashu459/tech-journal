@@ -175,7 +175,7 @@ to `docs/screenshots-activity-compact/`. The script lives in the repo
 ## Adding a migration
 
 1. Add `src-tauri/migrations/000N_what_it_does.sql` (next number;
-   current version is 8).
+   current version is 9).
 2. In `src-tauri/src/db.rs`, add the `include_str!` constant and the
    `(N, MIGRATION_000N)` entry in `run_migrations`, and bump
    `CURRENT_SCHEMA_VERSION` to N.

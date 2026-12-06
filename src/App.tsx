@@ -290,6 +290,13 @@ export default function App() {
     setDetailReturn(
       fromSessionId ? { kind: "session", id: fromSessionId } : { kind: "journal" },
     );
+    // The detail view only renders in the journal section: without
+    // this, opening a published entry from a session timeline (or
+    // from a session's captured-commands list) changed the view but
+    // left the Experiments section mounted, so nothing visibly
+    // happened. The return trip (Back / Esc) already restores the
+    // session via detailReturn.
+    setSection("journal");
     setView({ kind: "detail", id });
   }
 

@@ -3,12 +3,14 @@ import { api } from "../lib/api";
 import { formatDate, formatDateTime } from "../lib/dates";
 import {
   SESSION_TERMINAL_STATUSES,
+  commandStatusLabel,
   isSessionClosed,
   sessionStatusLabel,
   type Device,
   type ExperimentSession,
   type ExperimentSessionDetail,
   type JournalEntry,
+  type SessionCommand,
   type UpdateExperimentSession,
 } from "../lib/types";
 import EmptyState from "./EmptyState";
@@ -258,6 +260,32 @@ export default function SessionDetail({
       return;
     }
     await mutate(() => api.unlinkEntryFromSession(entry.id), `“${entry.title}” removed from this session.`);
+  }
+
+  /** Remove the DIRECT link between a command and this session.
+   * Only offered for directly linked commands: a command that is
+   * here only through an entry has no direct link to remove, and
+   * removing the direct link never touches the entry link — the
+   * command stays visible through its entry. */
+  async function unlinkDirectCommand(sc: SessionCommand) {
+    if (!detail) return;
+    const c = sc.command;
+    const via = sc.via_entries.map((v) => `“${v.title}”`).join(", ");
+    if (
+      !window.confirm(
+        `Remove the direct link between “${c.command_text}” and this session?${
+          via ? ` It stays visible through ${via}.` : " The command itself is kept."
+        }`,
+      )
+    ) {
+      return;
+    }
+    await mutate(
+      () => api.unlinkCommandFromSession(detail.session.id, c.id),
+      via
+        ? `Direct link for “${c.command_text}” removed — still visible through its entry.`
+        : `Direct link for “${c.command_text}” removed.`,
+    );
   }
 
   if (loading) return <p className="status-line">Loading session…</p>;
@@ -545,6 +573,70 @@ export default function SessionDetail({
               </div>
             ))}
           </div>
+        )}
+      </section>
+
+      <section>
+        <h3>Captured commands</h3>
+        {detail.commands.length === 0 ? (
+          <p className="field-hint">
+            No captured commands linked yet — link commands to this session directly, or to one
+            of its entries, from Activity.
+          </p>
+        ) : (
+          <ul className="assoc-list">
+            {detail.commands.map((sc) => {
+              const c = sc.command;
+              return (
+                <li key={c.id} className="assoc-row">
+                  <code className="assoc-text">{c.command_text}</code>
+                  <span className="assoc-meta">
+                    {formatDateTime(c.occurred_at)} · {c.shell}
+                    {c.exit_code !== null ? ` · exit ${c.exit_code}` : ""} ·{" "}
+                    {commandStatusLabel(c.status)}
+                  </span>
+                  <span className="assoc-source">
+                    {sc.direct && <span className="chip chip-accent">Direct link</span>}
+                    {sc.via_entries.length > 0 && (
+                      <span>
+                        Via {sc.via_entries.length === 1 ? "entry" : "entries"}:{" "}
+                        {sc.via_entries.map((v, i) => {
+                          const entry = entries.find((e) => e.id === v.entry_id);
+                          return (
+                            <span key={v.entry_id}>
+                              {i > 0 && ", "}
+                              {entry ? (
+                                <button
+                                  type="button"
+                                  className="qe-add"
+                                  onClick={() => onOpenEntry(entry)}
+                                >
+                                  {v.title}
+                                </button>
+                              ) : (
+                                v.title
+                              )}
+                            </span>
+                          );
+                        })}
+                      </span>
+                    )}
+                  </span>
+                  {sc.direct && (
+                    <button
+                      type="button"
+                      className="btn btn-quiet btn-small"
+                      onClick={() => unlinkDirectCommand(sc)}
+                      disabled={busy}
+                      title="Remove the direct link to this session (an entry link, if any, is kept)"
+                    >
+                      Unlink direct link
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
         )}
       </section>
 

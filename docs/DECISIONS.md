@@ -1112,3 +1112,169 @@ both shells with a leading-space command that is not on the denylist
 interactions: `ignorespace` drops the line from history entirely
 (same outcome, verified live); `ignoredups` / `erasedups` can hide
 repeated commands.
+
+## Decisions made in the Command Associations milestone (2026-12-05)
+
+### Two independent many-to-many relationships (migration 0009)
+
+Captured commands can be linked to journal entries and to experiment
+sessions, through two junction tables — `journal_entry_commands`
+and `experiment_session_commands` — each with a composite primary
+key (so duplicate associations cannot arise) and `ON DELETE CASCADE`
+on both foreign keys (so deleting an entry, a session, or a command
+removes only the association rows, never the other side). A command
+can be linked to many entries and many sessions, and an entry or a
+session can hold many commands. The relationships are independent:
+linking a command to an entry never creates a session link, and
+linking to a session never touches any entry link. No implicit
+entry↔session link is stored — entry membership in a session is
+still the `journal_entries.session_id` column alone.
+
+### Links are explicit only — no automatic matching
+
+Nothing is ever linked automatically: no timestamp, device, command
+text, or session-membership matching, and no automatic entry or
+session creation. The only way a link comes to exist is the user
+selecting commands in Activity and confirming a target, or the
+equivalent explicit call. This follows from the remediation audit's
+acceptance that capture is best-effort observation: an automatic
+match would present a guess as a fact.
+
+### Associations use command ids, never device identity
+
+Links are keyed by command id (`command_activity.id`) only. They do
+not depend on `device_id`: commands captured before registration
+(`device_id` NULL) link exactly like registered ones, and a link
+survives any later device merge/split because it never references a
+device. This is why the associations milestone could proceed while
+device identity stays hostname-based (see "Device identity remains
+hostname-based for now" above) — nothing in the association model
+leans on `device_id` being reliable.
+
+### Direct vs inherited session commands
+
+A session's command list has two sources, combined at read time by
+`Db::commands_for_session`:
+
+- **Direct:** the user explicitly linked the command to the session
+  (`experiment_session_commands`).
+- **Inherited (via entry):** the command is linked to a journal
+  entry that belongs to the session (`journal_entry_commands` +
+  `journal_entries.session_id`).
+
+The two are stored independently and only combined in the read
+query (one query for the commands with a direct flag, one for all
+the entry sources — no N+1). A command with both sources is listed
+once, with `direct: true` and its entry sources named; a command
+linked through two entries in the same session is listed once with
+both entries named. Removing the direct link leaves the inherited
+visibility intact, and vice versa — unlinking never touches the
+other kind of association.
+
+### Association views are chronological, oldest first
+
+Both `commands_for_journal_entry` and `commands_for_session` order
+by `occurred_at ASC, seq ASC, id ASC` — oldest first, like the
+session timeline, so a reader follows the work in the order it
+happened. This deliberately differs from the Activity list
+(newest-first): an association view tells the story of one piece of
+work, not the latest activity. The `seq` tiebreak keeps same-second
+commands in drain order.
+
+### Unlinking removes only the relationship
+
+Unlinking a command from an entry or a session deletes exactly one
+junction row. It never deletes the command activity record, the
+entry, or the session. In the session view, only a direct link can
+be unlinked: a command that is there only through an entry has no
+direct link to remove, and the user must unlink it from the entry
+instead — the session view never offers an action that would
+silently remove an entry association.
+
+### The free-text `commands` field is separate
+
+A journal entry's `commands` field (migration 0002) is manually
+authored text, stored only and never executed. It is untouched by
+this milestone and is never merged with captured command activity:
+the entry detail shows it as "Commands" and the linked rows as
+"Captured commands", as two distinct sections.
+
+### Linking flow: select, pick, confirm, persist atomically
+
+From Activity: select one or more commands, choose "Link to
+entry…" or "Link to session…", pick an existing target (the picker
+shows type/status and date alongside the title, so similar titles
+can be told apart, and can be filtered by title), and confirm in
+the panel, which names the target and the number of selected
+commands and states the scope (entry-only, or direct session link).
+The bulk link runs in one transaction: an unknown target or
+command id fails the whole selection (nothing partially applied),
+already-linked commands are harmless no-ops, and the selection is
+cleared only on success — on failure it is preserved so the user
+can retry. Selection itself is unchanged: Select All, Shift-click,
+filtering, and bulk delete behave exactly as before, and linking
+never links to both an entry and its session.
+
+### Pre-existing navigation fix found while building this
+
+Opening a published entry from a session timeline (or from a
+session's captured-commands list) visibly did nothing: `openDetail`
+in `App.tsx` changed the view but left the Experiments section
+mounted, and the entry detail only renders in the journal section.
+(Drafts worked, because the editor path did switch sections.) The
+fix is one line — `openDetail` now switches to the journal section;
+returning (Back / Esc) already restores the session via
+`detailReturn`. Covered by the smoke test's via-entry round trip.
+
+### Command capture is best-effort observation, not an authoritative audit log
+
+Recorded as an accepted limitation by the 2026-12-05 independent
+post-remediation audit (verdict: conditional pass). Command capture
+is intended to provide a useful record of typed shell commands, but
+it provides no absolute no-loss guarantee, and it must not be relied
+on as an audit log. Known limitations:
+
+- A narrow drain race remains: a shell process that opened the queue
+  file before rotation and writes after the drain's final stability
+  check but before the rotated file is deleted writes to an unlinked
+  file, and that one command is lost (sub-millisecond window,
+  documented in `drain_one_file`). Closing it would need a
+  cross-platform file lock around rotation + stability check, or
+  hook-side acknowledgement — neither is implemented in this task.
+- Concurrent shell appends can interleave mid-line for very large
+  commands written in multiple chunks (L5); a torn line is counted
+  invalid at drain, never silently merged. Non-UTF-8 lines are
+  counted invalid, never stored lossy, and commands over the
+  8,000-character cap are rejected at drain and counted invalid.
+- Shell-history-based deduplication is imperfect: the bash hook
+  dedups on the history number alone, so after `history -c` (or
+  history rotation) the next command can be skipped as a duplicate
+  (L11); `HISTCONTROL=ignoredups` / `erasedups` can hide repeated
+  commands.
+- Commands or arguments may contain secrets. The denylist and
+  exclusions are best-effort, not a security boundary: they match
+  the command as typed and have documented bypasses (see
+  `COMMAND_CAPTURE.md`). The reliable protections are the
+  leading-space convention, a command exclusion, or deleting the
+  record.
+
+### Device identity remains hostname-based for now
+
+Also recorded as an accepted limitation by the 2026-12-05
+independent post-remediation audit. Device identity is based on
+normalized hostnames (see "Device identity: one canonical hostname"
+above), not on a stable per-installation UUID — the UUID is designed
+but not implemented, and this task does not implement it or any
+retroactive device reconciliation. Consequences:
+
+- Machines sharing a hostname may be merged: ingestion resolves to
+  the oldest registration.
+- A hostname change may split a device's history: re-registration
+  under the new name creates a new device row, and the old row and
+  its commands stay behind with no warning and no backfill.
+- Commands captured before device registration may retain a null
+  `device_id` (the raw identifier is kept); there is no later
+  reconciliation or backfill.
+- Command associations must use command IDs and must not depend on
+  `device_id`: the association design has to work with `NULL`
+  `device_id` rows and with merged or split device history.

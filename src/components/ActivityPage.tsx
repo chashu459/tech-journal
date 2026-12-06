@@ -2,15 +2,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { formatDate, formatTime, localDayKey } from "../lib/dates";
 import {
+  entryTypeLabel,
+  sessionStatusLabel,
   type CommandActivity,
   type CommandFilters,
   type Device,
+  type ExperimentSession,
+  type JournalEntry,
   type QueueDrainReport,
 } from "../lib/types";
 import CommandDetail from "./CommandDetail";
 import EmptyState from "./EmptyState";
 
 const PAGE_SIZE = 100;
+
+/** One candidate target for the link panel, with enough detail to
+ * tell apart entries or sessions with similar titles. */
+interface LinkCandidate {
+  id: string;
+  title: string;
+  detail: string;
+}
+
+type LinkKind = "entry" | "session";
 
 interface ActivityPageProps {
   devices: Device[];
@@ -51,10 +65,11 @@ function groupLabel(dayKey: string, first: CommandActivity): string {
 /**
  * Compact command history: one row per command (checkbox, command text,
  * time, exit status), grouped by local day, newest first. Multi-select
- * prepares the future command-to-entry/session association workflow;
- * the action bar only offers Clear and Delete selected for now.
- * Selection is always a subset of the loaded visible rows — changing
- * the filters prunes it, and Select all covers loaded rows only.
+ * feeds bulk delete and the command-linking workflow below: selected
+ * commands can be linked to a journal entry or directly to an
+ * experiment session. Selection is always a subset of the loaded
+ * visible rows — changing the filters prunes it, and Select all covers
+ * loaded rows only.
  */
 export default function ActivityPage({
   devices,
@@ -75,6 +90,16 @@ export default function ActivityPage({
   const [queued, setQueued] = useState(0);
   const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
   const [busy, setBusy] = useState(false);
+  // Link panel: which kind of target the selection is being linked
+  // to, the loaded candidates, and the chosen target. The panel is
+  // also the confirmation step — it names the target and the number
+  // of selected commands before anything is persisted.
+  const [linkKind, setLinkKind] = useState<LinkKind | null>(null);
+  const [linkCandidates, setLinkCandidates] = useState<LinkCandidate[]>([]);
+  const [linkSearch, setLinkSearch] = useState("");
+  const [linkTargetId, setLinkTargetId] = useState("");
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [linkNotice, setLinkNotice] = useState<string | null>(null);
 
   const load = useCallback(
     async (offset: number, append: boolean) => {
@@ -120,6 +145,7 @@ export default function ActivityPage({
     // replaces the manual one — otherwise the manual report would
     // stay on screen while newer background drains happened.
     setDrainInfo(null);
+    setLinkNotice(null);
     load(0, false);
   }, [load, refreshToken]);
 
@@ -250,6 +276,75 @@ export default function ActivityPage({
     }
   }
 
+  /** Open the link panel for one target kind, loading the candidates
+   * on demand (entries and sessions are App-level data, but Activity
+   * loads its own lists only when the user asks to link — the same
+   * pattern SessionDetail uses for its entries). */
+  async function openLinkPanel(kind: LinkKind) {
+    setLinkKind(kind);
+    setLinkSearch("");
+    setLinkTargetId("");
+    setLinkNotice(null);
+    setError(null);
+    try {
+      if (kind === "entry") {
+        const entries: JournalEntry[] = await api.listEntries();
+        setLinkCandidates(
+          entries.map((e) => ({
+            id: e.id,
+            title: e.title,
+            detail: `${entryTypeLabel(e.entry_type)} · ${formatDate(e.occurred_at ?? e.created_at)} · ${e.status}`,
+          })),
+        );
+      } else {
+        const sessions: ExperimentSession[] = await api.listSessions();
+        setLinkCandidates(
+          sessions.map((s) => ({
+            id: s.id,
+            title: s.title,
+            detail: `${sessionStatusLabel(s.status)} · Started ${formatDate(s.started_at)}`,
+          })),
+        );
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  /** Persist the link. The selection is cleared ONLY on success —
+   * on failure it is preserved so the user can retry without
+   * re-selecting. */
+  async function confirmLink() {
+    const target = linkCandidates.find((c) => c.id === linkTargetId);
+    if (!linkKind || !target) return;
+    const ids = [...selectedIds];
+    setLinkBusy(true);
+    setError(null);
+    try {
+      const created =
+        linkKind === "entry"
+          ? await api.linkCommandsToEntry(target.id, ids)
+          : await api.linkCommandsToSession(target.id, ids);
+      const already = ids.length - created;
+      setLinkNotice(
+        `Linked ${ids.length} ${ids.length === 1 ? "command" : "commands"} to “${target.title}”${
+          already > 0
+            ? ` (${already} ${already === 1 ? "was" : "were"} already linked)`
+            : ""
+        }.`,
+      );
+      setSelectedIds(new Set());
+      lastIndexRef.current = null;
+      setLinkKind(null);
+    } catch (e) {
+      // Keep the selection and the panel open: the failure is shown
+      // above and the user can retry or pick another target.
+      setError(String(e));
+    } finally {
+      setLinkBusy(false);
+    }
+  }
+
   if (selectedId) {
     return (
       <CommandDetail
@@ -270,6 +365,12 @@ export default function ActivityPage({
 
   const selectedCount = selectedIds.size;
   const allSelected = rows.length > 0 && selectedCount === rows.length;
+  const linkTarget = linkCandidates.find((c) => c.id === linkTargetId) ?? null;
+  const linkQuery = linkSearch.trim().toLowerCase();
+  const filteredCandidates =
+    linkQuery === ""
+      ? linkCandidates
+      : linkCandidates.filter((c) => c.title.toLowerCase().includes(linkQuery));
 
   return (
     <div>
@@ -329,6 +430,8 @@ export default function ActivityPage({
           </p>
         );
       })()}
+
+      {linkNotice && <p className="status-line">{linkNotice}</p>}
 
       <div className="filter-bar">
         <input
@@ -440,6 +543,22 @@ export default function ActivityPage({
                 >
                   Delete selected
                 </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={() => openLinkPanel("entry")}
+                  disabled={busy}
+                >
+                  Link to entry…
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  onClick={() => openLinkPanel("session")}
+                  disabled={busy}
+                >
+                  Link to session…
+                </button>
                 {hasMore && (
                   <span className="field-hint">
                     Only loaded commands are selected — Show more loads the rest.
@@ -448,6 +567,83 @@ export default function ActivityPage({
               </>
             )}
           </div>
+
+          {linkKind && selectedCount > 0 && (
+            <section className="lifecycle-panel" aria-label="Link selected commands">
+              <h3>
+                {linkKind === "entry"
+                  ? `Link ${selectedCount} ${selectedCount === 1 ? "command" : "commands"} to a journal entry`
+                  : `Link ${selectedCount} ${selectedCount === 1 ? "command" : "commands"} directly to an experiment session`}
+              </h3>
+              <p className="field-hint">
+                {linkKind === "entry"
+                  ? "The commands link to the entry only — they are not linked to the entry's session."
+                  : "This is a direct session link — the commands are not linked to any journal entry."}
+              </p>
+              {linkCandidates.length === 0 ? (
+                <p className="field-hint">
+                  {linkKind === "entry"
+                    ? "No journal entries yet — create one from the Journal tab first."
+                    : "No experiment sessions yet — create one from the Experiments tab first."}
+                </p>
+              ) : (
+                <>
+                  <div className="qe-field">
+                    <label htmlFor="link-search">Filter by title</label>
+                    <input
+                      id="link-search"
+                      type="search"
+                      value={linkSearch}
+                      onChange={(e) => setLinkSearch(e.target.value)}
+                      placeholder="Type to filter…"
+                    />
+                  </div>
+                  <div className="qe-field">
+                    <label htmlFor="link-target">
+                      {linkKind === "entry" ? "Journal entry" : "Experiment session"}
+                    </label>
+                    <select
+                      id="link-target"
+                      value={linkTargetId}
+                      onChange={(e) => setLinkTargetId(e.target.value)}
+                    >
+                      <option value="">Choose…</option>
+                      {filteredCandidates.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.title} — {c.detail}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {linkTarget && (
+                    <p>
+                      Link {selectedCount} {selectedCount === 1 ? "command" : "commands"} to “
+                      {linkTarget.title}”?
+                    </p>
+                  )}
+                  <div className="btn-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => confirmLink()}
+                      disabled={linkBusy || linkTargetId === ""}
+                    >
+                      {linkBusy
+                        ? "Linking…"
+                        : `Link ${selectedCount} ${selectedCount === 1 ? "command" : "commands"}`}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => setLinkKind(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+          )}
 
           {groups.map((group) => (
             <div key={group.key} className="activity-group">

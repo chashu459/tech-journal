@@ -527,6 +527,62 @@ pub fn clear_command_activity(db: State<'_, Db>) -> Result<i64, String> {
         .map_err(|e| e.to_string())
 }
 
+// ------------------------------------------------------- command links
+/// Link captured commands to a journal entry (see
+/// `Db::link_commands_to_entry`). Returns how many NEW associations
+/// were created; commands already linked to the entry are not
+/// errors. Linking to an entry never creates a session link.
+#[tauri::command]
+pub fn link_commands_to_entry(
+    db: State<'_, Db>,
+    entry_id: String,
+    command_ids: Vec<String>,
+) -> Result<i64, String> {
+    db.link_commands_to_entry(&entry_id, &command_ids)
+        .map_err(|e| e.to_string())
+}
+
+/// Link captured commands directly to an experiment session (see
+/// `Db::link_commands_to_session`). Returns how many NEW associations
+/// were created. A direct session link is independent of any entry
+/// link for the same command.
+#[tauri::command]
+pub fn link_commands_to_session(
+    db: State<'_, Db>,
+    session_id: String,
+    command_ids: Vec<String>,
+) -> Result<i64, String> {
+    db.link_commands_to_session(&session_id, &command_ids)
+        .map_err(|e| e.to_string())
+}
+
+/// Remove one entry↔command association. Returns false when no such
+/// association exists. Only the link is removed — the entry and the
+/// command are untouched.
+#[tauri::command]
+pub fn unlink_command_from_entry(
+    db: State<'_, Db>,
+    entry_id: String,
+    command_id: String,
+) -> Result<bool, String> {
+    db.unlink_command_from_entry(&entry_id, &command_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Remove one direct session↔command association. Returns false when
+/// no such association exists. Only the direct link is removed — the
+/// command is untouched, and an inherited link through an entry in
+/// this session keeps the command visible in the session view.
+#[tauri::command]
+pub fn unlink_command_from_session(
+    db: State<'_, Db>,
+    session_id: String,
+    command_id: String,
+) -> Result<bool, String> {
+    db.unlink_command_from_session(&session_id, &command_id)
+        .map_err(|e| e.to_string())
+}
+
 fn home_dir_or_err() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "could not determine the home directory".to_string())
 }

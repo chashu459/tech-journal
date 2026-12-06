@@ -92,7 +92,7 @@ Rules:
 ## Data model
 
 Schema: `src-tauri/migrations/0001_initial.sql` through
-`0008_command_activity_seq.sql` (below). Current schema version is 8
+`0009_command_associations.sql` (below). Current schema version is 9
 (see `CURRENT_SCHEMA_VERSION` in `src-tauri/src/db.rs`). Entities:
 
 - `devices` — one row per computer. Identity is the UUID; the
@@ -308,6 +308,25 @@ that race into a swallowed insert (ingestion uses
 and verify the backfill order, and that same-second commands list
 in drain order with stable pagination. `CURRENT_SCHEMA_VERSION` is
 8.
+
+Migration 0009 (`0009_command_associations.sql`) adds two junction
+tables, `journal_entry_commands` and `experiment_session_commands`,
+linking captured commands to journal entries and to experiment
+sessions (many-to-many both ways, composite primary keys so
+duplicates cannot arise, all foreign keys `ON DELETE CASCADE` so
+deleting an entry, a session, or a command removes only the
+association rows). The links are explicit only — nothing is ever
+linked automatically — and keyed by command id, never by device:
+commands with a NULL `device_id` link exactly like registered ones.
+A session's command list is the union of its direct links and the
+commands linked to its entries, combined at read time (see
+`Db::commands_for_session`); linking a command to an entry never
+creates a direct session link. Association views order oldest-first
+(`occurred_at ASC, seq ASC, id ASC`), unlike the newest-first
+Activity list. Tests migrate a hand-built 0008 database to 9 and
+verify old data survives, plus bulk-link atomicity, FK cascades,
+and direct/inherited deduplication with source metadata.
+`CURRENT_SCHEMA_VERSION` is 9.
 
 ## Full-text search (FTS5)
 

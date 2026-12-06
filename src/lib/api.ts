@@ -114,6 +114,20 @@ export const api = {
   deleteCommandActivityBulk: (ids: string[]) =>
     invoke<number>("delete_command_activity_bulk", { ids }),
   clearCommandActivity: () => invoke<number>("clear_command_activity"),
+
+  // --- command associations (migration 0009)
+  // Linking is explicit only: these are the only ways a command gets
+  // associated with an entry or a session. Returns how many NEW
+  // associations were created; already-linked commands are no-ops.
+  linkCommandsToEntry: (entryId: string, commandIds: string[]) =>
+    invoke<number>("link_commands_to_entry", { entryId, commandIds }),
+  linkCommandsToSession: (sessionId: string, commandIds: string[]) =>
+    invoke<number>("link_commands_to_session", { sessionId, commandIds }),
+  // Unlinking removes only the association, never the command or entry.
+  unlinkCommandFromEntry: (entryId: string, commandId: string) =>
+    invoke<boolean>("unlink_command_from_entry", { entryId, commandId }),
+  unlinkCommandFromSession: (sessionId: string, commandId: string) =>
+    invoke<boolean>("unlink_command_from_session", { sessionId, commandId }),
   listShellIntegrations: () =>
     invoke<ShellIntegrationStatus[]>("list_shell_integrations"),
   installShellIntegration: (shell: string) =>

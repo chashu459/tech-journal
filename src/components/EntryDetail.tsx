@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { formatBytes, formatDateTime } from "../lib/dates";
-import { entryTypeLabel, type Device, type JournalEntryDetail } from "../lib/types";
+import {
+  commandStatusLabel,
+  entryTypeLabel,
+  type CommandActivity,
+  type Device,
+  type JournalEntryDetail,
+} from "../lib/types";
 
 interface EntryDetailProps {
   entryId: string;
@@ -89,6 +95,26 @@ export default function EntryDetail({
       onBack();
     } catch (e) {
       setError(String(e));
+      setBusy(false);
+    }
+  }
+
+  /** Unlink one captured command from this entry. Only the link is
+   * removed — the command itself is kept, and a direct session link
+   * for the same command (if any) is unaffected. */
+  async function unlinkCommand(c: CommandActivity) {
+    if (
+      !window.confirm(`Unlink “${c.command_text}” from this entry? The command itself is kept.`)
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.unlinkCommandFromEntry(entryId, c.id);
+      await load();
+    } catch (e) {
+      setError(String(e));
+    } finally {
       setBusy(false);
     }
   }
@@ -188,6 +214,38 @@ export default function EntryDetail({
           </pre>
         </section>
       )}
+      <section>
+        <h3>Captured commands</h3>
+        {detail.commands.length === 0 ? (
+          <p className="field-hint">
+            No captured commands linked yet — select commands in Activity to link them here.
+            This is separate from the Commands text above: unlinking removes only the link,
+            never the command.
+          </p>
+        ) : (
+          <ul className="assoc-list">
+            {detail.commands.map((c) => (
+              <li key={c.id} className="assoc-row">
+                <code className="assoc-text">{c.command_text}</code>
+                <span className="assoc-meta">
+                  {formatDateTime(c.occurred_at)} · {c.shell}
+                  {c.exit_code !== null ? ` · exit ${c.exit_code}` : ""} ·{" "}
+                  {commandStatusLabel(c.status)}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-small"
+                  onClick={() => unlinkCommand(c)}
+                  disabled={busy}
+                  title="Remove the link to this entry (the command itself is kept)"
+                >
+                  Unlink
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
       {entry.file_paths && entry.file_paths.length > 0 && (
         <section>
           <h3>File paths</h3>

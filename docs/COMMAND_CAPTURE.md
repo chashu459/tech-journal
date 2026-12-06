@@ -159,11 +159,20 @@ stored. A password or token typed as part of any other command — a
 line — is stored like any other command text. If you type a secret
 into a terminal with collection on, assume it is in the database
 until you delete that record. The queue file (`commands.jsonl`) and
-the database are plaintext files in your application-data directory,
-protected only by your disk encryption and OS account, like the rest
-of TechJournal's data. The data directory itself is restricted to
-your user account (directories 0700, files 0600 on macOS/Linux);
-attachments you add keep their own permissions.
+the database are plaintext files in your application-data directory
+— TechJournal does not encrypt them. On macOS/Linux they are
+protected from other local users by restrictive Unix permissions:
+directories 0700, files 0600. The app tightens the whole data tree
+at every launch, so files created by an older version — or by a hook
+before the app first ran — are fixed on next launch; the database
+file is set 0600 when opened, the queue file after each drain, and
+the hook state files and installed scripts after they are written.
+Attachments you add keep their own permissions and are outside this
+hardening. On Windows the app does not manage ACLs itself and relies
+on your Windows profile permissions; that has not been verified.
+None of this is encryption: anyone who can read your disk (or your
+unlocked account) can read the files, so disk encryption and your OS
+account remain the real protection against that.
 
 Concrete denylist bypasses (the list matches the command as typed,
 from the start of the line):

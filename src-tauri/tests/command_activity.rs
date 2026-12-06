@@ -123,7 +123,7 @@ fn migration_0005_applies_to_a_0004_database_and_keeps_old_data() {
     // new tables must exist and be empty.
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
     assert_eq!(
         db.list_command_activity(&CommandFilters::default())
             .unwrap()
@@ -140,7 +140,7 @@ fn migration_0005_applies_to_a_0004_database_and_keeps_old_data() {
         .is_some());
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 8);
+    assert_eq!(db2.schema_version().unwrap(), 9);
 }
 
 // ------------------------------------------------------- migration 0006
@@ -186,7 +186,7 @@ fn migration_0006_applies_to_a_0005_database_and_old_rows_are_unstarred() {
     // row must read back unstarred (DEFAULT 0).
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
     let rows = db
         .list_command_activity(&CommandFilters::default())
         .unwrap();
@@ -197,7 +197,7 @@ fn migration_0006_applies_to_a_0005_database_and_old_rows_are_unstarred() {
     assert!(settings.important_directories.is_empty());
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 8);
+    assert_eq!(db2.schema_version().unwrap(), 9);
 }
 
 // ------------------------------------------------------- migration 0007
@@ -245,7 +245,7 @@ fn migration_0007_backfills_raw_identifier_and_keeps_old_rows() {
     // it, never the migration).
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
     let device = db
         .get_device("00000000-0000-0000-0000-000000000001")
         .unwrap()
@@ -258,7 +258,7 @@ fn migration_0007_backfills_raw_identifier_and_keeps_old_rows() {
     assert_eq!(found.id, device.id);
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 8);
+    assert_eq!(db2.schema_version().unwrap(), 9);
 }
 
 // ------------------------------------------------------- migration 0008
@@ -322,7 +322,7 @@ fn migration_0008_backfills_seq_from_rowid_and_keeps_old_rows() {
     // random UUID.
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
     let rows = db
         .list_command_activity(&CommandFilters::default())
         .unwrap();
@@ -333,7 +333,7 @@ fn migration_0008_backfills_seq_from_rowid_and_keeps_old_rows() {
     assert_eq!(rows[1].seq, 1);
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 8);
+    assert_eq!(db2.schema_version().unwrap(), 9);
 }
 
 #[test]
