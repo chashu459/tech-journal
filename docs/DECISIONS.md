@@ -1543,8 +1543,10 @@ on as an audit log. Known limitations:
 - Concurrent shell appends can interleave mid-line for very large
   commands written in multiple chunks (L5); a torn line is counted
   invalid at drain, never silently merged. Non-UTF-8 lines are
-  counted invalid, never stored lossy, and commands over the
-  8,000-character cap are rejected at drain and counted invalid.
+  counted invalid, never stored lossy. (The old 8,000-character
+  command cap was removed in the Command Capture & Session Workflow
+  Improvements milestone — commands are now stored in full; see
+  below.)
 - Shell-history-based deduplication is imperfect: the bash hook
   dedups on the history number alone, so after `history -c` (or
   history rotation) the next command can be skipped as a duplicate
@@ -1717,3 +1719,59 @@ them (a silent behavior change for patterns that relied on
 substring matching) or ask the user to review them. It is
 recorded here as a proposal only; this milestone deliberately
 did not change block semantics.
+
+## Decisions made in the Command Capture & Session Workflow Improvements milestone (2026-12-06)
+
+### No command-length cap: commands are stored in full
+
+The 8,000-character cap in `validate_queued_command` (`MAX_COMMAND_TEXT_CHARS`) was removed, not raised. The pipeline inspection found it was the only length-based truncation anywhere:
+
+- The hooks never truncate: zsh/bash `__tj_json_escape` escapes backslash/quote/newline/tab/CR so a multiline command stays one JSONL line, and PowerShell uses `ConvertTo-Json -Compress`.
+- The queue layer has no per-line length cap (only the 5,000-line queue cap, which drops oldest lines and reports it).
+- SQLite TEXT has no practical limit at this scale.
+- The frontend truncated only the *display*: `.command-text` used `text-overflow: ellipsis`. That is now a horizontal scroll inside the row (`overflow-x: auto`, `white-space: nowrap`, `overscroll-behavior-x: contain`), so the compact one-row layout keeps its 32px height, timestamps and exit status stay visible, and scrolling the text does not select the row (the scroll happens on the text span, not the row button).
+- There was no copy action anywhere; the detail view now has a "Copy full command" button that copies `command_text` straight from the record — never the displayed text — with a clipboard-API fallback to `execCommand`.
+
+A truncated command would be a misleading record, so the deliberate decision is: no length limit at all. A pathological command costs disk only. Empty commands are still rejected. Existing stored commands are untouched.
+
+### Activity actions move out of the detail view
+
+The Star / Block / Ignore section was removed from `CommandDetail` (it now shows only the full text, a copy button, metadata, and Delete). The Settings sections and all underlying persistence and matching are unchanged.
+
+- **Star:** a star toggle button on each Activity row (`★`/`☆`, `aria-pressed`, tooltip). Clicking it stars/unstars immediately without opening the detail view or changing the selection; the list reloads afterwards so the Important-only filter reflects the change. Ingestion-time starring, manual toggle, and the Important-only filter keep their existing semantics.
+- **Toolbar:** Block command, Block directory, and Ignore command live in the Activity toolbar for the current selection, reusing the existing settings persistence and matching (block = never recorded, substring; ignore = recorded but hidden, token-prefix). The panel is the confirmation step: it names the exact pattern and shows a live preview (match count over the loaded rows, an example, a broadness warning at ≥5 matches) before anything is saved. Block and ignore stay distinct; a pattern already in the list is reported, not duplicated.
+- **"Meaningful common working directory":** every selected command has a working directory, and they are all the same non-empty value. Anything else — a missing directory, or two different ones — disables directory blocking (with a tooltip explaining why). Prefills: block command uses the full text for a single selection and is blank for several (concatenating several commands into one pattern would be nonsense); ignore uses the first token (the executable), because under token-prefix matching the full text would hide only that exact invocation; block directory uses the common working directory.
+
+### Automatic work sessions: drain-time lookup over active periods (migration 0010)
+
+A session is a period of work. While it is active, commands captured on its primary device are automatically associated until it closes. The design decision — recorded here because the brief required it explicitly — is a **hybrid: drain-time lookup against stored active periods**, not a live lookup of "the currently active session" and not a plain `[started_at, completed_at)` window.
+
+- **Representation:** a new table `session_active_periods` (one row per active period: session started/reopened → open period with `ended_at` NULL; close → period ends). The session row's `started_at`/`completed_at` cannot represent multiple active periods (start → close → reopen), which is the data-model change the brief anticipated — no workaround was needed, the table is the change.
+- **Association rule (pure function of stored timestamps):** a command associates with a session iff the command's device is the session's primary device AND its `occurred_at` falls inside an active period (`started_at <= occurred_at < ended_at`, or `ended_at` NULL while active). The check runs in `ingest_queued_command_conn`, after a successful insert only (duplicates were already associated — or not — at first ingest), inside the drain transaction. Because the rule uses `occurred_at` (when the command ran), not drain time: a command captured during a session but drained after it closed still associates, and a command captured while the session was closed but drained after a reopen does not. At most one session can match (one active session per device, and a session's periods never overlap), so `LIMIT 1` is a safety net, not a tie-break.
+- **Boundary races:** drain and session close both take the single `Db` connection mutex, and the period end is written in the same transaction as the `completed_at` stamp — so association is deterministic: no interleaving within a transaction can make a command's fate depend on timing.
+- **One active session per device:** enforced in the backend (`create_experiment_session`, and `update_experiment_session` on any transition to `in_progress` — reopening, or moving an in_progress session to a device that already has one) and surfaced in the UI as the backend's error naming the conflicting session. Sessions with no device never auto-associate and are never checked. The frontend shows "Capturing commands on <device>" on an active session's detail and in the Experiments list.
+- **Pre-existing `in_progress` sessions:** migration 0010 backfills one open period from `started_at` (falling back to `created_at` if `started_at` is NULL, so a hand-built row cannot fail the migration), so they DO auto-associate under the same rule — no silent special-casing. Caveat: the backfilled period spans any pre-migration reopen gap (a session that was closed and reopened before the migration has only one period from its original start). Minor in practice: drains run every 30 s, so the spanned gap is at most the time between the last pre-migration close/reopen and the migration.
+- **What automatic association does not do:** it preserves ALL captured commands (failed, irrelevant, routine included); it never auto-creates journal entries, change records, or summaries; it never infers success from execution or exit code zero; closing never changes journal entry statuses or implies success. Manual linking (Activity link panels, create-session-from-selection) is unchanged and coexists with automatic links — both are direct `experiment_session_commands` rows.
+
+### Retrospective blurb maps onto the existing `outcome` field
+
+Closing a session allows a short retrospective description/blurb describing what happened and what was accomplished. It maps onto the existing `outcome` field — no new field. Rationale: the close panel already prompts for an outcome, and the blurb *is* the session's outcome as recorded at close. The existing semantics are preserved, not corrupted: closing from `in_progress` keeps the outcome optional; reopening clears it by default unless a revised one is supplied (the M1 blank-clears-outcome rule); changing between terminal statuses still requires a new outcome in the same update. The UI now labels it "Retrospective" (close panel, outcome box, edit panel) to match what it is, but the field, the backend rules, and the stored data are unchanged.
+
+### Retrospective command groups: session-scoped, single membership (migration 0010)
+
+After a session closes, its commands can be organized into groups (e.g. "Initial installation", "Failed experiments", "Final working solution"). Representation, decided explicitly:
+
+- `command_groups` (id, session_id FK `ON DELETE CASCADE`, title, description, created_at, updated_at) + `command_group_commands` junction (PK group_id + command_id, both FKs `ON DELETE CASCADE`).
+- **Session-scoped:** a group never spans sessions. Deleting a session deletes its groups; deleting a group deletes only its memberships.
+- **Single group per command per session** (move semantics): assigning a command to a group removes it from any other group of the same session in the same transaction. A command can be in a group in one session and ungrouped (or differently grouped) in another.
+- **Membership requires session association:** a command can only be grouped if it is in the session's combined command list (directly linked or through an entry in the session) — enforced in `assign_commands_to_group`, which rejects the whole call otherwise. A group never creates an association, and removing a command from a group (or deleting the group) never deletes the command.
+- **Display:** `SessionCommand` gains a `group_id` (populated via a LEFT JOIN restricted to the session's groups, so a command grouped in another session never shows a group here, and the join never duplicates a row); `ExperimentSessionDetail` gains `groups` in creation order (`ORDER BY rowid` — `created_at` is only second-precision, so two groups created in the same second would otherwise tie and fall back to random UUID order). The detail view shows each group with its members plus an Ungrouped section, a per-row group picker, and create/rename/delete group actions. Groups never become journal entries.
+
+### Concepts kept distinct
+
+- **Session** = an automatically collected work period (start → capture → close).
+- **Command group** = retrospective organization of part of a session.
+- **Journal entry** = a narrative record.
+- **Change record** = an attempted modification + its result.
+
+Groups do not turn into entries, sessions do not imply success, and automatic association does not create narrative. The four stay separate in the schema, the backend, and the UI.

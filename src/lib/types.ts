@@ -168,6 +168,21 @@ export interface ExperimentSessionDetail {
   /** Combined command list: direct links plus commands inherited
    * through the session's entries, deduplicated with sources. */
   commands: SessionCommand[];
+  /** The session's retrospective command groups, in creation order. */
+  groups: CommandGroup[];
+}
+
+/** One retrospective command group: a named bucket inside a single
+ * session, for organizing that session's commands after the work is
+ * done. Session-scoped — a group never spans sessions — and a
+ * command belongs to at most one group per session. */
+export interface CommandGroup {
+  id: string;
+  session_id: string;
+  title: string;
+  description: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface SessionEntryCount {
@@ -329,6 +344,8 @@ export interface SessionCommand {
   command: CommandActivity;
   direct: boolean;
   via_entries: SessionCommandEntry[];
+  /** The id of this session's group the command belongs to, if any. */
+  group_id: string | null;
 }
 
 /** Collection preferences (stored in app_settings). Opt-in: disabled by default. */

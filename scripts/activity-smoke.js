@@ -44,7 +44,14 @@ async function main() {
         "/home/hatch/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome",
       headless: true,
     });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      // The detail copy button uses navigator.clipboard; grant it
+      // so the smoke test can read the clipboard back and verify
+      // the FULL command was copied, not the displayed text.
+      permissions: ["clipboard-read", "clipboard-write"],
+    });
+    const page = await context.newPage();
     page.on("pageerror", (e) => console.log("  [pageerror]", String(e).slice(0, 200)));
     page.on("dialog", (d) => d.accept());
     // A second listener records every dialog (the first still
@@ -114,6 +121,10 @@ async function main() {
         // entry id -> command ids, session id -> command ids.
         entryLinks: {},
         sessionLinks: {},
+        // Command groups (migration 0010): session id -> group
+        // rows, group id -> set of command ids.
+        groups: {},
+        groupMembers: {},
         // When set, the next link call throws (failure injection).
         failNextLink: false,
         // When set, the next list call throws (M1 load-failure check).
@@ -263,20 +274,30 @@ async function main() {
               const byId = new Map();
               for (const id of tj.sessionLinks[s.id] || []) {
                 const c = tj.commands.find((x) => x.id === id);
-                if (c) byId.set(id, { command: c, direct: true, via_entries: [] });
+                if (c) byId.set(id, { command: c, direct: true, via_entries: [], group_id: null });
               }
               for (const e of entries) {
                 for (const id of tj.entryLinks[e.id] || []) {
                   const c = tj.commands.find((x) => x.id === id);
                   if (!c) continue;
-                  const row = byId.get(id) || { command: c, direct: false, via_entries: [] };
+                  const row = byId.get(id) || { command: c, direct: false, via_entries: [], group_id: null };
                   row.via_entries.push({ entry_id: e.id, title: e.title });
                   byId.set(id, row);
                 }
               }
+              // Group membership (migration 0010): one group per
+              // command per session, from tj.groupMembers.
+              for (const row of byId.values()) {
+                for (const [gid, members] of Object.entries(tj.groupMembers)) {
+                  if (members.has(row.command.id)) {
+                    const g = (tj.groups[s.id] || []).find((x) => x.id === gid);
+                    if (g) row.group_id = gid;
+                  }
+                }
+              }
               const commands = [...byId.values()].sort((a, b) =>
                 (a.command.occurred_at < b.command.occurred_at ? -1 : 1));
-              return { session: s, entries, entry_count: entries.length, commands };
+              return { session: s, entries, entry_count: entries.length, commands, groups: tj.groups[s.id] || [] };
             }
             case "link_commands_to_entry":
             case "link_commands_to_session": {
@@ -308,6 +329,69 @@ async function main() {
               if (!set || !set.has(args.commandId)) return false;
               set.delete(args.commandId);
               return true;
+            }
+            // Command groups (migration 0010): session-scoped
+            // groups, one group per command per session.
+            case "create_command_group": {
+              const title = (args.title || "").trim();
+              if (!title) throw new Error("invalid input: group title must not be empty");
+              if (!tj.sessions.some((s) => s.id === args.sessionId)) throw new Error("not found: " + args.sessionId);
+              const now = new Date().toISOString();
+              const g = { id: "group-" + Date.now() + "-" + Math.floor(Math.random() * 1000), session_id: args.sessionId, title, description: args.description ?? null, created_at: now, updated_at: now };
+              (tj.groups[args.sessionId] = tj.groups[args.sessionId] || []).push(g);
+              tj.groupMembers[g.id] = new Set();
+              return g;
+            }
+            case "update_command_group": {
+              const title = (args.title || "").trim();
+              if (!title) throw new Error("invalid input: group title must not be empty");
+              for (const list of Object.values(tj.groups)) {
+                const g = list.find((x) => x.id === args.groupId);
+                if (g) {
+                  g.title = title;
+                  g.description = args.description ?? null;
+                  g.updated_at = new Date().toISOString();
+                  return g;
+                }
+              }
+              throw new Error("not found: " + args.groupId);
+            }
+            case "delete_command_group": {
+              for (const [sid, list] of Object.entries(tj.groups)) {
+                const i = list.findIndex((x) => x.id === args.groupId);
+                if (i >= 0) {
+                  list.splice(i, 1);
+                  delete tj.groupMembers[args.groupId];
+                  return true;
+                }
+              }
+              return false;
+            }
+            case "assign_commands_to_group": {
+              const group = Object.values(tj.groups).flat().find((x) => x.id === args.groupId);
+              if (!group) throw new Error("not found: " + args.groupId);
+              for (const id of args.commandIds) {
+                if (!tj.commands.some((c) => c.id === id)) throw new Error("invalid input: unknown command: " + id);
+              }
+              // Move semantics: drop the command from any other
+              // group of this session first.
+              const sessionGroups = tj.groups[group.session_id] || [];
+              let placed = 0;
+              for (const id of new Set(args.commandIds)) {
+                for (const g of sessionGroups) {
+                  if (g.id !== args.groupId) tj.groupMembers[g.id]?.delete(id);
+                }
+                const set = (tj.groupMembers[args.groupId] = tj.groupMembers[args.groupId] || new Set());
+                if (!set.has(id)) { set.add(id); placed++; }
+              }
+              return placed;
+            }
+            case "remove_commands_from_group": {
+              const set = tj.groupMembers[args.groupId];
+              if (!set) throw new Error("not found: " + args.groupId);
+              let removed = 0;
+              for (const id of args.commandIds) { if (set.delete(id)) removed++; }
+              return removed;
             }
             case "create_session_with_commands": {
               if (tj.failNextCreate) { tj.failNextCreate = false; throw new Error("create failed (injected failure)"); }
@@ -499,38 +583,48 @@ async function main() {
       if (!longRow) return { found: false };
       const text = longRow.querySelector(".command-text");
       const list = longRow.closest(".command-list");
+      const rowH = longRow.getBoundingClientRect().height;
       return {
         found: true,
-        ellipsis: getComputedStyle(text).textOverflow === "ellipsis",
-        truncated: text.scrollWidth > text.clientWidth,
+        // The full text is in the DOM (nothing truncated away)…
+        fullText: text.textContent.includes("extra-arg-to-make-this-command-very-long-for-truncation-testing"),
+        // …and the row scrolls horizontally inside itself instead
+        // of wrapping or growing: the row stays compact and the
+        // metadata columns stay visible.
+        scrollable: text.scrollWidth > text.clientWidth,
+        noEllipsis: getComputedStyle(text).textOverflow !== "ellipsis",
+        noWrap: getComputedStyle(text).whiteSpace === "nowrap",
+        rowCompact: rowH <= 40,
         withinList: text.getBoundingClientRect().right <= list.getBoundingClientRect().right + 1,
         noPageHScroll: document.documentElement.scrollWidth <= window.innerWidth,
       };
     });
-    check("long command truncates without breaking layout", trunc.found && trunc.ellipsis && trunc.truncated && trunc.withinList && trunc.noPageHScroll, JSON.stringify(trunc));
+    check("long command scrolls horizontally, full text kept, row stays compact", trunc.found && trunc.fullText && trunc.scrollable && trunc.noEllipsis && trunc.noWrap && trunc.rowCompact && trunc.withinList && trunc.noPageHScroll, JSON.stringify(trunc));
 
     const failedStatus = await page.locator(".command-row", { hasText: "cargo test" }).locator(".command-status").first().textContent();
     check("failed row shows exit code", failedStatus.trim() === "✕ 1", JSON.stringify(failedStatus));
     await page.screenshot({ path: `${SHOTS}/activity-list.png` });
 
-    // --- stars: markers, Important-only filter, manual star from detail
-    const starCount = await page.locator(".command-star", { hasText: "★" }).count();
-    check("starred rows show a star marker", starCount === 2, `got ${starCount}`);
+    // --- stars: row toggle markers, Important-only filter, row star
+    const starCount = await page.locator(".row-star[aria-pressed=\"true\"]").count();
+    check("starred rows show a pressed star toggle", starCount === 2, `got ${starCount}`);
     await page.getByRole("button", { name: "★ Important" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 2, null, { timeout: 5000 });
     check("Important filter narrows to starred rows", true);
     await page.getByRole("button", { name: "★ Important" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 12, null, { timeout: 5000 });
     check("Important filter off restores all rows", true);
-    await page.locator(".command-main", { hasText: "git pull" }).first().click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
-    await page.getByRole("button", { name: "☆ Star this command" }).click();
-    await page.getByRole("button", { name: "★ Unstar this command" }).waitFor({ timeout: 5000 });
-    check("detail star toggle flips to starred", true);
-    await page.getByRole("button", { name: "← Back to Activity" }).click();
-    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
-    const starCountAfter = await page.locator(".command-star", { hasText: "★" }).count();
-    check("starred row shows marker after manual star", starCountAfter === 3, `got ${starCountAfter}`);
+    // Star from the row itself: clicking the star must not open the
+    // detail view or change the selection.
+    await page.locator(".command-row", { hasText: "git pull" }).locator(".row-star").click();
+    await page.waitForFunction(() => document.querySelectorAll(".row-star[aria-pressed=\"true\"]").length === 3, null, { timeout: 5000 });
+    check("row star toggle stars without opening the detail", (await page.locator(".detail h2").count()) === 0);
+    const starCountAfter = await page.locator(".row-star[aria-pressed=\"true\"]").count();
+    check("starred row shows pressed toggle after row star", starCountAfter === 3, `got ${starCountAfter}`);
+    // Unstar it again from the row, back to 2.
+    await page.locator(".command-row", { hasText: "git pull" }).locator(".row-star").click();
+    await page.waitForFunction(() => document.querySelectorAll(".row-star[aria-pressed=\"true\"]").length === 2, null, { timeout: 5000 });
+    check("row star toggle unstars", true);
 
     // --- selection: single, shift-range, select all, clear
     const boxes = page.locator(".row-checkbox");
@@ -555,6 +649,21 @@ async function main() {
     check("detail shows exit code 1", (await page.locator(".meta-table").textContent()).includes("exit code 1"));
     check("detail shows bash version", (await page.locator(".meta-table").textContent()).includes("bash 5.2.21"));
     check("detail shows duration not measured", (await page.locator(".meta-table").textContent()).includes("Not measured"));
+    // Copy copies the COMPLETE command, not the displayed text.
+    await page.getByRole("button", { name: "Copy full command" }).click();
+    await page.getByRole("button", { name: "Copied ✓" }).waitFor({ timeout: 5000 });
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    check("copy retrieves the full command", copied === "cargo test", JSON.stringify(copied));
+    // The long command copies in full too (its row scrolls, so the
+    // visible text is only a window onto it).
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
+    await page.locator(".command-main", { hasText: "nocapture" }).first().click();
+    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.getByRole("button", { name: "Copy full command" }).click();
+    await page.getByRole("button", { name: "Copied ✓" }).waitFor({ timeout: 5000 });
+    const copiedLong = await page.evaluate(() => navigator.clipboard.readText());
+    check("copy retrieves the full long command", copiedLong.includes("extra-arg-to-make-this-command-very-long-for-truncation-testing") && copiedLong.length > 100, `len ${copiedLong.length}`);
     await page.screenshot({ path: `${SHOTS}/activity-detail.png` });
     await page.getByRole("button", { name: "← Back to Activity" }).click();
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
@@ -652,31 +761,68 @@ async function main() {
     toolbar = await page.locator(".toolbar-count").textContent();
     check("bulk delete removes only selected", n === 10 && /10 commands/.test(toolbar), `rows ${n}, toolbar ${toolbar}`);
 
-    // --- exclusion from detail: command pattern
-    await page.locator(".command-main", { hasText: "npm run build" }).first().click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
-    await page.getByRole("button", { name: "Block commands like this" }).click();
-    const draftVal = await page.locator("#exclusion-draft").inputValue();
-    check("exclusion editor prefilled with command", draftVal === "npm run build", JSON.stringify(draftVal));
-    const preview = await page.locator(".exclusion-editor .field-hint").first().textContent();
-    check("exclusion preview shows match count", /Would match 1 of 10 commands/.test(preview), preview);
-    await page.getByRole("button", { name: "Add to blocklist" }).click();
-    const note = await page.locator(".detail .status-line").last().textContent();
-    check("exclusion save confirms, future-only", /Added to the blocklist/.test(note) && /already captured are unchanged/.test(note), note);
+    // --- toolbar block: single command, exact pattern + preview
+    // At this point 10 commands remain (cmd-1/cmd-2 bulk-deleted).
+    await boxes.nth(0).click(); // npm run build
+    await page.locator(".list-toolbar").getByRole("button", { name: "Block command…" }).click();
+    const blockPanel = page.locator(".lifecycle-panel", { hasText: "Block 1 command" });
+    await blockPanel.waitFor({ timeout: 5000 });
+    const blockDraft = await page.locator("#action-draft").inputValue();
+    check("block panel prefilled with the command", blockDraft === "npm run build", JSON.stringify(blockDraft));
+    const blockPreview = await blockPanel.locator(".field-hint", { hasText: "Would block" }).textContent();
+    check("block preview shows exact match count", /Would block 1 of 10 commands/.test(blockPreview), blockPreview);
+    await blockPanel.getByRole("button", { name: "Add to blocklist" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".status-line")?.textContent.includes("Added to the blocklist"),
+      null, { timeout: 5000 },
+    );
+    const blockNote = await page.locator(".status-line").textContent();
+    check("block save confirms, future-only", /Added to the blocklist/.test(blockNote) && /already captured are unchanged/.test(blockNote), blockNote);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
 
-    // --- exclusion from detail: directory (broad warning)
-    await page.getByRole("button", { name: "← Back to Activity" }).click();
-    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
-    await page.locator(".command-main", { hasText: "ls -la /private/tmp" }).first().click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
-    await page.getByRole("button", { name: "Block this directory" }).click();
-    const dirDraft = await page.locator("#exclusion-draft").inputValue();
-    check("directory editor prefilled with cwd", dirDraft === "/Users/chashu/secret-project", JSON.stringify(dirDraft));
-    const dirPreview = await page.locator(".exclusion-editor .field-hint").first().textContent();
-    check("directory preview counts prefix matches", /Would match 2 of 10 commands/.test(dirPreview), dirPreview);
-    await page.getByRole("button", { name: "Add to blocklist" }).click();
-    const dirNote = await page.locator(".detail .status-line").last().textContent();
-    check("directory exclusion confirms", /Added to the blocklist/.test(dirNote), dirNote);
+    // --- toolbar block: directory, only when the selection shares one
+    // Two commands under /Users/chashu/secret-project: the button is
+    // offered and prefilled with their common directory.
+    await boxes.nth(4).click(); // ls -la /private/tmp
+    await boxes.nth(8).click(); // vim notes.txt
+    const dirBtn = page.locator(".list-toolbar").getByRole("button", { name: "Block directory…" });
+    check("directory block offered when selection shares a directory", await dirBtn.isEnabled());
+    await dirBtn.click();
+    const dirPanel = page.locator(".lifecycle-panel", { hasText: "Block directory" });
+    await dirPanel.waitFor({ timeout: 5000 });
+    const dirDraft = await page.locator("#action-draft").inputValue();
+    check("directory panel prefilled with the common directory", dirDraft === "/Users/chashu/secret-project", JSON.stringify(dirDraft));
+    const dirPreview = await dirPanel.locator(".field-hint", { hasText: "Would block" }).textContent();
+    check("directory preview counts prefix matches", /Would block 2 of 10 commands/.test(dirPreview), dirPreview);
+    await dirPanel.getByRole("button", { name: "Add to blocklist" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".status-line")?.textContent.includes("Added to the blocklist"),
+      null, { timeout: 5000 },
+    );
+    check("directory block confirms", true);
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+    // Differing working directories: directory blocking is not offered.
+    await boxes.nth(0).click(); // npm run build — /Users/chashu/tech-journal
+    await boxes.nth(4).click(); // ls -la /private/tmp — /Users/chashu/secret-project
+    check(
+      "directory block disabled when directories differ",
+      await page.locator(".list-toolbar").getByRole("button", { name: "Block directory…" }).isDisabled(),
+    );
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+
+    // --- toolbar block: multiple selections get a blank draft
+    // (concatenating several commands into one pattern would be nonsense).
+    await boxes.nth(0).click();
+    await boxes.nth(1).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Block command…" }).click();
+    const multiBlockPanel = page.locator(".lifecycle-panel", { hasText: "Block 2 commands" });
+    await multiBlockPanel.waitFor({ timeout: 5000 });
+    check("multi-select block draft starts blank", (await page.locator("#action-draft").inputValue()) === "");
+    await page.locator("#action-draft").fill("zzzz-no-match");
+    const multiPreview = await multiBlockPanel.locator(".field-hint", { hasText: "Would block" }).textContent();
+    check("multi-select block preview explains the scope", /Would block 0 of 10 commands/.test(multiPreview) && /not just the selected ones/.test(multiPreview), multiPreview);
+    await multiBlockPanel.getByRole("button", { name: "Cancel" }).click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
 
     // --- settings shows both new rules, removable
     await page.locator(".nav-item", { hasText: "Settings" }).click();
@@ -720,45 +866,55 @@ async function main() {
     await page.getByRole("button", { name: "Show ignored" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 9, null, { timeout: 5000 });
     check("hiding again removes the row", true);
-    // Detail action: prefill is the first token, preview counts
+    // Toolbar ignore: prefill is the first token, preview counts
     // token-prefix matches over the loaded rows.
-    await page.locator(".command-main", { hasText: "git pull" }).first().click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
-    await page.getByRole("button", { name: "Ignore similar commands" }).click();
-    const ignoreDraft = await page.locator("#ignore-draft").inputValue();
-    check("ignore editor prefilled with first token", ignoreDraft === "git", JSON.stringify(ignoreDraft));
-    const ignorePreview = await page.locator(".exclusion-editor .field-hint").first().textContent();
+    await page.locator(".command-row", { hasText: "git pull" }).locator(".row-checkbox").click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Ignore command…" }).click();
+    const ignorePanel = page.locator(".lifecycle-panel", { hasText: "Ignore 1 command" });
+    await ignorePanel.waitFor({ timeout: 5000 });
+    const ignoreDraft = await page.locator("#action-draft").inputValue();
+    check("ignore panel prefilled with first token", ignoreDraft === "git", JSON.stringify(ignoreDraft));
+    const ignorePreview = await ignorePanel.locator(".field-hint", { hasText: "Would hide" }).textContent();
     check("ignore preview counts token-prefix matches", /Would hide 2 of 9 commands/.test(ignorePreview), ignorePreview);
-    await page.getByRole("button", { name: "Add to ignore list" }).click();
-    const ignoreNote = await page.locator(".detail .status-line").last().textContent();
+    await ignorePanel.getByRole("button", { name: "Cancel" }).click();
+    // Multi-select: the draft starts blank (one pattern cannot be
+    // the prefill of two different commands).
+    await page.locator(".command-row", { hasText: "git log" }).locator(".row-checkbox").click();
+    await page.locator(".list-toolbar").getByRole("button", { name: "Ignore command…" }).click();
+    const multiIgnorePanel = page.locator(".lifecycle-panel", { hasText: "Ignore 2 commands" });
+    await multiIgnorePanel.waitFor({ timeout: 5000 });
+    check("multi-select ignore draft starts blank", (await page.locator("#action-draft").inputValue()) === "");
+    await page.locator("#action-draft").fill("git");
+    const multiIgnorePreview = await multiIgnorePanel.locator(".field-hint", { hasText: "Would hide" }).textContent();
+    check("multi-select ignore preview explains the scope", /Would hide 2 of 9 commands/.test(multiIgnorePreview) && /not just the selected ones/.test(multiIgnorePreview), multiIgnorePreview);
+    await multiIgnorePanel.getByRole("button", { name: "Add to ignore list" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".status-line")?.textContent.includes("Added to the ignore list"),
+      null, { timeout: 5000 },
+    );
+    const ignoreNote = await page.locator(".status-line").textContent();
     check("ignore save confirms, stored-not-deleted", /Added to the ignore list/.test(ignoreNote) && /stay stored/.test(ignoreNote), ignoreNote);
-    await page.getByRole("button", { name: "← Back to Activity" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 7, null, { timeout: 5000 });
-    check("git commands hidden after detail ignore", true);
-    // Show ignored, reopen the git pull detail: it reports the
-    // pattern hiding it, and removing the pattern re-shows it.
+    check("git commands hidden after toolbar ignore", true);
+    // Show ignored reveals them again, badged (ls + the two git rows).
     await page.getByRole("button", { name: "Show ignored" }).click();
-    await page.locator(".command-main", { hasText: "git pull" }).first().click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
-    const hiddenNote = await page.locator(".detail").textContent();
-    check("detail reports the hiding pattern", /hidden from Activity by ignore pattern/.test(hiddenNote) && hiddenNote.includes("“git”"), hiddenNote.slice(0, 300));
-    await page.getByRole("button", { name: "Remove that pattern" }).click();
-    await page.locator(".detail .status-line", { hasText: "Removed" }).waitFor({ timeout: 5000 });
-    check("detail remove-pattern restores visibility", true);
-    await page.getByRole("button", { name: "← Back to Activity" }).click();
-    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
-    // Back on the list with "Show ignored" still on: 10 rows, the
-    // ls row still badged, git rows plain again.
+    await page.locator(".command-row", { hasText: "git pull" }).first().waitFor({ timeout: 5000 });
     n = await page.locator(".command-row").count();
-    check("git rows visible again, ls still ignored", n === 10 && (await page.locator(".command-ignored").count()) === 1, `rows ${n}`);
-    // Clean up: remove the ls pattern in Settings; all 10 return.
+    check("show ignored reveals the rows", n === 10, `rows ${n}`);
+    check("ignored rows carry badges", (await page.locator(".command-ignored").count()) === 3);
+    await page.getByRole("button", { name: "Show ignored" }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 7, null, { timeout: 5000 });
+    check("hiding again removes the rows", true);
+    // Clean up: remove both patterns in Settings; all 10 return.
     await page.locator(".nav-item", { hasText: "Settings" }).click();
     await page.getByRole("button", { name: "Remove ignore pattern ls" }).click();
     await page.waitForFunction(() => !document.querySelector("main").textContent.includes("Remove ignore pattern ls"), null, { timeout: 5000 });
+    await page.getByRole("button", { name: "Remove ignore pattern git" }).click();
+    await page.waitForFunction(() => !document.querySelector("main").textContent.includes("Remove ignore pattern git"), null, { timeout: 5000 });
     await page.locator(".nav-item", { hasText: "Activity" }).click();
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
     n = await page.locator(".command-row").count();
-    check("removing ignore pattern restores the row", n === 10, `rows ${n}`);
+    check("removing ignore patterns restores the rows", n === 10, `rows ${n}`);
     check("no ignored badges after cleanup", (await page.locator(".command-ignored").count()) === 0);
 
     await page.screenshot({ path: `${SHOTS}/settings.png` });
@@ -1000,6 +1156,58 @@ async function main() {
       null, { timeout: 5000 },
     );
     check("unlinking direct keeps the inherited association", true);
+    // --- command groups: create, assign via the row picker, move,
+    // remove, delete — none of it deletes the command.
+    await page.locator('input[aria-label="New group title"]').fill("Initial installation");
+    await page.locator('input[aria-label="New group description"]').fill("Getting the junction set up");
+    await page.getByRole("button", { name: "Add group" }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll(".command-group h4")].some((h) => h.textContent === "Initial installation"),
+      null, { timeout: 5000 },
+    );
+    check("group created and listed", true);
+    // Assign the npm row to the group with its picker.
+    const npmGroupSelect = npmRow.locator(".group-select");
+    await npmGroupSelect.selectOption({ label: "Initial installation" });
+    await page.waitForFunction(
+      () => {
+        const g = [...document.querySelectorAll(".command-group")].find((el) => el.querySelector("h4")?.textContent === "Initial installation");
+        return g && g.textContent.includes("npm run build");
+      },
+      null, { timeout: 5000 },
+    );
+    check("command assigned to the group shows under it", true);
+    // The group header counts its members.
+    const groupHeader = await page.locator(".command-group", { hasText: "Initial installation" }).locator(".command-group-header").textContent();
+    check("group header counts members", /1 command/.test(groupHeader), groupHeader);
+    // Move it back to Ungrouped with the same picker.
+    await page.locator(".command-group", { hasText: "Initial installation" }).locator(".assoc-row", { hasText: "npm run build" }).locator(".group-select").selectOption("");
+    await page.waitForFunction(
+      () => {
+        const g = [...document.querySelectorAll(".command-group")].find((el) => el.querySelector("h4")?.textContent === "Ungrouped");
+        return g && g.textContent.includes("npm run build");
+      },
+      null, { timeout: 5000 },
+    );
+    check("command moved back to Ungrouped", true);
+    // Rename the group, then delete it: the command stays.
+    await page.locator(".command-group", { hasText: "Initial installation" }).getByRole("button", { name: "Rename" }).click();
+    await page.locator('input[aria-label="Group title"]').fill("Setup");
+    await page.locator(".command-group-header").getByRole("button", { name: "Save" }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll(".command-group h4")].some((h) => h.textContent === "Setup"),
+      null, { timeout: 5000 },
+    );
+    check("group renamed", true);
+    await page.locator(".command-group", { hasText: "Setup" }).getByRole("button", { name: "Delete group" }).click();
+    await page.waitForFunction(
+      () => ![...document.querySelectorAll(".command-group h4")].some((h) => h.textContent === "Setup"),
+      null, { timeout: 5000 },
+    );
+    check(
+      "deleting the group keeps the command in the session",
+      (await page.locator(".assoc-row", { hasText: "npm run build" }).count()) === 1,
+    );
     // The via-entry title navigates to the entry, and Back returns
     // to this session.
     await npmRow.getByRole("button", { name: "Fix the iCloud junction" }).click();
@@ -1305,7 +1513,7 @@ async function main() {
     // Leave the outcome blank (the default) and close.
     await closePanel.getByRole("button", { name: "Close session", exact: true }).click();
     await page.waitForFunction(
-      () => document.querySelector(".detail")?.textContent.includes("No outcome was recorded when this session was closed"),
+      () => document.querySelector(".detail")?.textContent.includes("No retrospective was recorded when this session was closed"),
       null, { timeout: 5000 },
     );
     const lastPatch = await page.evaluate(() => window.__tj.lastSessionPatch);

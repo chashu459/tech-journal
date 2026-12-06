@@ -108,6 +108,11 @@ export default function SessionsPage({
                       {sessionStatusLabel(s.status)}
                     </span>
                     <span>{device ? device.nickname : "No primary device"}</span>
+                    {!closed && device && (
+                      <span className="dot-sep">
+                        Capturing commands on {device.nickname}
+                      </span>
+                    )}
                     <span className="dot-sep">Started {formatDate(s.started_at)}</span>
                     {s.completed_at && (
                       <span className="dot-sep">Completed {formatDate(s.completed_at)}</span>

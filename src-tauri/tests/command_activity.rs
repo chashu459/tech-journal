@@ -123,7 +123,7 @@ fn migration_0005_applies_to_a_0004_database_and_keeps_old_data() {
     // new tables must exist and be empty.
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
     assert_eq!(
         db.list_command_activity(&CommandFilters::default())
             .unwrap()
@@ -140,7 +140,7 @@ fn migration_0005_applies_to_a_0004_database_and_keeps_old_data() {
         .is_some());
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 9);
+    assert_eq!(db2.schema_version().unwrap(), 10);
 }
 
 // ------------------------------------------------------- migration 0006
@@ -186,7 +186,7 @@ fn migration_0006_applies_to_a_0005_database_and_old_rows_are_unstarred() {
     // row must read back unstarred (DEFAULT 0).
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
     let rows = db
         .list_command_activity(&CommandFilters::default())
         .unwrap();
@@ -197,7 +197,7 @@ fn migration_0006_applies_to_a_0005_database_and_old_rows_are_unstarred() {
     assert!(settings.important_directories.is_empty());
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 9);
+    assert_eq!(db2.schema_version().unwrap(), 10);
 }
 
 // ------------------------------------------------------- migration 0007
@@ -245,7 +245,7 @@ fn migration_0007_backfills_raw_identifier_and_keeps_old_rows() {
     // it, never the migration).
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
     let device = db
         .get_device("00000000-0000-0000-0000-000000000001")
         .unwrap()
@@ -258,7 +258,7 @@ fn migration_0007_backfills_raw_identifier_and_keeps_old_rows() {
     assert_eq!(found.id, device.id);
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 9);
+    assert_eq!(db2.schema_version().unwrap(), 10);
 }
 
 // ------------------------------------------------------- migration 0008
@@ -322,7 +322,7 @@ fn migration_0008_backfills_seq_from_rowid_and_keeps_old_rows() {
     // random UUID.
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
     let rows = db
         .list_command_activity(&CommandFilters::default())
         .unwrap();
@@ -333,7 +333,7 @@ fn migration_0008_backfills_seq_from_rowid_and_keeps_old_rows() {
     assert_eq!(rows[1].seq, 1);
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 9);
+    assert_eq!(db2.schema_version().unwrap(), 10);
 }
 
 #[test]
@@ -986,12 +986,15 @@ fn validation_rejects_bad_records_with_readable_errors() {
         validate_queued_command(&q),
         Err(DbError::InvalidInput(_))
     ));
+    // No length cap (see DECISIONS.md, "Command Capture & Session
+    // Workflow Improvements"): a very long command is stored in
+    // full, not rejected — the old 8,000-char rejection is gone.
     let mut q = queued(&uuid(1), "ls");
     q.command_text = "x".repeat(8001);
-    assert!(matches!(
-        validate_queued_command(&q),
-        Err(DbError::InvalidInput(_))
-    ));
+    assert!(validate_queued_command(&q).is_ok());
+    let mut q = queued(&uuid(1), "ls");
+    q.command_text = "x".repeat(200_000);
+    assert!(validate_queued_command(&q).is_ok());
     let mut q = queued(&uuid(1), "ls");
     q.duration_ms = Some(-5);
     assert!(matches!(
@@ -1539,4 +1542,74 @@ fn important_patterns_round_trip_and_validate_like_exclusions() {
     // A failed update leaves the stored lists untouched.
     let settings = db.get_collection_settings().unwrap();
     assert_eq!(settings.important_commands, vec!["rm -rf".to_string()]);
+}
+
+// ------------------------------------------- full command preservation
+// (Command Capture & Session Workflow Improvements, Part 1): no stage
+// of the pipeline may truncate a command — queue serialization,
+// ingestion, storage, and retrieval must all carry the full text.
+
+#[test]
+fn long_command_survives_queue_ingest_storage_and_retrieval_unchanged() {
+    let (_dir, db) = open_test_db();
+    let qdir = tempfile::tempdir().unwrap();
+    // 20,000 characters: far past the old 8,000-char rejection cap.
+    let long = format!("echo {} end", "x".repeat(19_991));
+    assert_eq!(long.chars().count(), 20_000);
+    let queue = write_queue(&qdir, &[queue_line(&queued(&uuid(1), &long))]);
+    let report = db.drain_command_queue(&queue).unwrap();
+    assert_eq!(report.ingested, 1);
+    assert_eq!(report.invalid, 0);
+    let row = db.get_command_activity(&uuid(1)).unwrap().unwrap();
+    assert_eq!(row.command_text, long);
+    // Re-listing and re-draining do not change it.
+    let listed = db
+        .list_command_activity(&CommandFilters::default())
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].command_text, long);
+    // Re-appending the same line (crash between insert and
+    // truncation) is a duplicate, not a rewrite — the queue file
+    // was renamed away by the first drain, so re-write it first.
+    std::fs::write(
+        &queue,
+        format!("{}\n", queue_line(&queued(&uuid(1), &long))),
+    )
+    .unwrap();
+    assert_eq!(db.drain_command_queue(&queue).unwrap().duplicates, 1);
+    let again = db.get_command_activity(&uuid(1)).unwrap().unwrap();
+    assert_eq!(again.command_text, long);
+}
+
+#[test]
+fn special_characters_quotes_spaces_unicode_and_multiline_are_preserved() {
+    let (_dir, db) = open_test_db();
+    let qdir = tempfile::tempdir().unwrap();
+    let text = "echo \"it's a 'test'\" && printf 'a  b\\tc\\nd' | grep -E 'foo|bar' # ünïcödé → λ \\$HOME \"`whoami`\" $(date) ;\nsecond line with 'quotes' and \"double quotes\"";
+    let queue = write_queue(&qdir, &[queue_line(&queued(&uuid(1), text))]);
+    let report = db.drain_command_queue(&queue).unwrap();
+    assert_eq!(report.ingested, 1, "report: {report:?}");
+    assert_eq!(report.invalid, 0);
+    let row = db.get_command_activity(&uuid(1)).unwrap().unwrap();
+    assert_eq!(row.command_text, text);
+}
+
+#[test]
+fn existing_commands_are_unchanged_by_re_drain() {
+    let (_dir, db) = open_test_db();
+    let qdir = tempfile::tempdir().unwrap();
+    let text = "git commit -m \"don't truncate me\"";
+    let queue = write_queue(&qdir, &[queue_line(&queued(&uuid(1), text))]);
+    assert_eq!(db.drain_command_queue(&queue).unwrap().ingested, 1);
+    let before = db.get_command_activity(&uuid(1)).unwrap().unwrap();
+    // Re-appending the same line (crash between insert and
+    // truncation) is a duplicate, not a rewrite.
+    std::fs::write(&queue, format!("{}\n", queue_line(&queued(&uuid(1), text)))).unwrap();
+    let report = db.drain_command_queue(&queue).unwrap();
+    assert_eq!(report.ingested, 0);
+    assert_eq!(report.duplicates, 1);
+    let after = db.get_command_activity(&uuid(1)).unwrap().unwrap();
+    assert_eq!(after.command_text, before.command_text);
+    assert_eq!(after.seq, before.seq);
+    assert_eq!(after.created_at, before.created_at);
 }

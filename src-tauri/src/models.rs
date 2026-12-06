@@ -282,6 +282,25 @@ pub struct ExperimentSessionDetail {
     /// plus commands inherited through its entries, deduplicated
     /// with their sources attached (see [`SessionCommand`]).
     pub commands: Vec<SessionCommand>,
+    /// The session's retrospective command groups, in creation
+    /// order. A group is organization, not association: it never
+    /// creates a link, and deleting a group never deletes commands.
+    pub groups: Vec<CommandGroup>,
+}
+
+/// One retrospective command group: a named bucket inside a single
+/// session, for organizing that session's commands after the work
+/// is done (e.g. "Initial installation", "Failed experiments").
+/// Session-scoped — a group never spans sessions — and a command
+/// belongs to at most one group per session (move semantics).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandGroup {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// Journal-entry count for one session, for the Experiments list.
@@ -598,6 +617,10 @@ pub struct SessionCommand {
     pub command: CommandActivity,
     pub direct: bool,
     pub via_entries: Vec<SessionCommandEntry>,
+    /// The id of this session's group the command belongs to, if
+    /// any. Group membership is per session: the same command can
+    /// be grouped differently (or not at all) in another session.
+    pub group_id: Option<String>,
 }
 
 /// Collection preferences, stored in `app_settings` as JSON values.

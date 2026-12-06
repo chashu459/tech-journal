@@ -92,7 +92,7 @@ Rules:
 ## Data model
 
 Schema: `src-tauri/migrations/0001_initial.sql` through
-`0009_command_associations.sql` (below). Current schema version is 9
+`0010_work_sessions_and_groups.sql` (below). Current schema version is 10
 (see `CURRENT_SCHEMA_VERSION` in `src-tauri/src/db.rs`). Entities:
 
 - `devices` — one row per computer. Identity is the UUID; the
@@ -315,9 +315,11 @@ linking captured commands to journal entries and to experiment
 sessions (many-to-many both ways, composite primary keys so
 duplicates cannot arise, all foreign keys `ON DELETE CASCADE` so
 deleting an entry, a session, or a command removes only the
-association rows). The links are explicit only — nothing is ever
-linked automatically — and keyed by command id, never by device:
-commands with a NULL `device_id` link exactly like registered ones.
+association rows). Manual links are explicit only; since migration
+0010, sessions can also gain links automatically (see below) — both
+are direct `experiment_session_commands` rows, keyed by command id,
+never by device: commands with a NULL `device_id` link exactly like
+registered ones.
 A session's command list is the union of its direct links and the
 commands linked to its entries, combined at read time (see
 `Db::commands_for_session`); linking a command to an entry never
@@ -327,6 +329,30 @@ Activity list. Tests migrate a hand-built 0008 database to 9 and
 verify old data survives, plus bulk-link atomicity, FK cascades,
 and direct/inherited deduplication with source metadata.
 `CURRENT_SCHEMA_VERSION` is 9.
+
+Migration 0010 (`0010_work_sessions_and_groups.sql`) turns sessions
+into automatic work sessions and adds retrospective command groups.
+`session_active_periods` records one row per active period (open
+while the session is active, `ended_at` NULL; closed when the
+session closes) so a session that is started, closed, and reopened
+has several periods — the session row's `started_at`/`completed_at`
+cannot express that. At drain, a newly ingested command is
+auto-associated with a session iff its device is the session's
+primary device and its `occurred_at` falls inside an active period
+(`started_at <= occurred_at < ended_at`, or `ended_at` NULL); the
+rule is a pure function of stored timestamps, so commands captured
+during a session but drained after it closed still associate, and
+commands captured while closed but drained after a reopen do not.
+Only one active session per device is enforced in the backend.
+`command_groups` (session-scoped: title, optional description) plus
+the `command_group_commands` junction give retrospective
+organization: one group per command per session (move semantics),
+membership requires the command to be in the session, and deleting
+a group never deletes commands. The session's retrospective blurb
+is the existing `outcome` field (relabeled "Retrospective" in the
+UI). The migration backfills one open period for each pre-existing
+`in_progress` session, so those auto-associate too.
+`CURRENT_SCHEMA_VERSION` is 10.
 
 ## Full-text search (FTS5)
 

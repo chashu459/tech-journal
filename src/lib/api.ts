@@ -9,6 +9,7 @@ import type {
   CollectionSettings,
   CommandActivity,
   CommandFilters,
+  CommandGroup,
   Device,
   DeviceEntryCount,
   EntryFilters,
@@ -142,6 +143,22 @@ export const api = {
     invoke<boolean>("unlink_command_from_entry", { entryId, commandId }),
   unlinkCommandFromSession: (sessionId: string, commandId: string) =>
     invoke<boolean>("unlink_command_from_session", { sessionId, commandId }),
+
+  // --- command groups (migration 0010)
+  // Retrospective organization of a session's commands. Groups
+  // never create associations and never delete commands; moving a
+  // command between groups or removing it from a group only
+  // changes its grouping.
+  createCommandGroup: (sessionId: string, title: string, description: string | null) =>
+    invoke<CommandGroup>("create_command_group", { sessionId, title, description }),
+  updateCommandGroup: (groupId: string, title: string, description: string | null) =>
+    invoke<CommandGroup>("update_command_group", { groupId, title, description }),
+  deleteCommandGroup: (groupId: string) =>
+    invoke<boolean>("delete_command_group", { groupId }),
+  assignCommandsToGroup: (groupId: string, commandIds: string[]) =>
+    invoke<number>("assign_commands_to_group", { groupId, commandIds }),
+  removeCommandsFromGroup: (groupId: string, commandIds: string[]) =>
+    invoke<number>("remove_commands_from_group", { groupId, commandIds }),
   listShellIntegrations: () =>
     invoke<ShellIntegrationStatus[]>("list_shell_integrations"),
   installShellIntegration: (shell: string) =>

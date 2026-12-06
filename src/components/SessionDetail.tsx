@@ -6,6 +6,7 @@ import {
   commandStatusLabel,
   isSessionClosed,
   sessionStatusLabel,
+  type CommandGroup,
   type Device,
   type ExperimentSession,
   type ExperimentSessionDetail,
@@ -67,6 +68,12 @@ export default function SessionDetail({
   const [editStatus, setEditStatus] = useState<string>("successful");
   const [editOutcome, setEditOutcome] = useState("");
   const [associateId, setAssociateId] = useState("");
+  /** Command groups: the new-group form and the group being renamed. */
+  const [newGroupTitle, setNewGroupTitle] = useState("");
+  const [newGroupDescription, setNewGroupDescription] = useState("");
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editGroupTitle, setEditGroupTitle] = useState("");
+  const [editGroupDescription, setEditGroupDescription] = useState("");
 
   // Monotonic id for the latest load() call. Loads can race when
   // the user hops between sessions or a post-mutation refresh
@@ -198,7 +205,7 @@ export default function SessionDetail({
     if (statusChanged && detail.session.status !== "in_progress") {
       if (trimmed === "") {
         setError(
-          "Changing the final status requires a new outcome — please explain the new result.",
+          "Changing the final status requires a new retrospective — please explain the new result.",
         );
         return;
       }
@@ -219,7 +226,7 @@ export default function SessionDetail({
       () => api.updateSession(detail.session.id, patch),
       statusChanged
         ? `Session status changed to ${sessionStatusLabel(editStatus).toLowerCase()}.`
-        : "Outcome updated.",
+        : "Retrospective updated.",
     );
     if (saved) setPanel(null);
   }
@@ -304,6 +311,78 @@ export default function SessionDetail({
     );
   }
 
+  // ------------------------------------------------------- command groups
+  // Retrospective organization: groups never create associations and
+  // never delete commands — moving a command between groups or
+  // removing it from a group only changes its grouping.
+
+  async function createGroup() {
+    if (!detail) return;
+    const title = newGroupTitle.trim();
+    if (title === "") return;
+    const created = await mutate(
+      () =>
+        api.createCommandGroup(
+          detail.session.id,
+          title,
+          newGroupDescription.trim() === "" ? null : newGroupDescription.trim(),
+        ),
+      `Group “${title}” created.`,
+    );
+    if (created) {
+      setNewGroupTitle("");
+      setNewGroupDescription("");
+    }
+  }
+
+  async function saveGroupEdit(groupId: string) {
+    const title = editGroupTitle.trim();
+    if (title === "") return;
+    const saved = await mutate(
+      () =>
+        api.updateCommandGroup(
+          groupId,
+          title,
+          editGroupDescription.trim() === "" ? null : editGroupDescription.trim(),
+        ),
+      "Group updated.",
+    );
+    if (saved) setEditingGroupId(null);
+  }
+
+  async function deleteGroup(group: CommandGroup) {
+    if (!detail) return;
+    const count = detail.commands.filter((sc) => sc.group_id === group.id).length;
+    if (
+      !window.confirm(
+        `Delete group “${group.title}”? Its ${count} ${count === 1 ? "command" : "commands"} stay in the session, ungrouped.`,
+      )
+    ) {
+      return;
+    }
+    await mutate(() => api.deleteCommandGroup(group.id), `Group “${group.title}” deleted.`);
+  }
+
+  /** Move a command to a group, or back to Ungrouped (null). The
+   * select's value is the group's id, or "" for Ungrouped. */
+  async function moveCommand(sc: SessionCommand, groupId: string | null) {
+    if (!detail) return;
+    const c = sc.command;
+    if (groupId === null) {
+      if (!sc.group_id) return;
+      await mutate(
+        () => api.removeCommandsFromGroup(sc.group_id as string, [c.id]),
+        `“${c.command_text}” removed from its group.`,
+      );
+    } else {
+      if (sc.group_id === groupId) return;
+      await mutate(
+        () => api.assignCommandsToGroup(groupId, [c.id]),
+        `“${c.command_text}” moved to its group.`,
+      );
+    }
+  }
+
   // A refresh that fails after the detail already loaded keeps the
   // detail (and any open panel) on screen with a recoverable inline
   // error (M9) — the full error screen is only for when nothing has
@@ -330,6 +409,83 @@ export default function SessionDetail({
   const closed = isSessionClosed(session.status);
   const device = session.device_id ? devicesById.get(session.device_id) : undefined;
   const candidates = allEntries.filter((e) => e.session_id !== session.id);
+  // Captured here (not read off `detail` inside the row renderer):
+  // `detail` is non-null past the early return above, but a nested
+  // function cannot rely on that narrowing.
+  const groups = detail.groups;
+
+  /** One command row in the session's captured-commands list, with
+   * its sources, a group picker (move between groups or back to
+   * Ungrouped), and the direct-unlink action for directly linked
+   * commands. */
+  function renderCommandRow(sc: SessionCommand) {
+    const c = sc.command;
+    return (
+      <li key={c.id} className="assoc-row">
+        <code className="assoc-text">{c.command_text}</code>
+        <span className="assoc-meta">
+          {formatDateTime(c.occurred_at)} · {c.shell}
+          {c.exit_code !== null ? ` · exit ${c.exit_code}` : ""} ·{" "}
+          {commandStatusLabel(c.status)}
+        </span>
+        <span className="assoc-source">
+          {sc.direct && <span className="chip chip-accent">Direct link</span>}
+          {sc.via_entries.length > 0 && (
+            <span>
+              Via {sc.via_entries.length === 1 ? "entry" : "entries"}:{" "}
+              {sc.via_entries.map((v, i) => {
+                const entry = entries.find((e) => e.id === v.entry_id);
+                return (
+                  <span key={v.entry_id}>
+                    {i > 0 && ", "}
+                    {entry ? (
+                      <button
+                        type="button"
+                        className="qe-add"
+                        onClick={() => onOpenEntry(entry)}
+                      >
+                        {v.title}
+                      </button>
+                    ) : (
+                      v.title
+                    )}
+                  </span>
+                );
+              })}
+            </span>
+          )}
+        </span>
+        <select
+          className="group-select"
+          value={sc.group_id ?? ""}
+          onChange={(e) =>
+            void moveCommand(sc, e.target.value === "" ? null : e.target.value)
+          }
+          disabled={busy}
+          aria-label={`Group for command: ${c.command_text}`}
+          title="Move this command to a group, or back to Ungrouped"
+        >
+          <option value="">Ungrouped</option>
+          {groups.map((g) => (
+            <option key={g.id} value={g.id}>
+              {g.title}
+            </option>
+          ))}
+        </select>
+        {sc.direct && (
+          <button
+            type="button"
+            className="btn btn-quiet btn-small"
+            onClick={() => unlinkDirectCommand(sc)}
+            disabled={busy}
+            title="Remove the direct link to this session (an entry link, if any, is kept)"
+          >
+            Unlink direct link
+          </button>
+        )}
+      </li>
+    );
+  }
 
   return (
     <div className="detail">
@@ -357,6 +513,17 @@ export default function SessionDetail({
               {sessionStatusLabel(session.status)}
             </span>
             <span>{device ? device.nickname : "No primary device"}</span>
+            {!closed && device && (
+              <span className="dot-sep">
+                Capturing commands on {device.nickname} — new commands on this device are
+                linked automatically
+              </span>
+            )}
+            {!closed && !device && (
+              <span className="dot-sep">
+                No primary device — automatic capture needs one
+              </span>
+            )}
             <span className="dot-sep">Started {formatDateTime(session.started_at)}</span>
             {session.completed_at && (
               <span className="dot-sep">Completed {formatDateTime(session.completed_at)}</span>
@@ -373,7 +540,7 @@ export default function SessionDetail({
           {closed ? (
             <>
               <button type="button" className="btn" onClick={openEditOutcome} disabled={busy}>
-                Edit outcome
+                Edit retrospective
               </button>
               <button
                 type="button"
@@ -425,19 +592,19 @@ export default function SessionDetail({
 
       {closed && session.outcome && (
         <section className="outcome-box">
-          <h3>Outcome — {sessionStatusLabel(session.status)}</h3>
+          <h3>Retrospective — {sessionStatusLabel(session.status)}</h3>
           <p>{session.outcome}</p>
         </section>
       )}
       {closed && !session.outcome && (
         <section className="outcome-box">
-          <h3>Outcome — {sessionStatusLabel(session.status)}</h3>
-          <p className="field-hint">No outcome was recorded when this session was closed.</p>
+          <h3>Retrospective — {sessionStatusLabel(session.status)}</h3>
+          <p className="field-hint">No retrospective was recorded when this session was closed.</p>
         </section>
       )}
       {!closed && session.outcome && (
         <section className="outcome-box">
-          <h3>Previous outcome</h3>
+          <h3>Previous retrospective</h3>
           <p>{session.outcome}</p>
           <p className="field-hint">Recorded before this session was reopened.</p>
         </section>
@@ -447,8 +614,9 @@ export default function SessionDetail({
         <section className="lifecycle-panel">
           <h3>Close session</h3>
           <p className="field-hint">
-            Closing records how the work ended. Entries keep their own status — closing the
-            session does not change them.
+            Closing records how the work ended — add a short retrospective blurb describing
+            what happened and what was accomplished. Entries keep their own status — closing
+            the session does not change them.
           </p>
           <div className="qe-field">
             <label htmlFor="close-status">Final status</label>
@@ -465,16 +633,16 @@ export default function SessionDetail({
             </select>
           </div>
           <div className="qe-field">
-            <label htmlFor="close-outcome">Outcome (optional)</label>
+            <label htmlFor="close-outcome">Retrospective (optional)</label>
             <textarea
               id="close-outcome"
               value={closeOutcome}
               onChange={(e) => setCloseOutcome(e.target.value)}
-              placeholder="What was the final result?"
+              placeholder="What happened and what was accomplished?"
               rows={2}
             />
             <span className="field-hint">
-              Leaving the outcome blank closes the session with no outcome —
+              Leaving the retrospective blank closes the session with none —
               any outcome carried over from reopening is cleared.
             </span>
           </div>
@@ -491,9 +659,9 @@ export default function SessionDetail({
 
       {panel?.mode === "edit-outcome" && (
         <section className="lifecycle-panel">
-          <h3>Edit outcome</h3>
+          <h3>Edit retrospective</h3>
           <p className="field-hint">
-            Fix the final status or the recorded outcome without reopening the session — the
+            Fix the final status or the recorded retrospective without reopening the session — the
             completion date stays as it is.
           </p>
           <div className="qe-field">
@@ -511,17 +679,17 @@ export default function SessionDetail({
             </select>
           </div>
           <div className="qe-field">
-            <label htmlFor="edit-outcome">Outcome</label>
+            <label htmlFor="edit-outcome">Retrospective</label>
             <textarea
               id="edit-outcome"
               value={editOutcome}
               onChange={(e) => setEditOutcome(e.target.value)}
-              placeholder="What was the final result?"
+              placeholder="What happened and what was accomplished?"
               rows={2}
             />
             {editStatus !== session.status && (
               <span className="field-hint">
-                Changing the final status requires an updated outcome — edit the text to explain
+                Changing the final status requires an updated retrospective — edit the text to explain
                 the new result.
               </span>
             )}
@@ -547,15 +715,15 @@ export default function SessionDetail({
           <h3>Reopen session</h3>
           <p className="field-hint">
             Reopening returns the session to in progress and clears the completion date and the
-            recorded outcome, unless you supply a revised one below.
+            recorded retrospective, unless you supply a revised one below.
           </p>
           <div className="qe-field">
-            <label htmlFor="reopen-outcome">Revised outcome (optional)</label>
+            <label htmlFor="reopen-outcome">Revised retrospective (optional)</label>
             <textarea
               id="reopen-outcome"
               value={reopenOutcome}
               onChange={(e) => setReopenOutcome(e.target.value)}
-              placeholder="Leave blank to clear the previous outcome."
+              placeholder="Leave blank to clear the previous retrospective."
               rows={2}
             />
           </div>
@@ -613,65 +781,138 @@ export default function SessionDetail({
 
       <section>
         <h3>Captured commands</h3>
+        <p className="field-hint">
+          Commands linked to this session — automatically while it was active on its primary
+          device, or linked by hand from Activity. Organize them into groups to tell the story
+          of the work afterwards; grouping never changes the commands themselves.
+        </p>
+        <div className="attach-row">
+          <input
+            type="text"
+            value={newGroupTitle}
+            onChange={(e) => setNewGroupTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void createGroup();
+              }
+            }}
+            placeholder="New group, e.g. Initial installation"
+            aria-label="New group title"
+          />
+          <input
+            type="text"
+            value={newGroupDescription}
+            onChange={(e) => setNewGroupDescription(e.target.value)}
+            placeholder="Description (optional)"
+            aria-label="New group description"
+          />
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void createGroup()}
+            disabled={busy || newGroupTitle.trim() === ""}
+          >
+            Add group
+          </button>
+        </div>
         {detail.commands.length === 0 ? (
           <p className="field-hint">
             No captured commands linked yet — link commands to this session directly, or to one
             of its entries, from Activity.
           </p>
         ) : (
-          <ul className="assoc-list">
-            {detail.commands.map((sc) => {
-              const c = sc.command;
+          <>
+            {detail.groups.map((group) => {
+              const members = detail.commands.filter((sc) => sc.group_id === group.id);
               return (
-                <li key={c.id} className="assoc-row">
-                  <code className="assoc-text">{c.command_text}</code>
-                  <span className="assoc-meta">
-                    {formatDateTime(c.occurred_at)} · {c.shell}
-                    {c.exit_code !== null ? ` · exit ${c.exit_code}` : ""} ·{" "}
-                    {commandStatusLabel(c.status)}
-                  </span>
-                  <span className="assoc-source">
-                    {sc.direct && <span className="chip chip-accent">Direct link</span>}
-                    {sc.via_entries.length > 0 && (
-                      <span>
-                        Via {sc.via_entries.length === 1 ? "entry" : "entries"}:{" "}
-                        {sc.via_entries.map((v, i) => {
-                          const entry = entries.find((e) => e.id === v.entry_id);
-                          return (
-                            <span key={v.entry_id}>
-                              {i > 0 && ", "}
-                              {entry ? (
-                                <button
-                                  type="button"
-                                  className="qe-add"
-                                  onClick={() => onOpenEntry(entry)}
-                                >
-                                  {v.title}
-                                </button>
-                              ) : (
-                                v.title
-                              )}
-                            </span>
-                          );
-                        })}
-                      </span>
+                <div key={group.id} className="command-group">
+                  <div className="command-group-header">
+                    {editingGroupId === group.id ? (
+                      <>
+                        <input
+                          type="text"
+                          value={editGroupTitle}
+                          onChange={(e) => setEditGroupTitle(e.target.value)}
+                          aria-label="Group title"
+                        />
+                        <input
+                          type="text"
+                          value={editGroupDescription}
+                          onChange={(e) => setEditGroupDescription(e.target.value)}
+                          placeholder="Description (optional)"
+                          aria-label="Group description"
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-small"
+                          onClick={() => void saveGroupEdit(group.id)}
+                          disabled={busy || editGroupTitle.trim() === ""}
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-quiet btn-small"
+                          onClick={() => setEditingGroupId(null)}
+                          disabled={busy}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <h4>{group.title}</h4>
+                        {group.description && (
+                          <span className="field-hint">{group.description}</span>
+                        )}
+                        <span className="field-hint">
+                          {members.length} {members.length === 1 ? "command" : "commands"}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-quiet btn-small"
+                          onClick={() => {
+                            setEditingGroupId(group.id);
+                            setEditGroupTitle(group.title);
+                            setEditGroupDescription(group.description ?? "");
+                          }}
+                          disabled={busy}
+                        >
+                          Rename
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-quiet btn-small"
+                          onClick={() => void deleteGroup(group)}
+                          disabled={busy}
+                        >
+                          Delete group
+                        </button>
+                      </>
                     )}
-                  </span>
-                  {sc.direct && (
-                    <button
-                      type="button"
-                      className="btn btn-quiet btn-small"
-                      onClick={() => unlinkDirectCommand(sc)}
-                      disabled={busy}
-                      title="Remove the direct link to this session (an entry link, if any, is kept)"
-                    >
-                      Unlink direct link
-                    </button>
+                  </div>
+                  {members.length === 0 ? (
+                    <p className="field-hint">No commands in this group yet.</p>
+                  ) : (
+                    <ul className="assoc-list">
+                      {members.map((sc) => renderCommandRow(sc))}
+                    </ul>
                   )}
-                </li>
+                </div>
               );
             })}
-          </ul>
+            {detail.commands.some((sc) => sc.group_id === null) && (
+              <div className="command-group">
+                <h4>Ungrouped</h4>
+                <ul className="assoc-list">
+                  {detail.commands
+                    .filter((sc) => sc.group_id === null)
+                    .map((sc) => renderCommandRow(sc))}
+                </ul>
+              </div>
+            )}
+          </>
         )}
       </section>
 

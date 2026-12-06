@@ -610,6 +610,67 @@ pub fn unlink_command_from_session(
         .map_err(|e| e.to_string())
 }
 
+// ---------------------------------------------------------- command groups
+// Retrospective organization of a session's commands (see
+// `Db::create_command_group` and friends). Groups never create
+// associations and never delete commands.
+
+/// Create a retrospective command group in a session.
+#[tauri::command]
+pub fn create_command_group(
+    db: State<'_, Db>,
+    session_id: String,
+    title: String,
+    description: Option<String>,
+) -> Result<CommandGroup, String> {
+    db.create_command_group(&session_id, &title, description.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Rename / re-describe a command group.
+#[tauri::command]
+pub fn update_command_group(
+    db: State<'_, Db>,
+    group_id: String,
+    title: String,
+    description: Option<String>,
+) -> Result<CommandGroup, String> {
+    db.update_command_group(&group_id, &title, description.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// Delete a command group. Its memberships go with it; the commands
+/// themselves are untouched.
+#[tauri::command]
+pub fn delete_command_group(db: State<'_, Db>, group_id: String) -> Result<bool, String> {
+    db.delete_command_group(&group_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Move commands into a group (one transaction). Returns how many
+/// commands were newly placed in the group.
+#[tauri::command]
+pub fn assign_commands_to_group(
+    db: State<'_, Db>,
+    group_id: String,
+    command_ids: Vec<String>,
+) -> Result<i64, String> {
+    db.assign_commands_to_group(&group_id, &command_ids)
+        .map_err(|e| e.to_string())
+}
+
+/// Remove commands from a group. Returns how many memberships were
+/// removed. The commands stay associated with the session.
+#[tauri::command]
+pub fn remove_commands_from_group(
+    db: State<'_, Db>,
+    group_id: String,
+    command_ids: Vec<String>,
+) -> Result<i64, String> {
+    db.remove_commands_from_group(&group_id, &command_ids)
+        .map_err(|e| e.to_string())
+}
+
 fn home_dir_or_err() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "could not determine the home directory".to_string())
 }

@@ -1303,9 +1303,16 @@ pre {
 .command-text {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* Long commands stay on one row and scroll horizontally inside
+     the row — never wrapped, never truncated, never hidden. The
+     row keeps its compact height and the metadata columns stay
+     visible; scrolling the text does not select the row because
+     the scroll happens on this span, not on the row button. */
+  overflow-x: auto;
+  overflow-y: hidden;
   white-space: nowrap;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
   font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
   font-size: 13px;
   color: var(--text);
@@ -1334,12 +1341,36 @@ pre {
 
 /* Fixed width so the time and status stay aligned whether or not the
  * command is starred. */
-.command-star {
+/* Per-row star toggle: a real button (unlike the old display-only
+   ★), placed before the command text so it never opens the detail
+   view or changes the selection. */
+.row-star {
   flex: none;
-  width: 18px;
-  text-align: center;
-  font-size: 13px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.row-star[aria-pressed="true"] {
   color: var(--accent);
+}
+
+.row-star:hover {
+  color: var(--accent);
+}
+
+.row-star:disabled {
+  cursor: default;
+  opacity: 0.5;
 }
 
 /* Shown only when "Show ignored" is on, marking rows the ignore
@@ -1415,6 +1446,30 @@ pre {
 
 .assoc-row .btn-small {
   margin-left: auto;
+}
+
+/* Retrospective command groups inside a session detail. A group is
+   a named bucket with its member commands; ungrouped commands get
+   their own section at the bottom. */
+.command-group {
+  margin-top: 16px;
+}
+
+.command-group h4 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.command-group-header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 4px;
+}
+
+.group-select {
+  max-width: 220px;
 }
 
 /* Toolbar above the list: Select all + counts + selection actions. */

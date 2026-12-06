@@ -191,18 +191,25 @@ If a command contains a secret, the reliable protections are the
 leading-space convention, a command exclusion for the secret's
 name, or deleting the record afterwards — not the denylist.
 
-## Managing exclusions from a command
+## Managing exclusions from Activity
 
-From any command's detail view (Activity → click a command):
+Select one or more commands in Activity and use the toolbar:
 
-- **Block commands like this** — opens an editor prefilled with the
-  command's text. You can trim it before saving, and the view shows
-  how many of the loaded commands the pattern would match, using the
-  same substring matching the hooks use. A warning appears when the
-  pattern is broad.
-- **Block this directory** — same, prefilled with the command's
-  working directory (prefix match), with a warning for shallow
-  directories that would exclude a lot.
+- **Block command…** — opens a panel prefilled with the command's
+  text for a single selection (blank for several — one pattern
+  cannot be the prefill of several different commands). You can
+  edit it before saving, and the panel shows how many of the loaded
+  commands the pattern would match, using the same substring
+  matching the hooks use, with a warning when the pattern is broad.
+- **Block directory…** — same, prefilled with the selection's
+  common working directory (prefix match), with a warning for
+  shallow directories that would exclude a lot. It is only offered
+  when every selected command shares the same non-empty working
+  directory — a missing directory, or two different ones, disables
+  it.
+- **Ignore command…** — same, prefilled with the command's first
+  token for a single selection (blank for several), using
+  token-prefix matching (see the Ignore list section).
 
 Rules apply to future collection only — they never delete commands
 already captured. Review or remove them in Settings → Exclusions.
@@ -290,8 +297,8 @@ limits of the tokenizer, by design: it does not strip a leading
 `sudo` or an environment assignment, so `sudo passwd` does not
 match the pattern `passwd` (use `sudo passwd` as the pattern); and
 it does not split pipelines or `&&` chains, so a pattern only ever
-matches the first command in the line. The detail view's "Ignore
-similar commands" action prefills the command's first token — the
+matches the first command in the line. The toolbar's "Ignore
+command…" action prefills the command's first token — the
 executable — and its live preview shows exactly which loaded
 commands the pattern would hide, so you can extend it (e.g. to
 `git fetch`) before saving.
@@ -308,9 +315,9 @@ directory prefixes. A command matching the lists is starred when it
 is captured — starred rows show a ★ in Activity, and the "★ Important"
 filter shows only starred commands. Stars are set at capture time:
 changing the lists never changes stars on commands already captured.
-To star or unstar a captured command, open its detail view and use
-"Star this command" / "Unstar this command". Stars never change what
-is collected, and they never delete anything.
+To star or unstar a captured command, click the star button on its
+Activity row (★/☆). Stars never change what is collected, and they
+never delete anything.
 
 ## Installing and removing integrations
 
@@ -358,9 +365,12 @@ installing; existing sessions don't pick up the hook.
   newline, tab, CR) is written as-is and the app rejects that line
   (counted invalid on drain). This is vanishingly rare in typed
   commands.
-- **Command length cap.** A command longer than 8,000 characters is
-  rejected at drain time and counted invalid, never stored. (The
-  hooks do not truncate — a truncated command would be misleading.)
+- **No command length cap.** Commands are stored in full — the old
+  8,000-character rejection was removed in the Command Capture &
+  Session Workflow Improvements milestone (see `docs/DECISIONS.md`):
+  the hooks never truncate, the queue has no per-line length cap,
+  and SQLite TEXT has no practical limit here. A truncated command
+  would be a misleading record.
 - **Queue cap, overflow, and invalid lines.** The queue holds 5,000
   lines. Past that, the oldest lines are dropped when the app
   drains, and the drain report says how many were dropped. Invalid

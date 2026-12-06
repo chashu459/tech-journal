@@ -150,7 +150,7 @@ fn migration_0009_applies_to_a_0008_database_and_keeps_old_data() {
     // old rows must survive with the new tables usable.
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 9);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
     assert!(db
         .get_device("00000000-0000-0000-0000-000000000001")
         .unwrap()
@@ -178,7 +178,7 @@ fn migration_0009_applies_to_a_0008_database_and_keeps_old_data() {
     );
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 9);
+    assert_eq!(db2.schema_version().unwrap(), 10);
     assert_eq!(
         db2.commands_for_journal_entry("00000000-0000-0000-0000-000000000003")
             .unwrap()

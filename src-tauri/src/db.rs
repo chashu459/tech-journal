@@ -36,7 +36,7 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 10;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
@@ -48,6 +48,7 @@ const MIGRATION_0006: &str = include_str!("../migrations/0006_command_important.
 const MIGRATION_0007: &str = include_str!("../migrations/0007_device_raw_identifier.sql");
 const MIGRATION_0008: &str = include_str!("../migrations/0008_command_activity_seq.sql");
 const MIGRATION_0009: &str = include_str!("../migrations/0009_command_associations.sql");
+const MIGRATION_0010: &str = include_str!("../migrations/0010_work_sessions_and_groups.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -422,11 +423,6 @@ fn row_relationship(row: &Row) -> rusqlite::Result<EntryRelationship> {
 /// silent.
 pub const MAX_QUEUE_LINES: usize = 5000;
 
-/// Max command text the drain accepts, in characters. A single
-/// command should never be megabytes; longer lines are rejected and
-/// counted as invalid rather than stored.
-pub const MAX_COMMAND_TEXT_CHARS: usize = 8000;
-
 /// Max exclusion patterns of each kind. A cap keeps the state file
 /// the hooks source on every command small.
 pub const MAX_EXCLUSION_PATTERNS: usize = 100;
@@ -497,11 +493,10 @@ pub fn validate_queued_command(q: &QueuedCommand) -> Result<()> {
             "command_text must not be empty".to_string(),
         ));
     }
-    if q.command_text.chars().count() > MAX_COMMAND_TEXT_CHARS {
-        return Err(DbError::InvalidInput(format!(
-            "command_text exceeds {MAX_COMMAND_TEXT_CHARS} characters"
-        )));
-    }
+    // No length cap: command text is stored in full (see DECISIONS.md,
+    // "Command Capture & Session Workflow Improvements"). SQLite TEXT
+    // has no practical limit here, and a truncated command would be
+    // misleading — the full text is the record.
     if !COMMAND_SHELLS.contains(&q.shell.as_str()) {
         return Err(DbError::InvalidInput(format!(
             "invalid shell '{}'; expected one of: {}",
@@ -992,6 +987,17 @@ fn ingest_queued_command_conn(
     )?;
     Ok(if rows == 1 {
         *next_seq += 1;
+        // Automatic work sessions: if this command's device has an
+        // active session whose period covers the command's
+        // occurred_at, link it to that session. Only on a fresh
+        // insert — a duplicate was already associated (or not) when
+        // it was first ingested. Runs inside the drain transaction,
+        // so a session close in the same transaction is serialized
+        // with this lookup: the link is a pure function of stored
+        // timestamps (see DECISIONS.md).
+        if let Some(device_id) = &device_id {
+            auto_associate_command(conn, &q.id, device_id, &occurred_at, &now)?;
+        }
         IngestOutcome::Inserted
     } else {
         IngestOutcome::Duplicate
@@ -1082,6 +1088,7 @@ impl Db {
             (7, MIGRATION_0007),
             (8, MIGRATION_0008),
             (9, MIGRATION_0009),
+            (10, MIGRATION_0010),
         ];
         for (version, sql) in migrations {
             if applied.contains(version) {
@@ -1613,6 +1620,17 @@ impl Db {
         input: &NewExperimentSession,
     ) -> Result<ExperimentSession> {
         let conn = self.conn.lock().expect("db mutex poisoned");
+        // One active session per device (see DECISIONS.md). A
+        // session created with an explicit terminal status, or with
+        // no device, is never active, so it needs no check. The
+        // mutex is held for the whole call, so the check and the
+        // insert are atomic with respect to other Db calls.
+        let status = input.status.clone().unwrap_or_else(|| "in_progress".into());
+        if status == "in_progress" {
+            if let Some(device_id) = &input.device_id {
+                ensure_no_active_session_for_device(&conn, device_id, None)?;
+            }
+        }
         insert_session(&conn, input)
     }
 
@@ -1668,11 +1686,13 @@ impl Db {
         let entries = self.list_journal_entries_for_session(id)?;
         let entry_count = entries.len() as i64;
         let commands = self.commands_for_session(id)?;
+        let groups = self.list_command_groups(id)?;
         Ok(Some(ExperimentSessionDetail {
             session,
             entries,
             entry_count,
             commands,
+            groups,
         }))
     }
 
@@ -1812,6 +1832,17 @@ impl Db {
                     .clone()
                     .or_else(|| current.device_id.clone())
             };
+            // One active session per device (see DECISIONS.md): a
+            // session that ends up `in_progress` with a device must
+            // not collide with another active session on that
+            // device. This covers reopening (terminal -> in_progress)
+            // and moving an in_progress session to a device that
+            // already has one. The session itself is excluded.
+            if new_status == "in_progress" {
+                if let Some(d) = &device_id {
+                    ensure_no_active_session_for_device(tx, d, Some(id))?;
+                }
+            }
             // A patch that changes nothing — and triggers no lifecycle
             // transition — is a no-op: return the current row without
             // rewriting it or bumping `updated_at`. This covers the
@@ -1846,6 +1877,20 @@ impl Db {
                     id,
                 ],
             )?;
+            // Active periods follow the lifecycle, in the same
+            // transaction as the status change: closing ends the open
+            // period at the same instant `completed_at` is stamped
+            // (so a command captured just before close but drained
+            // after it still associates — its occurred_at is before
+            // the period end), and reopening opens a fresh period
+            // (so commands captured during the closed gap, drained
+            // after the reopen, do not associate — their occurred_at
+            // falls in no open period).
+            if closing {
+                close_active_periods(tx, id, &now)?;
+            } else if reopening {
+                open_active_period(tx, id, &now)?;
+            }
             Self::get_experiment_session_conn(tx, id)?
                 .ok_or_else(|| DbError::NotFound(format!("experiment session {id}")))
         })
@@ -3172,6 +3217,286 @@ impl Db {
         )? > 0)
     }
 
+    // ------------------------------------------------- command groups
+    // Retrospective organization of a session's commands (migration
+    // 0010). A group is session-scoped, has a title and an optional
+    // description, and holds commands through the
+    // command_group_commands junction. Membership is single per
+    // session (a command belongs to at most one group in a session),
+    // and a command can only be grouped if it is associated with
+    // the session — a group never creates an association, and
+    // removing a command from a group (or deleting the group)
+    // never deletes the command.
+
+    fn row_command_group(row: &Row) -> rusqlite::Result<CommandGroup> {
+        Ok(CommandGroup {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            title: row.get(2)?,
+            description: row.get(3)?,
+            created_at: row.get(4)?,
+            updated_at: row.get(5)?,
+        })
+    }
+
+    /// The session's groups, in creation order. `rowid` is the
+    /// insertion order: `created_at` is only second-precision, so
+    /// two groups created in the same second would otherwise tie
+    /// and fall back to random UUID order.
+    pub fn list_command_groups(&self, session_id: &str) -> Result<Vec<CommandGroup>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, title, description, created_at, updated_at
+             FROM command_groups WHERE session_id = ?1
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], Self::row_command_group)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(DbError::from)
+    }
+
+    /// Create a group in a session. The session must exist; the
+    /// title must be non-empty (a group with no name is not a
+    /// bucket anyone can find later).
+    pub fn create_command_group(
+        &self,
+        session_id: &str,
+        title: &str,
+        description: Option<&str>,
+    ) -> Result<CommandGroup> {
+        if title.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "group title must not be empty".to_string(),
+            ));
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let session_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM experiment_sessions WHERE id = ?1)",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        if !session_exists {
+            return Err(DbError::NotFound(format!(
+                "experiment session {session_id}"
+            )));
+        }
+        let id = new_uuid();
+        let now = now_utc();
+        let description = description
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        conn.execute(
+            "INSERT INTO command_groups (id, session_id, title, description, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, session_id, title.trim(), description, now, now],
+        )?;
+        Ok(CommandGroup {
+            id,
+            session_id: session_id.to_string(),
+            title: title.trim().to_string(),
+            description,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// Rename / re-describe a group. The title must be non-empty;
+    /// an empty description clears it. The group's session and its
+    /// memberships are untouched.
+    pub fn update_command_group(
+        &self,
+        group_id: &str,
+        title: &str,
+        description: Option<&str>,
+    ) -> Result<CommandGroup> {
+        if title.trim().is_empty() {
+            return Err(DbError::InvalidInput(
+                "group title must not be empty".to_string(),
+            ));
+        }
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let existing: Option<CommandGroup> = conn
+            .query_row(
+                "SELECT id, session_id, title, description, created_at, updated_at
+                 FROM command_groups WHERE id = ?1",
+                params![group_id],
+                Self::row_command_group,
+            )
+            .optional()?;
+        let existing =
+            existing.ok_or_else(|| DbError::NotFound(format!("command group {group_id}")))?;
+        let now = now_utc();
+        let description = description
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        conn.execute(
+            "UPDATE command_groups SET title = ?1, description = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![title.trim(), description, now, group_id],
+        )?;
+        Ok(CommandGroup {
+            title: title.trim().to_string(),
+            description,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    /// Delete a group. Its memberships go with it (ON DELETE
+    /// CASCADE on the junction) — the commands themselves are
+    /// untouched, and stay associated with the session.
+    pub fn delete_command_group(&self, group_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Ok(conn.execute(
+            "DELETE FROM command_groups WHERE id = ?1",
+            params![group_id],
+        )? > 0)
+    }
+
+    /// Move commands into a group (one transaction). Every command
+    /// must exist and be associated with the group's session —
+    /// directly or through an entry in the session — or nothing is
+    /// written. A command already in another group of the same
+    /// session is moved (single-group-per-command-per-session); a
+    /// command already in this group is left alone. Returns the
+    /// number of commands newly placed in the group.
+    pub fn assign_commands_to_group(&self, group_id: &str, command_ids: &[String]) -> Result<i64> {
+        self.in_transaction(|tx| {
+            let session_id: String = tx
+                .query_row(
+                    "SELECT session_id FROM command_groups WHERE id = ?1",
+                    params![group_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| DbError::NotFound(format!("command group {group_id}")))?;
+            // Deduplicate, preserving order, so a repeated id is
+            // validated and moved once.
+            let mut seen = std::collections::HashSet::new();
+            let mut unique: Vec<&String> = Vec::new();
+            for id in command_ids {
+                if seen.insert(id.as_str()) {
+                    unique.push(id);
+                }
+            }
+            let mut missing: Vec<String> = Vec::new();
+            for id in &unique {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM command_activity WHERE id = ?1)",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    missing.push((*id).clone());
+                }
+            }
+            if !missing.is_empty() {
+                return Err(DbError::InvalidInput(format!(
+                    "unknown command{}: {}",
+                    if missing.len() == 1 { "" } else { "s" },
+                    missing.join(", ")
+                )));
+            }
+            // Membership requires session association: the group's
+            // session must contain the command (directly or via one
+            // of its entries), or the group would claim a command
+            // the session never saw.
+            let in_session: std::collections::HashSet<String> =
+                Self::commands_for_session_conn(tx, &session_id)?
+                    .into_iter()
+                    .map(|sc| sc.command.id)
+                    .collect();
+            let outside: Vec<&String> = unique
+                .iter()
+                .filter(|id| !in_session.contains(id.as_str()))
+                .copied()
+                .collect();
+            if !outside.is_empty() {
+                return Err(DbError::InvalidInput(format!(
+                    "command{} not in this session: {}",
+                    if outside.len() == 1 { "" } else { "s" },
+                    outside
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            let now = now_utc();
+            let mut placed = 0i64;
+            if !unique.is_empty() {
+                // Move semantics: drop any other group of this
+                // session the command is in, then place it here.
+                // (The group itself is excluded from the delete by
+                // the `group_id <> ?` clause — a command already in
+                // this group is not re-counted by the INSERT OR
+                // IGNORE below.) Parameter order follows the SQL:
+                // the command ids first, then the session, then
+                // this group.
+                let placeholders = vec!["?"; unique.len()].join(",");
+                let mut params: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+                for id in &unique {
+                    params.push(id);
+                }
+                params.push(&session_id);
+                params.push(&group_id);
+                let removed = tx.execute(
+                    &format!(
+                        "DELETE FROM command_group_commands
+                         WHERE command_id IN ({placeholders})
+                           AND group_id IN (SELECT id FROM command_groups WHERE session_id = ?)
+                           AND group_id <> ?"
+                    ),
+                    rusqlite::params_from_iter(params.iter().copied()),
+                )?;
+                let _ = removed;
+                for id in unique {
+                    placed += tx.execute(
+                        "INSERT OR IGNORE INTO command_group_commands \
+                         (group_id, command_id, created_at) VALUES (?1, ?2, ?3)",
+                        params![group_id, id, now],
+                    )? as i64;
+                }
+            }
+            Ok(placed)
+        })
+    }
+
+    /// Remove commands from a group. Only the memberships are
+    /// deleted — the commands stay associated with the session,
+    /// ungrouped. Returns the number of memberships removed.
+    pub fn remove_commands_from_group(
+        &self,
+        group_id: &str,
+        command_ids: &[String],
+    ) -> Result<i64> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM command_groups WHERE id = ?1)",
+            params![group_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(DbError::NotFound(format!("command group {group_id}")));
+        }
+        if command_ids.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = vec!["?"; command_ids.len()].join(",");
+        let mut params: Vec<&dyn rusqlite::types::ToSql> = vec![&group_id];
+        for id in command_ids {
+            params.push(id);
+        }
+        let removed = conn.execute(
+            &format!(
+                "DELETE FROM command_group_commands
+                 WHERE group_id = ? AND command_id IN ({placeholders})"
+            ),
+            rusqlite::params_from_iter(params.iter().copied()),
+        )?;
+        Ok(removed as i64)
+    }
+
     /// Commands linked to one journal entry, oldest first
     /// (`occurred_at ASC, seq ASC, id ASC`) — chronological, like
     /// the session timeline, so a reader follows the work in the
@@ -3203,11 +3528,27 @@ impl Db {
     /// one for all the entry sources.
     pub fn commands_for_session(&self, session_id: &str) -> Result<Vec<SessionCommand>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
+        Self::commands_for_session_conn(&conn, session_id)
+    }
+
+    /// Combined command list on a caller-owned connection, so code
+    /// already inside a transaction (group assignment) can reuse
+    /// the same definition of "in this session" without taking the
+    /// database mutex a second time.
+    fn commands_for_session_conn(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<Vec<SessionCommand>> {
         let mut stmt = conn.prepare(&format!(
             "SELECT {COMMAND_ACTIVITY_COLUMNS_C}, \
                 EXISTS(SELECT 1 FROM experiment_session_commands esc \
-                       WHERE esc.session_id = ?1 AND esc.command_id = c.id) \
+                       WHERE esc.session_id = ?1 AND esc.command_id = c.id), \
+                g.id \
              FROM command_activity c \
+             LEFT JOIN command_group_commands gc \
+               ON gc.command_id = c.id \
+               AND gc.group_id IN (SELECT id FROM command_groups WHERE session_id = ?1) \
+             LEFT JOIN command_groups g ON g.id = gc.group_id \
              WHERE c.id IN ( \
                  SELECT command_id FROM experiment_session_commands WHERE session_id = ?1 \
                  UNION \
@@ -3217,14 +3558,22 @@ impl Db {
              ) \
              ORDER BY c.occurred_at ASC, c.seq ASC, c.id ASC"
         ))?;
-        // The EXISTS flag is column 17: COMMAND_ACTIVITY_COLUMNS has
-        // 17 columns (indices 0..16).
+        // The EXISTS flag is column 17 and the group id column 18:
+        // COMMAND_ACTIVITY_COLUMNS has 17 columns (indices 0..16).
+        // The group join is restricted to this session's groups, so
+        // a command grouped in another session never shows a
+        // group here, and one group per command per session means
+        // the join never duplicates a row.
         let rows = stmt.query_map(params![session_id], |row| {
-            Ok((row_command_activity(row)?, row.get::<_, bool>(17)?))
+            Ok((
+                row_command_activity(row)?,
+                row.get::<_, bool>(17)?,
+                row.get::<_, Option<String>>(18)?,
+            ))
         })?;
-        let mut pairs: Vec<(CommandActivity, bool)> = Vec::new();
+        let mut triples: Vec<(CommandActivity, bool, Option<String>)> = Vec::new();
         for row in rows {
-            pairs.push(row?);
+            triples.push(row?);
         }
         // All entry sources for this session in one query.
         let mut stmt2 = conn.prepare(
@@ -3249,14 +3598,15 @@ impl Db {
             let (command_id, entry) = row?;
             by_command.entry(command_id).or_default().push(entry);
         }
-        Ok(pairs
+        Ok(triples
             .into_iter()
-            .map(|(command, direct)| {
+            .map(|(command, direct, group_id)| {
                 let via_entries = by_command.remove(&command.id).unwrap_or_default();
                 SessionCommand {
                     command,
                     direct,
                     via_entries,
+                    group_id,
                 }
             })
             .collect())
@@ -4005,6 +4355,93 @@ pub(crate) fn insert_journal_entry(
     })
 }
 
+/// Enforce "one active session per device": if another session with
+/// the given device is currently `in_progress`, return an error
+/// naming it. `exclude_id` skips the session being updated — a
+/// session never conflicts with itself. Sessions with no device
+/// are never active, so they are never checked.
+fn ensure_no_active_session_for_device(
+    conn: &Connection,
+    device_id: &str,
+    exclude_id: Option<&str>,
+) -> Result<()> {
+    let conflict: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, title FROM experiment_sessions
+             WHERE device_id = ?1 AND status = 'in_progress'
+               AND (?2 IS NULL OR id <> ?2)
+             ORDER BY started_at ASC LIMIT 1",
+            params![device_id, exclude_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, title)) = conflict {
+        return Err(DbError::InvalidInput(format!(
+            "device already has an active session: \"{title}\" ({id}) — close it before starting another"
+        )));
+    }
+    Ok(())
+}
+
+/// Open a new active period for a session, starting at
+/// `started_at`. Called when a session is created `in_progress` or
+/// reopened. A session has at most one open period at a time:
+/// closing ends the open one before a reopen opens a new one.
+fn open_active_period(conn: &Connection, session_id: &str, started_at: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO session_active_periods (session_id, started_at, ended_at)
+         VALUES (?1, ?2, NULL)",
+        params![session_id, started_at],
+    )?;
+    Ok(())
+}
+
+/// Close every open active period for a session, ending them at
+/// `ended_at`. A no-op when the session has no open period (a
+/// pre-migration session closed before the backfill, or a session
+/// created through a path that never opened one).
+fn close_active_periods(conn: &Connection, session_id: &str, ended_at: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE session_active_periods SET ended_at = ?2
+         WHERE session_id = ?1 AND ended_at IS NULL",
+        params![session_id, ended_at],
+    )?;
+    Ok(())
+}
+
+/// Automatically link a newly ingested command to the active
+/// session for its device, if any. The rule is a pure function of
+/// stored timestamps: the command's device must be the session's
+/// primary device, and `occurred_at` must fall inside one of the
+/// session's active periods (`started_at <= occurred_at < ended_at`,
+/// or `ended_at` NULL while the session is active). Because the
+/// decision uses `occurred_at` (when the command ran) and not the
+/// drain time, a command captured during a session but drained
+/// after it closed still links, and a command captured while the
+/// session was closed but drained after a reopen does not. At most
+/// one session can match (one active session per device, and a
+/// session's periods never overlap), so `LIMIT 1` is a safety net,
+/// not a tie-break.
+fn auto_associate_command(
+    conn: &Connection,
+    command_id: &str,
+    device_id: &str,
+    occurred_at: &str,
+    now: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO experiment_session_commands (session_id, command_id, created_at)
+         SELECT s.id, ?2, ?4 FROM experiment_sessions s
+         JOIN session_active_periods p ON p.session_id = s.id
+         WHERE s.device_id = ?1
+           AND p.started_at <= ?3
+           AND (p.ended_at IS NULL OR ?3 < p.ended_at)
+         ORDER BY p.started_at ASC LIMIT 1",
+        params![device_id, command_id, occurred_at, now],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn insert_session(
     conn: &Connection,
     input: &NewExperimentSession,
@@ -4043,6 +4480,15 @@ pub(crate) fn insert_session(
             now,
         ],
     )?;
+    // An in_progress session is active from its start: open its
+    // first active period, so commands captured on its device from
+    // now on are automatically associated. A session created with a
+    // terminal status gets no period — it never auto-associates.
+    // (The dev seed creates its one session as `successful`, so it
+    // opens no period.)
+    if status == "in_progress" {
+        open_active_period(conn, &id, &started_at)?;
+    }
     Ok(ExperimentSession {
         id,
         device_id: input.device_id.clone(),
