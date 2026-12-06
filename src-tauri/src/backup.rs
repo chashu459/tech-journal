@@ -110,7 +110,19 @@ pub struct BackupManifest {
 }
 
 /// What `inspect_backup` returns for the UI preview: the manifest
-/// plus the archive's own size.
+/// plus the archive's own size, plus a compatibility verdict the
+/// preview can show *before* the user is asked to confirm a
+/// destructive restore (M9):
+/// * `schema_compatible` is false when the staged database reports
+///   a schema newer than this build (or no schema at all) — the
+///   preview must warn and refuse the restore instead of showing a
+///   normal-looking summary.
+/// * `staged_database_ok` is false when the staged database fails
+///   `integrity_check` / `foreign_key_check` or cannot be opened.
+///   The preview is advisory — restore still re-validates fully —
+///   but a failed staged check is shown, not hidden.
+/// * `compatibility_note` carries the human-readable reason when
+///   either of the above is false.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupInfo {
     pub format_version: u32,
@@ -125,31 +137,9 @@ pub struct BackupInfo {
     pub total_size_bytes: u64,
     pub record_counts: BTreeMap<String, i64>,
     pub file_size_bytes: u64,
-}
-
-impl From<(&BackupManifest, u64)> for BackupInfo {
-    fn from((manifest, file_size_bytes): (&BackupManifest, u64)) -> Self {
-        BackupInfo {
-            format_version: manifest.format_version,
-            app_version: manifest.app_version.clone(),
-            schema_version: manifest.schema_version,
-            created_at: manifest.created_at.clone(),
-            database_size_bytes: manifest.database.size_bytes,
-            attachment_count: manifest.attachments.len(),
-            attachment_bytes: manifest.attachments.iter().map(|a| a.size_bytes).sum(),
-            queue_included: manifest.queue.is_some(),
-            queue_size_bytes: manifest.queue.as_ref().map(|q| q.size_bytes).unwrap_or(0),
-            total_size_bytes: manifest.database.size_bytes
-                + manifest
-                    .attachments
-                    .iter()
-                    .map(|a| a.size_bytes)
-                    .sum::<u64>()
-                + manifest.queue.as_ref().map(|q| q.size_bytes).unwrap_or(0),
-            record_counts: manifest.record_counts.clone(),
-            file_size_bytes,
-        }
-    }
+    pub schema_compatible: bool,
+    pub compatibility_note: Option<String>,
+    pub staged_database_ok: bool,
 }
 
 /// SHA-256 of a file's bytes, hex-encoded, streamed in 8 KiB
@@ -287,8 +277,13 @@ pub fn write_archive(
     }
     let manifest_bytes = serde_json::to_vec(manifest)
         .map_err(|e| format!("could not serialise backup manifest: {e}"))?;
+    // Owner-only from the moment it exists (L2): the archive holds
+    // plaintext database contents, so it must never sit at the
+    // process default (0644) in a user-chosen directory, even
+    // briefly, before the rename into place.
     let mut out = std::io::BufWriter::new(
-        std::fs::File::create(dest).map_err(|e| format!("could not create backup file: {e}"))?,
+        crate::durability::create_private_file(dest)
+            .map_err(|e| format!("could not create backup file: {e}"))?,
     );
     let write_all = |out: &mut std::io::BufWriter<std::fs::File>, bytes: &[u8]| {
         out.write_all(bytes)
@@ -335,6 +330,14 @@ pub fn write_archive(
     }
     out.flush()
         .map_err(|e| format!("could not finish writing backup file: {e}"))?;
+    // Durability (M1): flush the completed contents to stable
+    // storage before the caller renames the file into place. A
+    // rename is atomic, not durable — without this, a power loss
+    // could leave a just-renamed backup missing or truncated.
+    // A failed flush fails the write: the backup must not be
+    // reported as safely stored when its durability is unproven.
+    crate::durability::sync_file(out.get_ref())
+        .map_err(|e| format!("could not flush backup file to disk: {e}"))?;
     Ok(())
 }
 
@@ -505,16 +508,87 @@ pub fn validate_archive_to_dir(
 
 /// Validate an archive without keeping the extraction: extracts
 /// into a temporary directory that is discarded on return, and
-/// returns the manifest plus the archive's own size. This is the
-/// read-only preview path — it never touches live user data.
-pub fn inspect_archive(archive_path: &Path) -> Result<BackupInfo, String> {
+/// returns the manifest plus the archive's own size, plus a
+/// compatibility verdict (M9). This is the read-only preview path —
+/// it never touches live user data.
+///
+/// The staged database is also opened for an integrity +
+/// foreign-key check and its schema version is compared with
+/// `current_schema_version`, so the preview can warn about a
+/// newer-schema backup (or a database that fails its checks)
+/// *before* the user is asked to confirm a destructive restore.
+/// A staged database that cannot be checked at all does not fail
+/// the preview — it is reported via `staged_database_ok: false`
+/// and `schema_compatible: false`, and restore re-validates fully
+/// before installing anything.
+pub fn inspect_archive(
+    archive_path: &Path,
+    current_schema_version: i64,
+) -> Result<BackupInfo, String> {
     let file_size = std::fs::metadata(archive_path)
         .map_err(|e| format!("could not stat backup file {}: {e}", archive_path.display()))?
         .len();
     let staging =
         tempfile::tempdir().map_err(|e| format!("could not create staging directory: {e}"))?;
     let manifest = validate_archive_to_dir(archive_path, staging.path())?;
-    Ok(BackupInfo::from((&manifest, file_size)))
+    let (staged_database_ok, staged_schema) =
+        match check_database_file(&staging.path().join(DATABASE_ENTRY_PATH)) {
+            Ok((schema, _)) => (true, Some(schema)),
+            Err(_) => (false, None),
+        };
+    let (schema_compatible, compatibility_note) = match staged_schema {
+        Some(schema) if schema > current_schema_version => (
+            false,
+            Some(format!(
+                "This backup was made by a newer TechJournal (schema version {schema}); this app supports up to schema version {current_schema_version}. Update the app to restore it."
+            )),
+        ),
+        Some(schema) if schema < 1 => (
+            false,
+            Some(
+                "This backup's database reports no schema version; it is not a TechJournal backup."
+                    .to_string(),
+            ),
+        ),
+        Some(_) if !staged_database_ok => (
+            false,
+            Some(
+                "This backup's database failed its integrity check; restoring it will be refused."
+                    .to_string(),
+            ),
+        ),
+        Some(_) => (true, None),
+        None => (
+            false,
+            Some(
+                "This backup's database could not be checked; restoring it will be refused unless it passes validation."
+                    .to_string(),
+            ),
+        ),
+    };
+    Ok(BackupInfo {
+        format_version: manifest.format_version,
+        app_version: manifest.app_version.clone(),
+        schema_version: manifest.schema_version,
+        created_at: manifest.created_at.clone(),
+        database_size_bytes: manifest.database.size_bytes,
+        attachment_count: manifest.attachments.len(),
+        attachment_bytes: manifest.attachments.iter().map(|a| a.size_bytes).sum(),
+        queue_included: manifest.queue.is_some(),
+        queue_size_bytes: manifest.queue.as_ref().map(|q| q.size_bytes).unwrap_or(0),
+        total_size_bytes: manifest.database.size_bytes
+            + manifest
+                .attachments
+                .iter()
+                .map(|a| a.size_bytes)
+                .sum::<u64>()
+            + manifest.queue.as_ref().map(|q| q.size_bytes).unwrap_or(0),
+        record_counts: manifest.record_counts.clone(),
+        file_size_bytes: file_size,
+        schema_compatible,
+        compatibility_note,
+        staged_database_ok,
+    })
 }
 
 /// Domain tables whose row counts go in the manifest. FTS5 shadow
@@ -542,6 +616,9 @@ pub const COUNTED_TABLES: &[&str] = &[
     "command_activity",
     "journal_entry_commands",
     "experiment_session_commands",
+    "session_active_periods",
+    "command_groups",
+    "command_group_commands",
     "schema_migrations",
 ];
 
@@ -599,6 +676,406 @@ pub fn check_database_file(path: &Path) -> Result<(i64, BTreeMap<String, i64>), 
             format!("staged database has no schema_migrations table ({e}); it is not a TechJournal database")
         })?;
     Ok((schema_version, table_counts(&conn)))
+}
+
+/// Expected tables and required columns for the current schema
+/// version, derived from migrations 0001–0010. FTS5 shadow tables
+/// are excluded (derived from the domain tables by triggers).
+/// `schema_migrations` itself is listed: a database that claims a
+/// schema version must have the table that records it.
+///
+/// This is a *subset* check: a staged database may carry extra
+/// columns (a future build's additions, say), but it must have at
+/// least these. The check runs on the staged database *after* any
+/// migration (M4): an older backup legitimately lacks the newest
+/// tables until the migration runner has created them, so checking
+/// before migration would reject every older backup.
+pub const EXPECTED_SCHEMA_V10: &[(&str, &[&str])] = &[
+    (
+        "devices",
+        &[
+            "id",
+            "nickname",
+            "platform",
+            "os_version",
+            "hardware_info",
+            "device_identifier",
+            "raw_identifier",
+            "first_observed_at",
+            "last_observed_at",
+            "status",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "journal_entries",
+        &[
+            "id",
+            "device_id",
+            "title",
+            "entry_type",
+            "description",
+            "reason",
+            "procedure",
+            "outcome",
+            "commands",
+            "file_paths",
+            "recovery_instructions",
+            "session_id",
+            "source",
+            "status",
+            "occurred_at",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "experiment_sessions",
+        &[
+            "id",
+            "device_id",
+            "title",
+            "objective",
+            "description",
+            "status",
+            "started_at",
+            "completed_at",
+            "outcome",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "change_records",
+        &[
+            "id",
+            "device_id",
+            "session_id",
+            "journal_entry_id",
+            "target",
+            "action",
+            "outcome",
+            "disposition",
+            "command",
+            "before_state",
+            "after_state",
+            "undo_instructions",
+            "occurred_at",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "configurations",
+        &[
+            "id",
+            "device_id",
+            "source_change_id",
+            "name",
+            "category",
+            "value",
+            "status",
+            "verification_status",
+            "verified_at",
+            "effective_from",
+            "effective_until",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "software",
+        &[
+            "id",
+            "name",
+            "description",
+            "purpose",
+            "official_website",
+            "why_useful",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "software_installations",
+        &[
+            "id",
+            "software_id",
+            "device_id",
+            "version",
+            "status",
+            "installed_at",
+            "removed_at",
+            "last_verified_at",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "knowledge_items",
+        &[
+            "id",
+            "kind",
+            "title",
+            "content",
+            "platform",
+            "source_url",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "attachments",
+        &[
+            "id",
+            "original_filename",
+            "relative_path",
+            "mime_type",
+            "size_bytes",
+            "sha256",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "journal_entry_attachments",
+        &["journal_entry_id", "attachment_id"],
+    ),
+    (
+        "change_record_attachments",
+        &["change_record_id", "attachment_id"],
+    ),
+    (
+        "knowledge_item_attachments",
+        &["knowledge_item_id", "attachment_id"],
+    ),
+    ("tags", &["id", "name", "created_at", "updated_at"]),
+    ("journal_entry_tags", &["journal_entry_id", "tag_id"]),
+    ("knowledge_item_tags", &["knowledge_item_id", "tag_id"]),
+    (
+        "entry_relationships",
+        &[
+            "id",
+            "from_entry_id",
+            "to_entry_id",
+            "relationship_type",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    ("app_settings", &["key", "value", "updated_at"]),
+    (
+        "command_activity",
+        &[
+            "id",
+            "device_id",
+            "device_identifier",
+            "command_text",
+            "occurred_at",
+            "duration_ms",
+            "working_directory",
+            "shell",
+            "shell_version",
+            "exit_code",
+            "status",
+            "terminal_session_id",
+            "source",
+            "important",
+            "seq",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "journal_entry_commands",
+        &["journal_entry_id", "command_id", "created_at"],
+    ),
+    (
+        "experiment_session_commands",
+        &["session_id", "command_id", "created_at"],
+    ),
+    (
+        "session_active_periods",
+        &["id", "session_id", "started_at", "ended_at"],
+    ),
+    (
+        "command_groups",
+        &[
+            "id",
+            "session_id",
+            "title",
+            "description",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "command_group_commands",
+        &["group_id", "command_id", "created_at"],
+    ),
+    ("schema_migrations", &["version", "applied_at"]),
+];
+
+/// Verify a database file contains the expected tables and
+/// required columns for the current schema version (M4). The
+/// `schema_migrations` version alone is not trusted: a database
+/// claiming the current version but missing tables or columns is
+/// rejected here, before anything is installed from it. Call this
+/// after any migration of the staged copy, never before it.
+pub fn validate_schema_shape(path: &Path) -> Result<(), String> {
+    let conn = rusqlite::Connection::open(path)
+        .map_err(|e| format!("could not open staged database {}: {e}", path.display()))?;
+    validate_schema_shape_conn(&conn)
+}
+
+/// The connection form of [`validate_schema_shape`], for callers
+/// that already hold an open connection.
+pub fn validate_schema_shape_conn(conn: &rusqlite::Connection) -> Result<(), String> {
+    let mut missing_tables: Vec<&str> = Vec::new();
+    let mut missing_columns: Vec<String> = Vec::new();
+    for (table, columns) in EXPECTED_SCHEMA_V10 {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .map_err(|e| format!("could not inspect staged database schema: {e}"))?;
+        let present: std::collections::HashSet<String> = stmt
+            .query_map([*table], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("could not inspect staged table {table}: {e}"))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| format!("could not inspect staged table {table}: {e}"))?;
+        if present.is_empty() {
+            missing_tables.push(table);
+            continue;
+        }
+        for column in *columns {
+            if !present.contains(*column) {
+                missing_columns.push(format!("{table}.{column}"));
+            }
+        }
+    }
+    if !missing_tables.is_empty() || !missing_columns.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if !missing_tables.is_empty() {
+            parts.push(format!("missing tables: {}", missing_tables.join(", ")));
+        }
+        if !missing_columns.is_empty() {
+            parts.push(format!("missing columns: {}", missing_columns.join(", ")));
+        }
+        return Err(format!(
+            "staged database fails schema-shape validation (it claims the current schema version but is incomplete): {}",
+            parts.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+/// Cross-check the archive's attachment entries against the
+/// staged database's `attachments` rows (M5). Every row's
+/// `relative_path` must have a corresponding archive entry, and
+/// every archive entry must correspond to a row — an archive that
+/// omits a file its database references (or smuggles in an
+/// unreferenced file) is rejected, even when its manifest counts
+/// and checksums are self-consistent. Paths are compared as sets
+/// after the same normalisation `validate_archive_path` enforces,
+/// so a hostile stored path is rejected rather than compared
+/// loosely. Duplicate rows pointing at one file are tolerated
+/// (the set comparison deduplicates both sides); case-insensitive
+/// collisions are *not* handled here — see L11, deferred.
+pub fn validate_attachment_cross_check(
+    staged_dir: &Path,
+    manifest: &BackupManifest,
+) -> Result<(), String> {
+    let db_path = staged_dir.join(DATABASE_ENTRY_PATH);
+    let conn = rusqlite::Connection::open(&db_path)
+        .map_err(|e| format!("could not open staged database {}: {e}", db_path.display()))?;
+    let mut stmt = conn
+        .prepare("SELECT relative_path FROM attachments")
+        .map_err(|e| format!("could not read staged attachment rows: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("could not read staged attachment rows: {e}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| format!("could not read staged attachment rows: {e}"))?;
+    let mut db_paths: BTreeSet<String> = BTreeSet::new();
+    for rel in rows {
+        let entry_path = format!("{ATTACHMENTS_ENTRY_PREFIX}{rel}");
+        validate_archive_path(&entry_path).map_err(|e| {
+            format!("staged database references an unsafe attachment path {rel}: {e}")
+        })?;
+        db_paths.insert(entry_path);
+    }
+    let manifest_paths: BTreeSet<String> = manifest
+        .attachments
+        .iter()
+        .map(|a| a.path.clone())
+        .collect();
+    let missing: Vec<&String> = db_paths.difference(&manifest_paths).collect();
+    let extra: Vec<&String> = manifest_paths.difference(&db_paths).collect();
+    if !missing.is_empty() || !extra.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if !missing.is_empty() {
+            parts.push(format!(
+                "database references attachments missing from the backup: {}",
+                missing
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !extra.is_empty() {
+            parts.push(format!(
+                "backup contains attachments no database row references: {}",
+                extra
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        return Err(parts.join("; "));
+    }
+    Ok(())
+}
+
+/// Compare expected (manifest) row counts against actual counts
+/// (L9). A counted table that is *missing* from the actual counts
+/// is a failure, not a skip — a dropped table must never pass
+/// silently. `skip_tables` are exempt from the comparison
+/// entirely (today only `schema_migrations`, which legitimately
+/// grows by one row per applied migration); `missing_allowed` are
+/// tables that may legitimately be absent from the actual counts
+/// (the migration-0010 tables on a staged database that has not
+/// been migrated yet — the migration itself creates them).
+pub fn compare_record_counts(
+    expected: &BTreeMap<String, i64>,
+    actual: &BTreeMap<String, i64>,
+    skip_tables: &[&str],
+    missing_allowed: &[&str],
+) -> Result<(), String> {
+    for (table, count) in expected {
+        if skip_tables.contains(&table.as_str()) {
+            continue;
+        }
+        match actual.get(table) {
+            None => {
+                if missing_allowed.contains(&table.as_str()) {
+                    continue;
+                }
+                return Err(format!(
+                    "row count mismatch: counted table {table} is missing from the database (backup says {count} rows)"
+                ));
+            }
+            Some(actual_count) => {
+                if actual_count != count {
+                    return Err(format!(
+                        "row count mismatch: {table} has {actual_count} rows, backup says {count}"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checkpoint a staged database's WAL into the main file and

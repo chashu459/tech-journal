@@ -442,6 +442,15 @@ export interface BackupInfo {
   total_size_bytes: number;
   record_counts: Record<string, number>;
   file_size_bytes: number;
+  /** False when the staged database reports a schema newer than
+   * this build (or no schema at all): the preview must warn and
+   * refuse the restore instead of showing a normal summary (M9). */
+  schema_compatible: boolean;
+  /** Human-readable reason when `schema_compatible` is false. */
+  compatibility_note: string | null;
+  /** False when the staged database fails its integrity /
+   * foreign-key check or cannot be opened. */
+  staged_database_ok: boolean;
 }
 
 /** Result of a successful `create_backup`. */
@@ -465,5 +474,17 @@ export interface RestoreReport {
   attachment_count: number;
   record_counts: Record<string, number>;
   pre_restore_backup_path: string;
+  /** Set only when the restore proceeded with a raw recovery copy
+   * instead of a validated safety backup (M7): the directory
+   * holding the raw, unvalidated copy of the previous files. */
+  raw_recovery_path: string | null;
   warnings: string[];
+}
+
+/** State of the live database connection (H1). `usable` is false
+ * only after a restore failed, its rollback failed, and reopening
+ * the on-disk database also failed. */
+export interface DatabaseStatus {
+  usable: boolean;
+  detail: string | null;
 }

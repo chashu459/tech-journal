@@ -751,9 +751,45 @@ pub fn inspect_backup(path: String) -> Result<crate::backup::BackupInfo, String>
 /// — the data itself was already restored and verified.
 #[tauri::command]
 pub fn restore_backup(db: State<'_, Db>, path: String) -> Result<RestoreReport, String> {
-    let mut report = db
+    let report = db
         .restore_backup(PathBuf::from(path).as_path())
         .map_err(|e| e.to_string())?;
+    Ok(finish_restore(&db, report))
+}
+
+/// Restore a backup with the raw-recovery option (M7): when the
+/// current database cannot be backed up normally (typically
+/// because it is damaged), the current files are first preserved
+/// as a raw, unvalidated recovery copy instead of a validated
+/// safety backup. This command is only invoked from the Settings
+/// UI after the user has explicitly confirmed that — the default
+/// `restore_backup` refuses to proceed without a validated safety
+/// backup. See `Db::restore_backup_with_options`.
+#[tauri::command]
+pub fn restore_backup_with_raw_recovery(
+    db: State<'_, Db>,
+    path: String,
+) -> Result<RestoreReport, String> {
+    let report = db
+        .restore_backup_with_options(PathBuf::from(path).as_path(), true)
+        .map_err(|e| e.to_string())?;
+    Ok(finish_restore(&db, report))
+}
+
+/// Whether the live database is usable (H1). Only false after a
+/// restore failed, its rollback failed, and reopening the on-disk
+/// database also failed; `detail` then names the safety backup and
+/// what to do next. The frontend checks this on launch and after a
+/// failed restore, and shows the unrecovered state instead of
+/// letting stale data stand as though it were current.
+#[tauri::command]
+pub fn database_status(db: State<'_, Db>) -> DatabaseStatus {
+    db.database_status()
+}
+
+/// Shared tail of both restore commands: rewrite the shell hook
+/// state files from the restored collection settings.
+fn finish_restore(db: &State<'_, Db>, mut report: RestoreReport) -> RestoreReport {
     match db.get_collection_settings() {
         Ok(settings) => {
             if let Err(e) = sync_collection_state_files(&settings) {
@@ -768,7 +804,7 @@ pub fn restore_backup(db: State<'_, Db>, path: String) -> Result<RestoreReport, 
             ));
         }
     }
-    Ok(report)
+    report
 }
 
 /// Status of every shell integration, for the Settings view.

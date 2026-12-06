@@ -697,13 +697,29 @@ calls, and the lock guarantees none starts during a backup.
 ### What's in the backup — and what isn't
 
 The archive holds the database snapshot, every attachment file
-referenced by an `attachments` row, and the undrained queue file
-(`activity-queue/commands.jsonl`) when it exists. The queue is
-included because commands waiting there are real user data that
-is not yet in the database; after a restore the app drains them
-normally (ingestion is idempotent, so a re-drain is harmless).
-Settings live in `app_settings`, so they travel inside the
-database snapshot — no separate settings file is needed.
+referenced by an `attachments` row, and the undrained queue:
+the live queue file (`activity-queue/commands.jsonl`) plus any
+leftover `commands.drain-*.jsonl` files from an interrupted drain.
+The queue is included because commands waiting there are real
+user data that is not yet in the database; after a restore the
+app drains them normally (ingestion is idempotent, so a re-drain
+is harmless). Queue files are copied under the drain lock: the
+live queue is rotated aside (the hooks recreate it) and the
+rotated copy plus the leftovers are concatenated into the single
+queue entry with a newline forced between sources, so a torn
+partial tail in one file becomes its own invalid line instead of
+gluing onto the next file's first line. After a restore, stale
+drain files from the previous installation are removed, so
+pre-restore commands cannot reappear. Settings live in
+`app_settings`, so they travel inside the database snapshot — no
+separate settings file is needed.
+
+The schema version, row counts, and attachment rows in the
+manifest are read from the snapshot file itself, not the live
+connection: a writer on another connection could commit between
+`VACUUM INTO` and a live read, making the manifest disagree with
+the snapshot. (Found by the concurrency test added in the
+post-audit remediation; the live read was the original code.)
 
 Excluded, deliberately: `config/shell/` (installed hook scripts
 are bundled and reinstallable; state files are regenerated from
@@ -722,11 +738,43 @@ then independently re-validated before the rename into place:
 the archive is re-read and every entry's size and SHA-256 are
 checked against the manifest, and the staged database is opened
 for `integrity_check` plus a row-count comparison against the
-manifest. Only then is the file renamed to the destination.
+manifest. Row counts cover all 24 domain tables, including the
+migration-0010 tables (`session_active_periods`,
+`command_groups`, `command_group_commands`); a counted table
+missing from the actual counts is a verification failure, not a
+skip. Only then is the file renamed to the destination.
 A missing attachment file, a file that changes mid-backup, or a
 failed verification aborts with no destination file left behind.
 An existing destination is never silently overwritten — the
 backend refuses it, and the UI asks the user to pick a new name.
+
+### Durability: flush before rename, restrict temp files
+
+Renames are atomic, not durable: on a crash or power loss an
+unflushed rename can vanish. Backup/restore therefore flushes
+at every handoff (`src-tauri/src/durability.rs`):
+
+- the finished archive is flushed before its final rename;
+- the safety backup is flushed before destructive installation
+  begins;
+- the staged database is flushed before installation, and the
+  installed database plus the fresh attachment tree and the
+  containing directories are flushed after replacement;
+- temp files are created owner-only (0600 on Unix) from the
+  moment they exist, not only after rename, and stale temp files
+  (`.techjournal-backup-tmp-*` older than one hour, in the
+  backups directory and in backup destinations) are cleaned up
+  on backup and at startup — the one-hour age floor means an
+  active backup's files can never be deleted by cleanup.
+
+Platform limits: on Unix, `fsync` covers files and directories;
+on Windows, `FlushFileBuffers` covers files, but directory
+flushes are a documented no-op (NTFS journals metadata, but
+this code does not guarantee it). A failed flush fails the
+operation it guards — it is propagated, never swallowed. The
+swap is still not crash-atomic across the database file and the
+attachment tree (see "Known limitations"): durability narrows
+the window, it does not close it.
 
 ### Restore: validate first, safety copy, swap, verify, roll back
 
@@ -737,17 +785,33 @@ Restore is replacement, never merge, and the order is fixed:
    entry order, paths, sizes, SHA-256, no trailing bytes), the
    staged database is opened for `integrity_check` +
    `foreign_key_check`, and its schema version is compared with
-   the manifest. A schema newer than this build is rejected; an
-   older one is migrated on the staged copy with the normal
-   migration runner, then checkpointed so the single `.db` file is
-   self-contained. Entry paths are validated on read (no absolute
-   paths, no `..`, only the three expected locations), so a
-   crafted archive cannot write outside staging.
+   the manifest. The staged database's schema *shape* is also
+   validated against the expected tables and required columns
+   for its declared version — a database claiming the current
+   schema but missing a table or column is rejected, and
+   `schema_migrations` alone is never trusted. Shape validation
+   runs after migration for older backups, so a legitimate older
+   database is never rejected before it has had the chance to
+   migrate. Attachment entries are cross-checked against the
+   staged database's `attachments` rows in both directions: a
+   referenced file missing from the archive, or an archive entry
+   with no database row, rejects the restore. A schema newer
+   than this build is rejected; an older one is migrated on the
+   staged copy with the normal migration runner, then
+   checkpointed so the single `.db` file is self-contained.
+   Entry paths are validated on read (no absolute paths, no
+   `..`, only the three expected locations), so a crafted archive
+   cannot write outside staging. The preview reports the
+   compatibility verdict (`schema_compatible`,
+   `compatibility_note`, `staged_database_ok`) and the UI
+   disables the Restore button when the backup is unsupported.
 2. **Safety copy.** A full backup of the current state is written
    to `backups/pre-restore-<timestamp>-<id>.tjbackup` and kept
    after a successful restore, so a restore can be undone by
-   restoring that file. If the safety copy cannot be written, the
-   restore aborts before touching anything.
+   restoring that file. If the safety copy cannot be written,
+   the restore aborts before touching anything — unless the user
+   explicitly confirms the raw-recovery path (see "Corrupt live
+   database" below).
 3. **Swap.** The live connection is closed first (replaced with a
    dummy in-memory connection while files move) — required on
    Windows, where an open file cannot be replaced, and correct
@@ -759,10 +823,52 @@ Restore is replacement, never merge, and the order is fixed:
    new file, migrations run (no-op when current), and integrity +
    row counts are verified against the manifest.
 4. **Rollback.** Any failure in the swap reinstalls the safety
-   backup the same way and reopens the original connection. If
-   rollback itself fails, the error names the safety backup path —
-   the on-disk files are the pre-restore state, so a restart plus
-   a manual restore recovers.
+   backup the same way and reopens the original connection, and
+   the rollback is verified the same way as a successful install
+   (integrity + foreign keys + row counts against the safety
+   manifest). Rollback is exercised end to end in tests by an
+   internal fault-injection hook (`Db::set_install_fault`, not a
+   Tauri command and with no UI): failures are forced after
+   attachment replacement, after queue installation, and after
+   database installation, and the original data and attachments
+   are asserted to be live afterwards. If rollback itself fails,
+   the app best-effort reopens the on-disk database — refusing
+   to create a fresh empty one — and verifies it before treating
+   recovery as successful; the error names the safety backup
+   path and states which data the live database actually holds
+   (pre-restore, restored, or possibly mixed). The on-disk files
+   after a failed rollback may be partial or mixed — the earlier
+   claim that they are the pre-restore state was wrong; only the
+   safety-backup *file* is guaranteed to be the pre-restore
+   state. If reopening or verification also fails, the app enters
+   an explicit unrecovered state: ordinary database operations
+   are blocked and the UI shows a persistent banner telling the
+   user to restart and restore the safety backup manually, and
+   not to enter new data. Reads through direct connection locks
+   are not gated (they can return empty results from the dummy
+   in-memory connection until restart); the banner makes the
+   state explicit, and no write can land in the dummy.
+
+### Corrupt live database: raw recovery copy, explicit confirmation only
+
+The safety-copy step refuses to proceed when the live database
+cannot be backed up validly — which also blocked restoring a
+good backup over a corrupt current database. The recovery policy
+(added in the post-audit remediation) is: when the safety backup
+cannot be written, the restore stops and the error names the
+failure; the UI then offers an explicit-confirmation path
+(`restore_backup_with_raw_recovery`) that first preserves the
+current files as a raw recovery copy — live database file plus
+`-wal`/`-shm`, the attachment tree (symlinks skipped and
+recorded, never followed), the queue file and leftover drain
+files — in a timestamped directory under `backups/` with a
+`RECOVERY-README.txt` explaining it is NOT a `.tjbackup`, cannot
+be restored via Restore Backup, and giving manual recovery steps.
+The raw copy is kept indefinitely and never auto-deleted. Only
+after the raw copy succeeds does the restore proceed; if the raw
+copy also fails, the restore aborts and nothing is touched. The
+restore report carries the raw copy path
+(`raw_recovery_path`) so the UI can tell the user where it is.
 
 After success the command layer rewrites the hook state files
 from the restored settings, and the frontend reloads all lists —
@@ -799,12 +905,19 @@ a flag on the archive writer.
   attachment tree: a crash between the attachment rename and the
   database install can leave an inconsistent tree. The safety
   backup is the recovery path; the window is small but real.
-- An install failure (as opposed to a validation failure) is
-  covered by the rollback code path, but it could not be forced
-  in tests on this VM — as root, filesystem permission tricks do
-  not fail — so the rollback-after-install path is code-reviewed
-  and exercised only through the safety-backup round trip, not
-  by an injected install failure.
+  Durability flushes narrow it; they do not close it.
+- An install failure is covered by the rollback code path and is
+  now exercised end to end in tests via the internal
+  fault-injection hook (failures after attachment replacement,
+  after queue installation, and after database installation;
+  rollback verified the same way as a successful install). The
+  rollback-failure path is also tested: the app reopens the
+  on-disk database, verifies it, and otherwise enters an explicit
+  unrecovered state that blocks writes. Reads through direct
+  connection locks are not gated in that state and can return
+  empty results from the dummy until restart.
+- On Windows, directory flushes are a no-op in this code (see
+  "Durability" above); only file flushes are guaranteed there.
 - Restore has not been verified live on macOS or Windows; only
   the Linux test suite exercises the replacement steps. Verify
   on a Mac before relying on restore there.

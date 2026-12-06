@@ -19,6 +19,10 @@ interface EntryDetailProps {
   onOpenSession: (sessionId: string) => void;
   /** Called after archive/delete so the parent can refresh + navigate. */
   onChanged: () => void;
+  /** Bumped by the parent's refresh (e.g. after a restore) so an
+   * open detail reloads instead of showing pre-restore records
+   * with actions against the restored database (M11). */
+  refreshToken?: number;
 }
 
 /**
@@ -35,6 +39,7 @@ export default function EntryDetail({
   onOpenEntry,
   onOpenSession,
   onChanged,
+  refreshToken,
 }: EntryDetailProps) {
   const [detail, setDetail] = useState<JournalEntryDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -67,7 +72,7 @@ export default function EntryDetail({
     } finally {
       if (loadRequestRef.current === requestId) setLoading(false);
     }
-  }, [entryId]);
+  }, [entryId, refreshToken]);
 
   useEffect(() => {
     load();

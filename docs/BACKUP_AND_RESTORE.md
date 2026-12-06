@@ -16,8 +16,11 @@ want one, and you restore one when you need to.
   sessions, and all application settings (collection on/off, pause,
   exclusions, important patterns).
 - Every attachment file.
-- Any commands still waiting in the queue file (not yet drained into
-  the database). After a restore, the app drains them normally.
+- Any commands still waiting in the queue (not yet drained into
+  the database) — the live queue file and any leftover drain
+  files from an interrupted drain. After a restore, the app
+  drains them normally, and stale drain files from the previous
+  installation are removed so old commands cannot reappear.
 
 ## What's not in a backup
 
@@ -61,9 +64,24 @@ Before the swap, the app writes a safety backup of your current
 data into the app's `backups/` folder (the report tells you its
 path) and keeps it after a successful restore, so a restore can be
 undone by restoring that file. If the install fails part-way, the
-app puts the safety backup back automatically and tells you what
-happened; if even that fails, the safety backup file is still there
-for a manual restore.
+app puts the safety backup back automatically, verifies it the
+same way as a successful install, and tells you what happened.
+If even the rollback fails, the app tries to reopen the database
+that's actually on disk and verify it; if that also fails, it
+says so plainly and blocks further database operations until you
+restart and restore the safety backup by hand — it will not
+silently carry on with an empty database. The safety backup file
+itself is still there for a manual restore either way.
+
+If your current database is damaged, the safety backup itself
+cannot be written — and the restore stops there rather than
+destroying your only copy. The app then offers an explicit
+"Restore anyway — keep a raw copy first" choice: it first copies
+your current database file, its sidecar files, your attachments,
+and your queue into a separate folder under `backups/` (a raw
+copy, not a valid backup file — it can't be restored directly),
+and only then replaces your data. That raw copy is kept
+indefinitely; the report tells you where it is.
 
 After a successful restore the app reloads all its lists — no
 restart is needed — and the shell hooks pick up the restored
@@ -72,9 +90,19 @@ collection settings.
 A backup from an older TechJournal is migrated with the normal
 migration system when it restores. A backup from a *newer*
 TechJournal (a schema version this build doesn't know) is refused:
-update the app first. A backup that is truncated, has a bad
-checksum, or fails its database integrity check is refused, and
-your current data is left exactly as it was.
+the preview says so and the Restore button is disabled — update
+the app first. A backup that is truncated, has a bad checksum,
+fails its database integrity check, is missing a table or column
+its schema version requires, or whose attachment files don't
+match its database records is refused, and your current data is
+left exactly as it was.
+
+While a backup or restore is running, the rest of Settings is
+disabled and the app shows a blocking "please wait" overlay, so
+nothing else can change what the backup contains mid-flight.
+If you pick a different backup file after a failed inspection,
+the old preview is cleared — you never see a Restore button for
+one backup next to an error about another.
 
 ## Privacy
 
@@ -122,7 +150,10 @@ write outside the staging directory.
   and the attachment tree: a crash in the middle of the swap
   (between the attachment rename and the database install) can
   leave an inconsistent tree. The pre-restore safety backup in
-  `backups/` is the recovery path for that window.
+  `backups/` is the recovery path for that window. Finished files
+  are flushed to disk before each rename, which narrows the
+  window — on Windows, directory flushes are not guaranteed by
+  this code, only file flushes.
 - Restore has not been verified live on macOS or Windows (the
   file-replacement steps are written for those platforms — the
   live connection is closed before any file is replaced, which is

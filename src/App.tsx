@@ -91,6 +91,27 @@ export default function App() {
    * Activity view so drain problems are surfaced, not swallowed. */
   const [lastDrainReport, setLastDrainReport] = useState<QueueDrainReport | null>(null);
   const [drainError, setDrainError] = useState<string | null>(null);
+  /** A backup or restore is running in Settings (M11). While set,
+   * navigation is blocked app-wide by an overlay, so the user
+   * cannot wander mid-restore and lose the result — and the
+   * result notice below survives Settings unmounting. */
+  const [backupBusy, setBackupBusy] = useState(false);
+  /** Bumped only when a restore finishes (success or failure):
+   * the live database may have changed underneath an open detail
+   * view, so details reload from it (M11). Kept separate from
+   * `refreshToken` on purpose — ordinary list refreshes must not
+   * reload open details, or a failed in-detail refresh would be
+   * immediately overwritten by a second load (M9). */
+  const [restoreToken, setRestoreToken] = useState(0);
+  /** Restore result, kept at App level so it survives navigating
+   * away from Settings mid-operation (M11). Dismissible. */
+  const [restoreNotice, setRestoreNotice] = useState<{
+    message: string;
+    kind: "success" | "error";
+  } | null>(null);
+  /** Unrecovered-database state (H1): shown persistently until
+   * dismissed, with the safety-backup path and what to do. */
+  const [dbNotice, setDbNotice] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
   const toastTimer = useRef<number | null>(null);
   // Monotonic guard (H1) for the editor-detail fetch in editEntry:
@@ -164,9 +185,47 @@ export default function App() {
     await Promise.all([refreshJournalData(), refreshCollectionData()]);
   }, [refreshJournalData, refreshCollectionData]);
 
+  /** Check whether the live database is usable (H1). Called on
+   * launch and after a failed restore: an unrecovered database
+   * shows a persistent banner instead of letting stale data
+   * stand as though it were current. */
+  const checkDatabaseStatus = useCallback(async () => {
+    try {
+      const status = await api.databaseStatus();
+      if (!status.usable) {
+        setDbNotice(
+          status.detail ??
+            "The database is in an unrecovered state. Restart the app and restore a backup.",
+        );
+      }
+    } catch {
+      // The status command failing is not itself a database
+      // failure; leave any existing notice alone.
+    }
+  }, []);
+
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    void checkDatabaseStatus();
+  }, [checkDatabaseStatus]);
+
+  /** A restore finished in Settings: keep the result at App level
+   * (M11) and, on failure, re-check whether the database is still
+   * usable — a failed restore plus a failed rollback can leave it
+   * unrecovered (H1). */
+  const handleRestoreFinished = useCallback(
+    (message: string, kind: "success" | "error") => {
+      setRestoreNotice({ message, kind });
+      // The live database may have changed: reload any open detail
+      // view from it (M11), and on failure re-check usability (H1).
+      setRestoreToken((t) => t + 1);
+      if (kind === "error") void checkDatabaseStatus();
+    },
+    [checkDatabaseStatus],
+  );
 
   // Drain the command queue on launch and every 30s while the app
   // is open, so commands captured while the app was closed (or since
@@ -428,6 +487,33 @@ export default function App() {
 
   return (
     <div className="app">
+      {backupBusy && (
+        <div
+          className="backup-busy-overlay"
+          role="alert"
+          aria-live="assertive"
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0, 0, 0, 0.55)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 100,
+          }}
+        >
+          <div
+            className="card"
+            style={{ padding: "24px", maxWidth: "420px", textAlign: "center" }}
+          >
+            <strong>Backup or restore in progress — please wait.</strong>
+            <p style={{ marginTop: "8px" }}>
+              Do not close the app until it finishes. Your data is being replaced or
+              verified.
+            </p>
+          </div>
+        </div>
+      )}
       <Sidebar
         section={section}
         onNavigate={navigate}
@@ -444,6 +530,28 @@ export default function App() {
         collectionActive={!!collectionSettings?.enabled && !collectionSettings.paused}
       />
       <main className="main">
+        {dbNotice && (
+          <div className="error-box">
+            <p>
+              <strong>Database unrecovered.</strong> {dbNotice}
+            </p>
+            <button type="button" className="btn" onClick={() => setDbNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+        {restoreNotice && (
+          <div className={restoreNotice.kind === "error" ? "error-box" : "status-line"}>
+            <p>{restoreNotice.message}</p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setRestoreNotice(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {loadError && (
           <div className="error-box">
             <p>{loadError}</p>
@@ -481,6 +589,7 @@ export default function App() {
           <EntryDetail
             entryId={view.id}
             devicesById={devicesById}
+            refreshToken={restoreToken}
             onBack={onDetailBack}
             onEdit={(id) =>
               editEntry(id, detailReturn.kind === "session" ? detailReturn.id : null)
@@ -566,6 +675,7 @@ export default function App() {
             sessionId={sessionView.id}
             devicesById={devicesById}
             sessions={sessions}
+            refreshToken={restoreToken}
             onBack={() => setSessionView({ kind: "list" })}
             onEdit={(s) => {
               setEditingSession(s);
@@ -626,6 +736,8 @@ export default function App() {
             queuedCount={queuedCount}
             loadError={collectionError}
             onSettingsChanged={refreshAll}
+            onBackupBusyChange={setBackupBusy}
+            onRestoreFinished={handleRestoreFinished}
           />
         )}
         {section !== "journal" &&

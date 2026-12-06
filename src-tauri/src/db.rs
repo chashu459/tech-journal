@@ -1005,6 +1005,30 @@ fn ingest_queued_command_conn(
 }
 
 // ------------------------------------------------------------------ Db struct
+/// Test-only fault-injection points for restore installation
+/// (M2). There is no production UI or Tauri command that sets
+/// these — the only caller is `Db::set_install_fault`, used by the
+/// backup/restore integration tests to force an install failure
+/// after installation has partially progressed. The fault fires on
+/// every `install_staged_backup` call (including the rollback
+/// reinstall) until cleared, so a test can exercise both the
+/// rollback path and the rollback-failure path. Deliberately
+/// *not* `#[cfg(test)]`: integration tests build the library
+/// without `cfg(test)`, so a test-gated hook would be invisible to
+/// them; the hook is inert unless a test arms it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallFault {
+    /// Fail after the attachment tree has been swapped, before the
+    /// queue is installed.
+    AfterAttachments,
+    /// Fail after the queue has been installed, before the database
+    /// is installed.
+    AfterQueue,
+    /// Fail after the database file has been installed, before the
+    /// install reports success.
+    AfterDatabase,
+}
+
 pub struct Db {
     conn: Mutex<Connection>,
     /// Filesystem path of the live database file. Needed by backup
@@ -1020,6 +1044,21 @@ pub struct Db {
     /// only duplicate work, never lose lines. Lock order is always
     /// `drain_lock` first, then `conn` — never the reverse.
     drain_lock: Mutex<()>,
+    /// Armed install fault for tests (see [`InstallFault`]):
+    /// the fault plus whether it is sticky. A one-shot fault
+    /// fires on the next install only — the restore clears it
+    /// before the rollback reinstall, so the rollback can succeed
+    /// — while a sticky fault fires on every install, including
+    /// the rollback, so the rollback-failure path can be exercised.
+    install_fault: Mutex<Option<(InstallFault, bool)>>,
+    /// Set when a restore failed AND its rollback AND the
+    /// best-effort recovery of the live database all failed (H1).
+    /// The app is then in an explicitly unrecovered state: the
+    /// connection slot holds a dummy in-memory database, and
+    /// ordinary database operations must not proceed silently
+    /// against it. The stored string is the human-readable
+    /// description surfaced by [`Db::database_status`].
+    unrecovered: Mutex<Option<String>>,
 }
 
 impl Db {
@@ -1042,9 +1081,81 @@ impl Db {
             conn: Mutex::new(conn),
             db_path: path.to_path_buf(),
             drain_lock: Mutex::new(()),
+            install_fault: Mutex::new(None),
+            unrecovered: Mutex::new(None),
         };
         db.run_migrations()?;
         Ok(db)
+    }
+
+    /// Arm (or clear) the test-only install fault (M2), firing
+    /// once: the restore clears a one-shot fault before its
+    /// rollback reinstall, so the rollback can succeed. No Tauri
+    /// command or UI exposes this; it exists so the integration
+    /// tests can force restore-install failures.
+    pub fn set_install_fault(&self, fault: Option<InstallFault>) {
+        *self
+            .install_fault
+            .lock()
+            .expect("install_fault mutex poisoned") = fault.map(|f| (f, false));
+    }
+
+    /// Arm (or clear) the test-only install fault (M2) as sticky:
+    /// it fires on every install, including the rollback
+    /// reinstall, so a test can force the rollback itself to fail
+    /// (the H1 path). No Tauri command or UI exposes this.
+    pub fn set_install_fault_sticky(&self, fault: Option<InstallFault>) {
+        *self
+            .install_fault
+            .lock()
+            .expect("install_fault mutex poisoned") = fault.map(|f| (f, true));
+    }
+
+    /// The state of the live database connection (H1). `usable` is
+    /// false only after a restore failed, its rollback failed, and
+    /// reopening the on-disk database also failed — in that state
+    /// `detail` names the safety backup and what to do, and
+    /// ordinary database operations are refused (see
+    /// [`Db::ensure_usable`]).
+    pub fn database_status(&self) -> DatabaseStatus {
+        match self
+            .unrecovered
+            .lock()
+            .expect("unrecovered mutex poisoned")
+            .as_ref()
+        {
+            Some(detail) => DatabaseStatus {
+                usable: false,
+                detail: Some(detail.clone()),
+            },
+            None => DatabaseStatus {
+                usable: true,
+                detail: None,
+            },
+        }
+    }
+
+    /// Refuse database work while the app is in the unrecovered
+    /// state (H1). Writes go through [`Db::in_transaction`] and
+    /// the named entry points below, so they are all gated here.
+    /// Reads through direct `conn` locks are not gated — they can
+    /// still return empty results from the dummy in-memory database
+    /// until the app is restarted — but the frontend surfaces the
+    /// unrecovered banner (see `database_status`), so the state is
+    /// explicit rather than silent, and no write can land in the
+    /// dummy and vanish on restart.
+    fn ensure_usable(&self) -> Result<()> {
+        if let Some(detail) = self
+            .unrecovered
+            .lock()
+            .expect("unrecovered mutex poisoned")
+            .as_ref()
+        {
+            return Err(DbError::InvalidInput(format!(
+                "the database is in an unrecovered state and ordinary operations are refused: {detail}"
+            )));
+        }
+        Ok(())
     }
 
     /// Hand-rolled migration runner. A `schema_migrations` table records
@@ -1134,6 +1245,9 @@ impl Db {
     where
         F: FnOnce(&rusqlite::Transaction) -> Result<T>,
     {
+        // All mutations funnel through here: refuse them while the
+        // app is in the unrecovered state (H1).
+        self.ensure_usable()?;
         let mut conn = self.conn.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
         let out = f(&tx)?;
@@ -2573,6 +2687,7 @@ impl Db {
     /// the live queue file plus any leftover drain files. A partial
     /// line waiting for completion counts as one.
     pub fn drain_command_queue(&self, queue_path: &Path) -> Result<QueueDrainReport> {
+        self.ensure_usable()?;
         let _guard = self.drain_lock.lock().expect("drain mutex poisoned");
         let mut total = QueueDrainReport {
             ingested: 0,
@@ -2980,6 +3095,7 @@ impl Db {
     /// discarded with the renamed file — the user asked to clear
     /// everything, and the window is a single in-flight write.
     pub fn clear_command_activity(&self, queue_path: &Path) -> Result<i64> {
+        self.ensure_usable()?;
         let _guard = self.drain_lock.lock().expect("drain mutex poisoned");
         let queue_dir = queue_path.parent().unwrap_or_else(|| Path::new("."));
         let drain_path = queue_dir.join(drain_file_name());
@@ -3664,6 +3780,14 @@ impl Db {
     /// destination file left behind.
     pub fn create_backup(&self, dest: &Path) -> Result<BackupReport> {
         use crate::backup as bk;
+        self.ensure_usable()?;
+        // Clean up stale temp files from interrupted backups in
+        // the destination directory (L7): only files older than an
+        // hour are removed, so a concurrent backup's live temp
+        // file is never touched.
+        if let Some(parent) = dest.parent() {
+            crate::durability::cleanup_stale_backup_temps(parent);
+        }
         if dest.exists() {
             return Err(DbError::InvalidInput(format!(
                 "backup destination already exists: {}; choose a different name instead of overwriting it",
@@ -3693,6 +3817,13 @@ impl Db {
         let snapshot_path = staging_db_dir.join("techjournal.db");
 
         // --- snapshot phase (connection lock held throughout) ---
+        // The drain lock is taken first and held for the whole
+        // snapshot phase (lock order is always drain_lock, then
+        // conn — never the reverse): it serialises the queue
+        // rotation below against drains, and serialises this
+        // backup against a restore's swap, which takes the same
+        // two locks in the same order.
+        let drain_guard = self.drain_lock.lock().expect("drain mutex poisoned");
         let (manifest, files) = {
             let conn = self.conn.lock().expect("db mutex poisoned");
             // VACUUM INTO produces a self-contained, consistent copy
@@ -3701,20 +3832,31 @@ impl Db {
             // the lock guarantees no other call starts one now.
             let snapshot_str = snapshot_path.to_string_lossy().into_owned();
             conn.execute("VACUUM INTO ?1", params![snapshot_str])?;
-            let schema_version: i64 = conn.query_row(
+            // Everything the manifest promises about the snapshot
+            // is read from the snapshot file itself (M8), not from
+            // the live connection: a writer on another connection
+            // can commit between the VACUUM INTO and a live read,
+            // so counts or rows read live could disagree with the
+            // snapshot. The snapshot is the backup's database; the
+            // manifest must describe it, exactly.
+            let snapshot_conn = rusqlite::Connection::open(&snapshot_path)?;
+            let schema_version: i64 = snapshot_conn.query_row(
                 "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
                 [],
                 |r| r.get(0),
             )?;
-            let record_counts = bk::table_counts(&conn);
+            let record_counts = bk::table_counts(&snapshot_conn);
             // Attachment rows, in database order: the snapshot and
-            // the file list come from the same locked connection.
-            let mut stmt =
-                conn.prepare("SELECT relative_path FROM attachments ORDER BY relative_path")?;
+            // the file list come from the same snapshot, so a row
+            // in the snapshot always has its file list entry and
+            // vice versa (see the M5 cross-check on restore).
+            let mut stmt = snapshot_conn
+                .prepare("SELECT relative_path FROM attachments ORDER BY relative_path")?;
             let rel_paths: Vec<String> = stmt
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<std::result::Result<_, _>>()?;
             drop(stmt);
+            drop(snapshot_conn);
             // The connection lock stays held until the attachment
             // and queue copies below are done: the snapshot and the
             // files are one logical snapshot only while no writer
@@ -3757,12 +3899,52 @@ impl Db {
             // Counted for the report, never included (see backup.rs).
             let orphaned = count_orphaned_attachment_files(&attachments_dir, &rel_paths);
             let mut queue_entry: Option<bk::BackupFileEntry> = None;
-            if queue_path.is_file() {
+            // Queue (M6, L1): the live queue plus every leftover
+            // drain file from interrupted drains, oldest first.
+            // Shell hooks append to `commands.jsonl` directly,
+            // bypassing the connection lock, so a plain copy could
+            // end with a torn final line. Instead the live queue
+            // is rotated aside (atomic rename, under the drain
+            // lock): the rotated file is stable, hooks recreate
+            // the live queue on their next append, and the rotated
+            // file stays in place to be drained normally
+            // afterwards — nothing is lost if this backup fails.
+            // The sources are concatenated into the single queue
+            // entry the format allows, with a newline forced
+            // between sources: a leftover file can end in a torn
+            // partial line, and without the boundary that partial
+            // line would glue onto the next file's first line and
+            // corrupt a valid command. The torn line itself then
+            // parses as one invalid line on drain (counted, not
+            // silently merged) — it was never a complete command.
+            let queue_dir = data_dir.join("activity-queue");
+            let mut queue_sources: Vec<PathBuf> = leftover_drain_files(&queue_dir);
+            queue_sources.sort();
+            let rotated_queue = queue_dir.join(drain_file_name());
+            match std::fs::rename(&queue_path, &rotated_queue) {
+                Ok(()) => queue_sources.push(rotated_queue),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            if !queue_sources.is_empty() {
                 let staged_queue = staging.path().join("activity-queue").join("commands.jsonl");
                 if let Some(parent) = staged_queue.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::copy(&queue_path, &staged_queue)?;
+                let mut out = crate::durability::create_private_file(&staged_queue)?;
+                use std::io::Write as _;
+                for source in &queue_sources {
+                    let bytes = std::fs::read(source)?;
+                    out.write_all(&bytes)?;
+                    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                        out.write_all(b"\n")?;
+                    }
+                }
+                out.flush()?;
+                crate::durability::sync_file(&out).map_err(|e| {
+                    DbError::InvalidInput(format!("could not flush the staged queue: {e}"))
+                })?;
+                drop(out);
                 let size = std::fs::metadata(&staged_queue)?.len();
                 let sha256 = bk::sha256_of_file(&staged_queue).map_err(|e| {
                     DbError::InvalidInput(format!("could not hash the command queue: {e}"))
@@ -3817,6 +3999,7 @@ impl Db {
             (manifest, (all_files, report))
         };
         let (files, report) = files;
+        drop(drain_guard);
 
         // --- write to a temp file in the destination directory, then
         // verify the archive independently before it may be reported
@@ -3860,17 +4043,27 @@ impl Db {
             let _ = std::fs::remove_file(&tmp_dest);
             return Err(e);
         }
-        std::fs::rename(&tmp_dest, dest)?;
+        // Durable rename (M1): flush the destination directory so
+        // the rename itself survives a power loss. A failed flush
+        // fails the backup rather than reporting an unproven file
+        // as safely stored.
+        crate::durability::rename_and_sync_dir(&tmp_dest, dest).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_dest);
+            DbError::InvalidInput(format!("could not finalise backup file: {e}"))
+        })?;
         let _ = crate::paths::restrict_file_permissions(dest);
         Ok(report)
     }
 
     /// Read-only preview of a backup file: full structural,
-    /// checksum, and size validation, without touching live data.
-    /// Does not check the staged database's integrity or schema
-    /// version — [`Db::restore_backup`] does that during preflight.
+    /// checksum, and size validation, plus a schema-compatibility
+    /// verdict from the staged database (M9), without touching live
+    /// data. The full preflight (integrity, schema shape,
+    /// attachment cross-check) still runs inside
+    /// [`Db::restore_backup`].
     pub fn inspect_backup(archive_path: &Path) -> Result<crate::backup::BackupInfo> {
-        crate::backup::inspect_archive(archive_path).map_err(DbError::InvalidInput)
+        crate::backup::inspect_archive(archive_path, CURRENT_SCHEMA_VERSION)
+            .map_err(DbError::InvalidInput)
     }
 
     /// Restore a backup archive, replacing the current data.
@@ -3881,27 +4074,64 @@ impl Db {
     ///    checksums, sizes) into a staging directory; open the
     ///    staged database and run `integrity_check` +
     ///    `foreign_key_check`; reject a schema newer than this
-    ///    build; migrate an older staged schema with the normal
+    ///    build; cross-check the archive's attachment entries
+    ///    against the staged database's attachment rows (M5);
+    ///    migrate an older staged schema with the normal
     ///    migration runner, then checkpoint it so the single `.db`
-    ///    file is self-contained.
+    ///    file is self-contained; verify the staged database has
+    ///    the expected tables and columns for the current schema
+    ///    (M4) and that migration did not change row counts
+    ///    (except where a migration legitimately creates rows —
+    ///    see below).
     /// 2. Safety copy: write a pre-restore backup of the current
     ///    state into `backups/` (kept after a successful restore,
-    ///    so the restore can be undone by restoring it).
+    ///    so the restore can be undone by restoring it). If the
+    ///    current database cannot be backed up — e.g. it is
+    ///    corrupt — the restore normally aborts here. With
+    ///    `allow_raw_recovery` (only via the explicit-confirmation
+    ///    command, M7) the current files are instead preserved as
+    ///    a raw, unvalidated recovery copy, which is *not* a valid
+    ///    `.tjbackup` and is kept indefinitely.
     /// 3. Swap: drop the live connection (closing the database
     ///    file — required on Windows, where an open file cannot be
     ///    replaced), install the staged files, reopen the live
     ///    database on the new file, run migrations (no-op when
-    ///    already current), and verify integrity + row counts
-    ///    against the manifest. On any failure in this phase the
-    ///    safety backup is installed instead and the original
-    ///    connection reopened, and the error is returned.
+    ///    already current), and verify integrity + foreign keys +
+    ///    row counts against the manifest. On any failure in this
+    ///    phase the safety backup is installed instead, the
+    ///    original connection reopened, and the rolled-back
+    ///    database verified the same way (M2). If the rollback
+    ///    also fails, the app best-effort reopens the on-disk
+    ///    database and verifies it (H1) rather than silently
+    ///    serving the dummy in-memory database; only if that too
+    ///    fails is the app left in an explicitly unrecovered
+    ///    state, with ordinary operations refused.
     ///
     /// The caller (see `commands::restore_backup`) refreshes the
     /// hook state files from the restored settings and the frontend
     /// reloads all lists, so the UI reflects the restored data
-    /// without restarting the app.
+    /// without restarting the app. The frontend must also reload
+    /// lists after a *failed* restore: the live database may have
+    /// been recovered to either the pre-restore or the restored
+    /// state, and stale pre-restore data must not keep showing as
+    /// though it were current.
     pub fn restore_backup(&self, archive_path: &Path) -> Result<RestoreReport> {
+        self.restore_backup_with_options(archive_path, false)
+    }
+
+    /// [`Db::restore_backup`] with the raw-recovery option (M7).
+    /// `allow_raw_recovery` must only be true when the user has
+    /// explicitly confirmed restoring without a validated safety
+    /// backup — it is set by the separate
+    /// `restore_backup_with_raw_recovery` command, never by the
+    /// default restore path.
+    pub fn restore_backup_with_options(
+        &self,
+        archive_path: &Path,
+        allow_raw_recovery: bool,
+    ) -> Result<RestoreReport> {
         use crate::backup as bk;
+        self.ensure_usable()?;
         let data_dir = self.data_dir();
         let staging = tempfile::tempdir().map_err(|e| {
             DbError::InvalidInput(format!("could not create staging directory: {e}"))
@@ -3929,6 +4159,11 @@ impl Db {
                     .to_string(),
             ));
         }
+        // Attachment entries must match the staged database's rows
+        // (M5) — checked before any migration, since migrations do
+        // not touch attachment rows.
+        bk::validate_attachment_cross_check(staging.path(), &manifest)
+            .map_err(DbError::InvalidInput)?;
         let migrated_from = if staged_schema < CURRENT_SCHEMA_VERSION {
             // Run the normal migrations on the staged copy only.
             // Dropping the temporary Db closes its connection.
@@ -3947,26 +4182,39 @@ impl Db {
             bk::checkpoint_database_file(&staged_db).map_err(DbError::InvalidInput)?;
             None
         };
+        // Schema shape (M4): the staged database must have the
+        // expected tables and columns for the current schema now
+        // that any migration has run. `schema_migrations` alone
+        // is not trusted — a database claiming the current version
+        // but missing tables or columns is rejected here, before
+        // anything is installed.
+        bk::validate_schema_shape(&staged_db).map_err(DbError::InvalidInput)?;
         // Migration must not change row counts — except in
         // `schema_migrations` itself, which legitimately grows by
         // one row per applied migration. (A real older backup's
         // manifest counts it at the old version, so comparing it
-        // here would reject every migrated restore.)
+        // here would reject every migrated restore.) The
+        // migration-0010 tables are allowed to be absent from the
+        // staged counts when the backup predates them: migration
+        // 0010 creates them (and backfills one active period per
+        // in-progress session), so an older backup whose manifest
+        // never listed them must not be rejected for that. A
+        // counted table that is missing for any other reason is a
+        // failure (L9), not a skip.
         let staged_counts_after = bk::check_database_file(&staged_db)
             .map_err(DbError::InvalidInput)?
             .1;
-        for (table, count) in &manifest.record_counts {
-            if table == "schema_migrations" {
-                continue;
-            }
-            if let Some(after) = staged_counts_after.get(table) {
-                if after != count {
-                    return Err(DbError::InvalidInput(format!(
-                        "backup database changed during migration: {table} went from {count} to {after} rows"
-                    )));
-                }
-            }
-        }
+        bk::compare_record_counts(
+            &manifest.record_counts,
+            &staged_counts_after,
+            &["schema_migrations"],
+            &[
+                "session_active_periods",
+                "command_groups",
+                "command_group_commands",
+            ],
+        )
+        .map_err(DbError::InvalidInput)?;
 
         // --- phase 2: safety copy of the current state ---
         let backups_dir = data_dir.join("backups");
@@ -3978,45 +4226,62 @@ impl Db {
             bk::BACKUP_FILE_EXTENSION
         );
         let safety_path = backups_dir.join(safety_name);
-        self.create_backup(&safety_path).map_err(|e| {
-            DbError::InvalidInput(format!(
-                "could not write the pre-restore safety backup (restore aborted, current data untouched): {e}"
-            ))
-        })?;
+        let mut raw_recovery_path: Option<String> = None;
+        let mut warnings: Vec<String> = Vec::new();
+        if let Err(safety_err) = self.create_backup(&safety_path) {
+            if !allow_raw_recovery {
+                return Err(DbError::InvalidInput(format!(
+                    "could not write the pre-restore safety backup (restore aborted, current data untouched): {safety_err}. If your current database is damaged and cannot be backed up, you can restore anyway with explicit confirmation: the app will first keep a raw, unvalidated copy of your current files (not a valid backup file) — use the restore option that keeps a raw recovery copy."
+                )));
+            }
+            // M7: the live database cannot be backed up normally
+            // (typically because it is corrupt), and the user has
+            // explicitly confirmed proceeding. Preserve the current
+            // files as a raw recovery copy — never a validated
+            // `.tjbackup`, never labelled as one — and keep it
+            // indefinitely. If even the raw copy cannot be made,
+            // abort: there must always be a preserved copy before
+            // any destructive step.
+            let raw_dir = backups_dir.join(format!(
+                "raw-recovery-{}-{}",
+                now_utc().replace([':', 'T'], "-").replace('Z', ""),
+                &new_uuid()[..8]
+            ));
+            write_raw_recovery_copy(&data_dir, &self.db_path, &raw_dir).map_err(|raw_err| {
+                DbError::InvalidInput(format!(
+                    "could not write the pre-restore safety backup ({safety_err}) and could not preserve a raw recovery copy either ({raw_err}); restore aborted, current data untouched"
+                ))
+            })?;
+            warnings.push(format!(
+                "The pre-restore safety copy is a raw, unvalidated copy of your previous files at {} (not a valid .tjbackup backup file): your previous database could not be backed up normally. The raw copy is kept indefinitely — do not delete it until you are sure the restored data is correct.",
+                raw_dir.display()
+            ));
+            raw_recovery_path = Some(raw_dir.to_string_lossy().to_string());
+        }
 
         // --- phase 3: swap + install + verify, with rollback ---
+        // The drain lock is taken before the connection lock (lock
+        // order is always drain_lock, then conn): it serialises
+        // the swap against the background drain and against a
+        // concurrent backup's queue rotation, so no drain can
+        // ingest the old queue into the new database (or vice
+        // versa) mid-swap.
+        let _drain_guard = self.drain_lock.lock().expect("drain mutex poisoned");
+        // The install closure re-reads the armed fault on every
+        // call: a one-shot fault is cleared before the rollback
+        // reinstall (below), so the rollback sees it as disarmed.
         let install = |staging_dir: &Path| -> Result<()> {
-            install_staged_backup(staging_dir, &data_dir, &self.db_path)
+            let fault = self
+                .install_fault
+                .lock()
+                .expect("install_fault mutex poisoned")
+                .map(|(f, _)| f);
+            install_staged_backup(staging_dir, &data_dir, &self.db_path, fault)
         };
         let reopen = |conn_guard: &mut std::sync::MutexGuard<'_, Connection>| -> Result<()> {
             let mut new_conn = open_connection_at(&self.db_path)?;
             Self::run_migrations_conn(&mut new_conn)?;
             **conn_guard = new_conn;
-            Ok(())
-        };
-        let verify_live = |conn: &Connection| -> Result<()> {
-            let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-            if integrity != "ok" {
-                return Err(DbError::InvalidInput(format!(
-                    "restored database fails integrity_check: {integrity}"
-                )));
-            }
-            let counts = bk::table_counts(conn);
-            for (table, expected) in &manifest.record_counts {
-                // `schema_migrations` grows by one row per applied
-                // migration (see the preflight check above); every
-                // other table must match the manifest exactly.
-                if table == "schema_migrations" {
-                    continue;
-                }
-                if let Some(actual) = counts.get(table) {
-                    if actual != expected {
-                        return Err(DbError::InvalidInput(format!(
-                            "restored database row count mismatch: {table} has {actual} rows, backup says {expected}"
-                        )));
-                    }
-                }
-            }
             Ok(())
         };
 
@@ -4035,12 +4300,30 @@ impl Db {
         let swap_result = (|| -> Result<()> {
             install(staging.path())?;
             reopen(&mut guard)?;
-            verify_live(&guard)?;
+            verify_live_database(&guard, &manifest.record_counts)?;
             Ok(())
         })();
         if let Err(swap_err) = swap_result {
+            // A one-shot fault has fired on the install above:
+            // clear it before the rollback reinstall, so the
+            // rollback can succeed. A sticky fault stays armed
+            // and fires on the rollback too (the H1 path).
+            {
+                let mut slot = self
+                    .install_fault
+                    .lock()
+                    .expect("install_fault mutex poisoned");
+                if let Some((_, sticky)) = *slot {
+                    if !sticky {
+                        *slot = None;
+                    }
+                }
+            }
             // Roll back to the pre-restore safety backup: install
-            // it from a fresh staging directory, then reopen.
+            // it from a fresh staging directory, then reopen, then
+            // verify the rolled-back database the same way a
+            // successful install is verified (M2) — a rollback
+            // that reports success must have been checked.
             let rollback = (|| -> Result<()> {
                 let rb_staging = tempfile::tempdir().map_err(|e| {
                     DbError::InvalidInput(format!("could not create rollback staging: {e}"))
@@ -4049,22 +4332,49 @@ impl Db {
                     .map_err(DbError::InvalidInput)?;
                 let rb_db = rb_staging.path().join(bk::DATABASE_ENTRY_PATH);
                 bk::checkpoint_database_file(&rb_db).map_err(DbError::InvalidInput)?;
-                let _ = rb_manifest;
+                bk::validate_schema_shape(&rb_db).map_err(DbError::InvalidInput)?;
+                bk::validate_attachment_cross_check(rb_staging.path(), &rb_manifest)
+                    .map_err(DbError::InvalidInput)?;
                 install(rb_staging.path())?;
                 reopen(&mut guard)?;
+                verify_live_database(&guard, &rb_manifest.record_counts)?;
                 Ok(())
             })();
             return match rollback {
                 Ok(()) => Err(DbError::InvalidInput(format!(
                     "restore failed and the previous data was put back: {swap_err}"
                 ))),
-                Err(rb_err) => Err(DbError::InvalidInput(format!(
-                    "restore failed ({swap_err}) and automatic rollback also failed ({rb_err}). Your data before the restore is preserved in the safety backup at {}; restore it with the Restore Backup action",
-                    safety_path.display()
-                ))),
+                Err(rb_err) => {
+                    // H1: the rollback failed too. Never leave the
+                    // app silently operating against the dummy
+                    // in-memory database. Best-effort reopen the
+                    // on-disk database and verify it; the error
+                    // says which data is live. Only if the reopen
+                    // also fails is the app left in an explicitly
+                    // unrecovered state — with the safety backup
+                    // path, and ordinary operations refused.
+                    match self.recover_live_database(&mut guard, &manifest, &safety_path) {
+                        Ok(recovered_state) => Err(DbError::InvalidInput(format!(
+                            "restore failed ({swap_err}) and automatic rollback also failed ({rb_err}). The live database was recovered by reopening the database file on disk: {recovered_state}. Check that your data looks right. Your data before the restore is preserved in the safety backup at {}; restore it with the Restore Backup action if anything is wrong",
+                            safety_path.display()
+                        ))),
+                        Err(rec_err) => {
+                            let detail = format!(
+                                "restore failed ({swap_err}); automatic rollback also failed ({rb_err}); and the live database could not be reopened ({rec_err}). The app is in an unrecovered state: restart it and restore the safety backup at {} with the Restore Backup action. Do not enter new data until then — anything written now would be lost on restart",
+                                safety_path.display()
+                            );
+                            *self
+                                .unrecovered
+                                .lock()
+                                .expect("unrecovered mutex poisoned") = Some(detail.clone());
+                            Err(DbError::InvalidInput(detail))
+                        }
+                    }
+                }
             };
         }
         drop(guard);
+        drop(_drain_guard);
         let _ = crate::paths::restrict_file_permissions(&self.db_path);
         Ok(RestoreReport {
             schema_version: CURRENT_SCHEMA_VERSION,
@@ -4073,8 +4383,68 @@ impl Db {
             attachment_count: manifest.attachments.len(),
             record_counts: manifest.record_counts,
             pre_restore_backup_path: safety_path.to_string_lossy().to_string(),
-            warnings: Vec::new(),
+            raw_recovery_path,
+            warnings,
         })
+    }
+
+    /// Best-effort recovery of the live database after a restore
+    /// failure whose rollback also failed (H1). Reopens the
+    /// on-disk database file — never creating a fresh empty one:
+    /// a missing live file is an unrecoverable error, not a
+    /// reason to invent an empty database — runs migrations
+    /// (no-op when current) and verifies integrity + foreign keys
+    /// before the reopened connection replaces the dummy. Returns
+    /// a description of which data the reopened database holds
+    /// (the restored backup's, the pre-restore safety copy's, or
+    /// neither — i.e. possibly mixed), so the error can state the
+    /// recovery state honestly instead of claiming the original
+    /// installation was restored.
+    fn recover_live_database(
+        &self,
+        guard: &mut std::sync::MutexGuard<'_, Connection>,
+        manifest: &crate::backup::BackupManifest,
+        safety_path: &Path,
+    ) -> Result<String> {
+        use crate::backup as bk;
+        if !self.db_path.is_file() {
+            return Err(DbError::InvalidInput(format!(
+                "the live database file {} is missing",
+                self.db_path.display()
+            )));
+        }
+        let mut new_conn = open_connection_at(&self.db_path)?;
+        Self::run_migrations_conn(&mut new_conn)?;
+        check_live_integrity(&new_conn)?;
+        let counts = bk::table_counts(&new_conn);
+        let state = if bk::compare_record_counts(
+            &manifest.record_counts,
+            &counts,
+            &["schema_migrations"],
+            &[],
+        )
+        .is_ok()
+        {
+            "the live database holds the restored backup's data".to_string()
+        } else if let Ok(safety_manifest) = read_archive_manifest(safety_path) {
+            if bk::compare_record_counts(
+                &safety_manifest.record_counts,
+                &counts,
+                &["schema_migrations"],
+                &[],
+            )
+            .is_ok()
+            {
+                "the live database holds the pre-restore data".to_string()
+            } else {
+                "the live database holds data matching neither the backup nor the pre-restore safety copy, so it may be mixed — compare it with the safety backup before trusting it"
+                    .to_string()
+            }
+        } else {
+            "the live database could be reopened and passes its integrity check, but its contents could not be compared with the safety backup".to_string()
+        };
+        **guard = new_conn;
+        Ok(state)
     }
 }
 
@@ -4093,6 +4463,202 @@ fn open_connection_at(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "busy_timeout", 5000)?;
     let _ = crate::paths::restrict_file_permissions(path);
     Ok(conn)
+}
+
+/// Check a live database connection's integrity and foreign keys
+/// (no row-count comparison). Used wherever a database must be
+/// proven usable before it is trusted — after a restore install,
+/// after a rollback, and after the best-effort reopen of the
+/// on-disk database (H1).
+fn check_live_integrity(conn: &Connection) -> Result<()> {
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(DbError::InvalidInput(format!(
+            "database fails integrity_check: {integrity}"
+        )));
+    }
+    let violations: i64 =
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
+    if violations > 0 {
+        return Err(DbError::InvalidInput(format!(
+            "database has {violations} foreign-key violation(s)"
+        )));
+    }
+    Ok(())
+}
+
+/// Verify a live database connection against the expected
+/// (manifest) row counts: integrity + foreign keys + counts. A
+/// counted table missing from the live database is a failure
+/// (L9); only `schema_migrations` is exempt (it grows by one row
+/// per applied migration).
+fn verify_live_database(
+    conn: &Connection,
+    expected: &std::collections::BTreeMap<String, i64>,
+) -> Result<()> {
+    use crate::backup as bk;
+    check_live_integrity(conn)?;
+    let counts = bk::table_counts(conn);
+    bk::compare_record_counts(expected, &counts, &["schema_migrations"], &[])
+        .map_err(DbError::InvalidInput)?;
+    Ok(())
+}
+
+/// Read an archive's manifest (fully validating it, including
+/// checksums) without keeping the extraction. Used to compare a
+/// recovered live database against the safety backup's counts.
+fn read_archive_manifest(archive_path: &Path) -> Result<crate::backup::BackupManifest> {
+    use crate::backup as bk;
+    let staging = tempfile::tempdir()
+        .map_err(|e| DbError::InvalidInput(format!("could not create staging directory: {e}")))?;
+    bk::validate_archive_to_dir(archive_path, staging.path()).map_err(DbError::InvalidInput)
+}
+
+/// Preserve the current data as a raw recovery copy (M7) when a
+/// validated safety backup cannot be written — typically because
+/// the live database is corrupt. The live database file and its
+/// `-wal`/`-shm` sidecars, the attachment tree, the queue file and
+/// any leftover drain files are copied byte-for-byte into
+/// `raw_dir`, with a README explaining what the copy is and how to
+/// recover from it manually. Nothing here validates SQLite: the
+/// copy is explicitly *not* a `.tjbackup` and is never labelled
+/// as one. It is kept indefinitely and never deleted
+/// automatically. Symlinks in the attachment tree are skipped and
+/// recorded in the README, never followed. A failure to copy the
+/// database file itself aborts the whole copy — proceeding
+/// without any preserved copy is never acceptable.
+fn write_raw_recovery_copy(data_dir: &Path, db_path: &Path, raw_dir: &Path) -> Result<()> {
+    if !db_path.is_file() {
+        return Err(DbError::InvalidInput(format!(
+            "live database file {} is missing; nothing to preserve",
+            db_path.display()
+        )));
+    }
+    std::fs::create_dir_all(raw_dir)?;
+    let _ = crate::paths::restrict_dir_permissions(raw_dir);
+    let mut copied: Vec<String> = Vec::new();
+    let mut skipped_symlinks: Vec<String> = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let src = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if src.is_file() {
+            std::fs::copy(&src, raw_dir.join(format!("techjournal.db{suffix}")))?;
+            copied.push(format!("database/techjournal.db{suffix}"));
+        }
+    }
+    let attachments_dir = data_dir.join("attachments");
+    if attachments_dir.is_dir() {
+        copy_dir_raw(
+            &attachments_dir,
+            &raw_dir.join("attachments"),
+            &mut skipped_symlinks,
+        )?;
+        copied.push("attachments/ (whole tree)".to_string());
+    }
+    let queue_dir = data_dir.join("activity-queue");
+    if queue_dir.is_dir() {
+        let dst_queue = raw_dir.join("activity-queue");
+        std::fs::create_dir_all(&dst_queue)?;
+        for entry in std::fs::read_dir(&queue_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (name == "commands.jsonl"
+                || (name.starts_with("commands.drain-") && name.ends_with(".jsonl")))
+                && entry.file_type()?.is_file()
+            {
+                std::fs::copy(entry.path(), dst_queue.join(name.as_ref()))?;
+                copied.push(format!("activity-queue/{name}"));
+            }
+        }
+    }
+    let readme = format!(
+        "RAW RECOVERY COPY — not a TechJournal backup file.\n\
+         \n\
+         This directory is a byte-for-byte copy of TechJournal's live data files, made at {} because the\n\
+         live database could not be backed up normally (it is probably damaged). It is NOT a .tjbackup\n\
+         file and cannot be restored with the Restore Backup action.\n\
+         \n\
+         Contents preserved:\n{}\n\
+         \n\
+         Symlinks skipped (never followed):\n{}\n\
+         \n\
+         How to recover manually: quit TechJournal completely, then copy the files back into the\n\
+         app data directory (database/techjournal.db, database/techjournal.db-wal and\n\
+         -shm if present, the attachments/ tree, and the activity-queue/ files), replacing the\n\
+         damaged files, and reopen the app. If the database itself is damaged beyond use, the\n\
+         attachments and queued commands here are still recoverable individually.\n\
+         \n\
+         This copy is kept indefinitely and is never deleted automatically. Do not delete it until\n\
+         you are sure the restored data is correct.\n",
+        now_utc(),
+        copied
+            .iter()
+            .map(|c| format!("  - {c}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        if skipped_symlinks.is_empty() {
+            "  (none)".to_string()
+        } else {
+            skipped_symlinks
+                .iter()
+                .map(|s| format!("  - {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
+    );
+    let readme_path = raw_dir.join("RECOVERY-README.txt");
+    std::fs::write(&readme_path, readme)?;
+    let readme_file = std::fs::File::open(&readme_path)?;
+    crate::durability::sync_file(&readme_file)?;
+    crate::durability::sync_dir_tree(raw_dir)?;
+    Ok(())
+}
+
+/// Copy a directory tree recursively (files only), skipping
+/// symlinks — recording them in `skipped_symlinks` — rather than
+/// following them. Used for the raw recovery copy (M7), where
+/// following a link out of the data directory would be wrong and
+/// failing the whole copy over one link would be worse.
+fn copy_dir_raw(src: &Path, dst: &Path, skipped_symlinks: &mut Vec<String>) -> Result<()> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| DbError::InvalidInput(format!("could not create {}: {e}", dst.display())))?;
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rel = dir.strip_prefix(src).unwrap_or(Path::new(""));
+        let target_dir = dst.join(rel);
+        std::fs::create_dir_all(&target_dir).map_err(|e| {
+            DbError::InvalidInput(format!("could not create {}: {e}", target_dir.display()))
+        })?;
+        for entry in std::fs::read_dir(&dir)
+            .map_err(|e| DbError::InvalidInput(format!("could not list {}: {e}", dir.display())))?
+        {
+            let entry = entry.map_err(|e| {
+                DbError::InvalidInput(format!("could not list {}: {e}", dir.display()))
+            })?;
+            let file_type = entry.file_type().map_err(|e| {
+                DbError::InvalidInput(format!("could not stat {}: {e}", entry.path().display()))
+            })?;
+            if file_type.is_symlink() {
+                skipped_symlinks.push(entry.path().display().to_string());
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                let target = target_dir.join(entry.file_name());
+                std::fs::copy(entry.path(), &target).map_err(|e| {
+                    DbError::InvalidInput(format!(
+                        "could not copy {} to {}: {e}",
+                        entry.path().display(),
+                        target.display()
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Count files under `attachments_dir` that no attachment row
@@ -4142,17 +4708,22 @@ fn count_orphaned_attachment_files(attachments_dir: &Path, rel_paths: &[String])
 ///   file and its `-wal`/`-shm` sidecars are removed first — the
 ///   live connection has already been closed by the caller, which
 ///   is what makes this safe on Windows, where an open file cannot
-///   be replaced).
+///   be replaced). The temp copy is flushed to disk before the
+///   rename, and the database directory is flushed after it (M1).
 /// * `attachments/` is swapped by rename: the staged tree is
-///   copied to a fresh directory, the current tree is renamed
-///   aside, the fresh tree is renamed into place, and the old tree
-///   is deleted. The rename swap is the commit point for the
-///   attachment tree; a failure before it leaves the old tree in
-///   place, a failure after it is repaired by the caller's
+///   copied to a fresh directory, flushed, the current tree is
+///   renamed aside, the fresh tree is renamed into place, and the
+///   old tree is deleted. The rename swap is the commit point for
+///   the attachment tree; a failure before it leaves the old tree
+///   in place, a failure after it is repaired by the caller's
 ///   rollback (which reinstalls the safety backup the same way).
 /// * the queue file is installed the same way as the database
 ///   (temp + rename), or removed when the backup has none — a
 ///   restore replaces the queue, it never merges with it.
+///   Leftover drain files (`commands.drain-*.jsonl`) from the
+///   previous installation are removed too (M6): they hold
+///   pre-restore commands that must not reappear in the restored
+///   database on the next drain.
 ///
 /// The database is installed LAST: it is the source of truth for
 /// which attachment files and queue lines exist. A crash between
@@ -4160,7 +4731,16 @@ fn count_orphaned_attachment_files(attachments_dir: &Path, rel_paths: &[String])
 /// an inconsistent tree; that window is small, and the safety
 /// backup in `backups/` (written before the swap) is the recovery
 /// path — see `Db::restore_backup` and docs/BACKUP_AND_RESTORE.md.
-fn install_staged_backup(staging_dir: &Path, data_dir: &Path, db_path: &Path) -> Result<()> {
+///
+/// `fault` is the test-only injection point (M2): when set, the
+/// install fails at the named point after that phase has completed,
+/// so the caller's rollback path can be exercised end to end.
+fn install_staged_backup(
+    staging_dir: &Path,
+    data_dir: &Path,
+    db_path: &Path,
+    fault: Option<InstallFault>,
+) -> Result<()> {
     use crate::backup as bk;
     let staged_db = staging_dir.join(bk::DATABASE_ENTRY_PATH);
     if !staged_db.is_file() {
@@ -4181,6 +4761,12 @@ fn install_staged_backup(staging_dir: &Path, data_dir: &Path, db_path: &Path) ->
     if staged_attachments.is_dir() {
         bk::copy_dir_recursive(&staged_attachments, &fresh_attachments)
             .map_err(DbError::InvalidInput)?;
+        // Durability (M1): flush the fresh tree before it is
+        // renamed into place.
+        crate::durability::sync_dir_tree(&fresh_attachments).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&fresh_attachments);
+            DbError::InvalidInput(format!("could not flush the staged attachment tree: {e}"))
+        })?;
     } else {
         std::fs::create_dir_all(&fresh_attachments)?;
     }
@@ -4206,7 +4792,16 @@ fn install_staged_backup(staging_dir: &Path, data_dir: &Path, db_path: &Path) ->
     if old_attachments.exists() {
         let _ = std::fs::remove_dir_all(&old_attachments);
     }
+    // Flush the data directory so both attachment renames are
+    // durable (M1). A failed flush fails the install — the caller
+    // rolls back — rather than leaving an unproven tree in place.
+    crate::durability::sync_dir(data_dir)?;
     let _ = crate::paths::restrict_dir_permissions(&attachments_dir);
+    if fault == Some(InstallFault::AfterAttachments) {
+        return Err(DbError::InvalidInput(
+            "injected install failure after the attachment swap (test fault)".to_string(),
+        ));
+    }
 
     // Queue: install, or remove when the backup has none.
     let queue_dir = data_dir.join("activity-queue");
@@ -4214,14 +4809,44 @@ fn install_staged_backup(staging_dir: &Path, data_dir: &Path, db_path: &Path) ->
     if staged_queue.is_file() {
         let tmp_queue = queue_dir.join(format!(".commands.jsonl.tmp-{}", new_uuid()));
         std::fs::copy(&staged_queue, &tmp_queue)?;
+        // Owner-only from creation (L2) and flushed before the
+        // rename (M1).
+        let _ = crate::paths::restrict_file_permissions(&tmp_queue);
+        {
+            let tmp_file = std::fs::File::open(&tmp_queue)?;
+            crate::durability::sync_file(&tmp_file)?;
+        }
         let _ = std::fs::remove_file(&queue_path);
-        if let Err(e) = std::fs::rename(&tmp_queue, &queue_path) {
+        if let Err(e) = crate::durability::rename_and_sync_dir(&tmp_queue, &queue_path) {
             let _ = std::fs::remove_file(&tmp_queue);
-            return Err(e.into());
+            return Err(DbError::InvalidInput(format!(
+                "could not install the restored queue: {e}"
+            )));
         }
         let _ = crate::paths::restrict_file_permissions(&queue_path);
     } else {
         let _ = std::fs::remove_file(&queue_path);
+    }
+    // A restore replaces the queue, never merges with it (M6):
+    // leftover drain files from the previous installation hold
+    // pre-restore commands — remove them, and any stale queue
+    // temp files, so the next drain cannot resurrect them into
+    // the restored database.
+    for file in leftover_drain_files(&queue_dir) {
+        let _ = std::fs::remove_file(&file);
+    }
+    if let Ok(entries) = std::fs::read_dir(&queue_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".commands.jsonl.tmp-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    if fault == Some(InstallFault::AfterQueue) {
+        return Err(DbError::InvalidInput(
+            "injected install failure after the queue install (test fault)".to_string(),
+        ));
     }
 
     // Database last (see the doc comment above).
@@ -4229,13 +4854,28 @@ fn install_staged_backup(staging_dir: &Path, data_dir: &Path, db_path: &Path) ->
     std::fs::create_dir_all(db_dir)?;
     let tmp_db = db_dir.join(format!(".techjournal.db.tmp-{}", new_uuid()));
     std::fs::copy(&staged_db, &tmp_db)?;
+    // Owner-only from creation (L2) and flushed before the rename
+    // (M1): the installed database must be durable, not merely
+    // renamed into place.
+    let _ = crate::paths::restrict_file_permissions(&tmp_db);
+    {
+        let tmp_file = std::fs::File::open(&tmp_db)?;
+        crate::durability::sync_file(&tmp_file)?;
+    }
     for suffix in ["", "-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
         let _ = std::fs::remove_file(sidecar);
     }
-    if let Err(e) = std::fs::rename(&tmp_db, db_path) {
+    if let Err(e) = crate::durability::rename_and_sync_dir(&tmp_db, db_path) {
         let _ = std::fs::remove_file(&tmp_db);
-        return Err(e.into());
+        return Err(DbError::InvalidInput(format!(
+            "could not install the restored database: {e}"
+        )));
+    }
+    if fault == Some(InstallFault::AfterDatabase) {
+        return Err(DbError::InvalidInput(
+            "injected install failure after the database install (test fault)".to_string(),
+        ));
     }
     let _ = crate::paths::restrict_file_permissions(db_path);
     Ok(())

@@ -10,6 +10,7 @@ pub mod backup;
 pub mod commands;
 pub mod db;
 pub mod device_detect;
+pub mod durability;
 pub mod models;
 pub mod paths;
 pub mod shell_integration;
@@ -33,6 +34,11 @@ pub fn run() {
     // Tighten permissions on the existing tree (dirs 0700, app
     // files 0600), including trees created by older versions.
     paths::restrict_data_tree_permissions();
+    // Remove stale temporary backup files (`.techjournal-backup-tmp-*`)
+    // left in the app's backups directory by an interrupted or
+    // killed backup (L7). Only files older than an hour are removed,
+    // so a concurrent backup's live temp file is never touched.
+    let _ = durability::cleanup_stale_backup_temps(&paths::backups_dir());
     let db_path = paths::database_path();
     let db = match Db::open(&db_path) {
         Ok(db) => db,
@@ -138,6 +144,8 @@ pub fn run() {
             commands::create_backup,
             commands::inspect_backup,
             commands::restore_backup,
+            commands::restore_backup_with_raw_recovery,
+            commands::database_status,
             commands::seed_icloud_scenario,
         ])
         .run(tauri::generate_context!())
@@ -213,6 +221,8 @@ pub fn run() {
             commands::create_backup,
             commands::inspect_backup,
             commands::restore_backup,
+            commands::restore_backup_with_raw_recovery,
+            commands::database_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

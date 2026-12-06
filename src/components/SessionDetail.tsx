@@ -30,6 +30,10 @@ interface SessionDetailProps {
   onChanged: () => void;
   /** Called after the session is deleted so the parent shows the list. */
   onDeleted: () => void;
+  /** Bumped by the parent's refresh (e.g. after a restore) so an
+   * open detail reloads instead of showing pre-restore records
+   * with actions against the restored database (M11). */
+  refreshToken?: number;
 }
 
 type LifecyclePanel = { mode: "close" } | { mode: "reopen" } | { mode: "edit-outcome" } | null;
@@ -53,6 +57,7 @@ export default function SessionDetail({
   onOpenEntry,
   onChanged,
   onDeleted,
+  refreshToken,
 }: SessionDetailProps) {
   const [detail, setDetail] = useState<ExperimentSessionDetail | null>(null);
   const [allEntries, setAllEntries] = useState<JournalEntry[]>([]);
@@ -104,7 +109,7 @@ export default function SessionDetail({
     } finally {
       if (loadRequestRef.current === requestId) setLoading(false);
     }
-  }, [sessionId]);
+  }, [sessionId, refreshToken]);
 
   useEffect(() => {
     load();

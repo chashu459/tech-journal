@@ -10,6 +10,7 @@ import type {
   CommandActivity,
   CommandFilters,
   CommandGroup,
+  DatabaseStatus,
   Device,
   DeviceEntryCount,
   EntryFilters,
@@ -187,6 +188,12 @@ export const api = {
     invoke<BackupInfo>("inspect_backup", { path }),
   restoreBackup: (path: string) =>
     invoke<RestoreReport>("restore_backup", { path }),
+  // Explicit-confirmation restore (M7): proceeds without a
+  // validated safety backup, preserving the current files as a
+  // raw recovery copy first. Only called after the user confirms.
+  restoreBackupWithRawRecovery: (path: string) =>
+    invoke<RestoreReport>("restore_backup_with_raw_recovery", { path }),
+  databaseStatus: () => invoke<DatabaseStatus>("database_status"),
 
   // --- seed (dev only; refuses unless the database is empty)
   // Gated on import.meta.env.DEV, which Vite replaces with `false`

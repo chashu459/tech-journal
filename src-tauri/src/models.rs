@@ -758,7 +758,23 @@ pub struct RestoreReport {
     pub attachment_count: usize,
     pub record_counts: std::collections::BTreeMap<String, i64>,
     pub pre_restore_backup_path: String,
+    /// Set only when the restore proceeded with a raw recovery
+    /// copy instead of a validated safety backup (M7): the
+    /// directory holding the raw, unvalidated copy of the previous
+    /// files. It is *not* a `.tjbackup` file and cannot be restored
+    /// with the Restore Backup action.
+    pub raw_recovery_path: Option<String>,
     /// Non-fatal problems found after the restore itself succeeded
     /// (e.g. the hook state files could not be rewritten).
     pub warnings: Vec<String>,
+}
+
+/// The state of the live database connection (H1). `usable` is
+/// false only after a restore failed, its rollback failed, and
+/// reopening the on-disk database also failed; `detail` then
+/// names the safety backup and what to do next.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseStatus {
+    pub usable: bool,
+    pub detail: Option<String>,
 }

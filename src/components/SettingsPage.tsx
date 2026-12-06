@@ -17,6 +17,12 @@ interface SettingsPageProps {
    * "Loading settings…" forever (H5). */
   loadError?: string | null;
   onSettingsChanged: () => void;
+  /** Reported to App so a backup/restore can block navigation
+   * app-wide and its result can survive this page unmounting
+   * (M11). Both are optional: the page also shows its own local
+   * message while it is mounted. */
+  onBackupBusyChange?: (busy: boolean) => void;
+  onRestoreFinished?: (message: string, kind: "success" | "error") => void;
 }
 
 function stateLabel(settings: CollectionSettings): string {
@@ -36,6 +42,8 @@ export default function SettingsPage({
   queuedCount,
   loadError,
   onSettingsChanged,
+  onBackupBusyChange,
+  onRestoreFinished,
 }: SettingsPageProps) {
   const [integrations, setIntegrations] = useState<ShellIntegrationStatus[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -51,6 +59,22 @@ export default function SettingsPage({
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [backupPreview, setBackupPreview] = useState<BackupInfo | null>(null);
   const [backupPreviewPath, setBackupPreviewPath] = useState<string | null>(null);
+  /** Shown when a restore was refused because the pre-restore
+   * safety backup could not be written (M7): offers the explicit-
+   * confirmation restore that keeps a raw recovery copy first. */
+  const [rawRecoveryOffer, setRawRecoveryOffer] = useState<string | null>(null);
+
+  /** While a backup or restore is running, every other Settings
+   * mutation is disabled too (M12): draining, deletion,
+   * collection changes, and exclusion/important/ignore-pattern
+   * changes must not overlap a backup and produce confusing or
+   * inconsistent contents. */
+  const settingsMutationsDisabled = busy || backupBusy;
+
+  function reportBackupBusy(next: boolean) {
+    setBackupBusy(next);
+    onBackupBusyChange?.(next);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -289,8 +313,12 @@ export default function SettingsPage({
     return `Created ${info.created_at} (schema v${info.schema_version}): ${entries} journal ${entries === 1 ? "entry" : "entries"}, ${sessions} experiment ${sessions === 1 ? "session" : "sessions"}, ${commands} captured ${commands === 1 ? "command" : "commands"}, ${info.attachment_count} ${info.attachment_count === 1 ? "attachment" : "attachments"}${info.queue_included ? ", plus commands still waiting in the queue" : ""}.`;
   }
 
+  function restoreSuccessMessage(report: RestoreReport): string {
+    return `Restore complete: data from ${report.restored_from_created_at} is now live${report.migrated_from !== null ? ` (backup schema v${report.migrated_from} migrated to v${report.schema_version})` : ""}. A safety copy of your previous data was kept at ${report.pre_restore_backup_path}.${report.raw_recovery_path ? ` Note: the pre-restore copy is a raw, unvalidated copy at ${report.raw_recovery_path} (not a valid backup file) — keep it until you are sure the restored data is correct.` : ""}${report.warnings.length > 0 ? ` Warning: ${report.warnings.join(" ")}` : ""}`;
+  }
+
   async function createBackup() {
-    setBackupBusy(true);
+    reportBackupBusy(true);
     setBackupMessage(null);
     setError(null);
     try {
@@ -303,12 +331,19 @@ export default function SettingsPage({
     } catch (e) {
       setError(String(e));
     } finally {
-      setBackupBusy(false);
+      reportBackupBusy(false);
     }
   }
 
   async function pickBackupToRestore() {
-    setBackupBusy(true);
+    // A new pick replaces whatever was previewed before (M10):
+    // a failed inspect must never leave a previous backup's
+    // preview and Restore button on screen next to an error
+    // about a different file.
+    setBackupPreview(null);
+    setBackupPreviewPath(null);
+    setRawRecoveryOffer(null);
+    reportBackupBusy(true);
     setBackupMessage(null);
     setError(null);
     try {
@@ -318,9 +353,12 @@ export default function SettingsPage({
       setBackupPreview(info);
       setBackupPreviewPath(path);
     } catch (e) {
+      setBackupPreview(null);
+      setBackupPreviewPath(null);
+      setRawRecoveryOffer(null);
       setError(String(e));
     } finally {
-      setBackupBusy(false);
+      reportBackupBusy(false);
     }
   }
 
@@ -328,26 +366,72 @@ export default function SettingsPage({
     if (!backupPreview || !backupPreviewPath) return;
     if (
       !window.confirm(
-        "Restore this backup? Your current journal entries, sessions, captured commands, settings, and attachments will be REPLACED with the backup's contents. Anything created since the backup was made will be lost. A safety copy of your current data is kept in the app's backups folder first.",
+        `Restore this backup? Your current journal entries, sessions, captured commands, settings, and attachments will be REPLACED with the backup's contents (created ${backupPreview.created_at}). Anything created since the backup was made will be lost. A safety copy of your current data is kept in the app's backups folder first.`,
       )
     ) {
       return;
     }
-    setBackupBusy(true);
+    reportBackupBusy(true);
     setBackupMessage(null);
     setError(null);
     try {
       const report: RestoreReport = await api.restoreBackup(backupPreviewPath);
       setBackupPreview(null);
       setBackupPreviewPath(null);
-      setBackupMessage(
-        `Restore complete: data from ${report.restored_from_created_at} is now live${report.migrated_from !== null ? ` (backup schema v${report.migrated_from} migrated to v${report.schema_version})` : ""}. A safety copy of your previous data was kept at ${report.pre_restore_backup_path}.${report.warnings.length > 0 ? ` Warning: ${report.warnings.join(" ")}` : ""}`,
-      );
+      const message = restoreSuccessMessage(report);
+      setBackupMessage(message);
+      onRestoreFinished?.(message, "success");
       onSettingsChanged();
     } catch (e) {
-      setError(String(e));
+      const message = String(e);
+      setError(message);
+      onRestoreFinished?.(message, "error");
+      // Reload the lists from the live database (H1): the restore
+      // may have failed after the live database was recovered to
+      // either the pre-restore or the restored state, and stale
+      // pre-restore data must not keep showing as current.
+      onSettingsChanged();
+      // A safety-backup failure is the one case with a way
+      // forward: the current database is probably damaged, and
+      // the user can explicitly confirm restoring anyway, with a
+      // raw recovery copy kept first (M7).
+      if (message.includes("could not write the pre-restore safety backup")) {
+        setRawRecoveryOffer(backupPreviewPath);
+      }
     } finally {
-      setBackupBusy(false);
+      reportBackupBusy(false);
+    }
+  }
+
+  async function confirmRawRecoveryRestore() {
+    if (!rawRecoveryOffer) return;
+    if (
+      !window.confirm(
+        "Restore without a verified safety backup? Your current data could not be backed up (its database is probably damaged). The app will first keep a raw, unvalidated copy of your current files — this copy is NOT a valid backup file and cannot be restored directly — and then replace your data with the backup. Only continue if you accept that the raw copy is your only record of the current data.",
+      )
+    ) {
+      return;
+    }
+    const path = rawRecoveryOffer;
+    setRawRecoveryOffer(null);
+    reportBackupBusy(true);
+    setBackupMessage(null);
+    setError(null);
+    try {
+      const report: RestoreReport = await api.restoreBackupWithRawRecovery(path);
+      setBackupPreview(null);
+      setBackupPreviewPath(null);
+      const message = restoreSuccessMessage(report);
+      setBackupMessage(message);
+      onRestoreFinished?.(message, "success");
+      onSettingsChanged();
+    } catch (e) {
+      const message = String(e);
+      setError(message);
+      onRestoreFinished?.(message, "error");
+      onSettingsChanged();
+    } finally {
+      reportBackupBusy(false);
     }
   }
 
@@ -412,12 +496,12 @@ export default function SettingsPage({
             type="button"
             className={`btn ${settings.enabled ? "" : "btn-primary"}`}
             onClick={toggleEnabled}
-            disabled={busy}
+            disabled={settingsMutationsDisabled}
           >
             {settings.enabled ? "Disable collection" : "Enable collection"}
           </button>
           {settings.enabled && (
-            <button type="button" className="btn" onClick={togglePaused} disabled={busy}>
+            <button type="button" className="btn" onClick={togglePaused} disabled={settingsMutationsDisabled}>
               {settings.paused ? "Resume collection" : "Pause collection"}
             </button>
           )}
@@ -474,7 +558,7 @@ export default function SettingsPage({
                           type="button"
                           className="btn"
                           onClick={() => install(it.shell)}
-                          disabled={busyShell === it.shell}
+                          disabled={busyShell === it.shell || backupBusy}
                         >
                           Update
                         </button>
@@ -483,7 +567,7 @@ export default function SettingsPage({
                         type="button"
                         className="btn btn-danger"
                         onClick={() => uninstall(it.shell)}
-                        disabled={busyShell === it.shell}
+                        disabled={busyShell === it.shell || backupBusy}
                       >
                         Remove
                       </button>
@@ -493,7 +577,7 @@ export default function SettingsPage({
                       type="button"
                       className="btn btn-primary"
                       onClick={() => install(it.shell)}
-                      disabled={busyShell === it.shell}
+                      disabled={busyShell === it.shell || backupBusy}
                     >
                       Install
                     </button>
@@ -534,7 +618,7 @@ export default function SettingsPage({
               type="button"
               className="btn"
               onClick={() => addPattern("command")}
-              disabled={busy || !newCommandPattern.trim()}
+              disabled={settingsMutationsDisabled || !newCommandPattern.trim()}
             >
               Add
             </button>
@@ -577,7 +661,7 @@ export default function SettingsPage({
               type="button"
               className="btn"
               onClick={() => addPattern("directory")}
-              disabled={busy || !newDirectoryPattern.trim()}
+              disabled={settingsMutationsDisabled || !newDirectoryPattern.trim()}
             >
               Add
             </button>
@@ -634,7 +718,7 @@ export default function SettingsPage({
               type="button"
               className="btn"
               onClick={addIgnorePattern}
-              disabled={busy || !newIgnorePattern.trim()}
+              disabled={settingsMutationsDisabled || !newIgnorePattern.trim()}
             >
               Add
             </button>
@@ -690,7 +774,7 @@ export default function SettingsPage({
               type="button"
               className="btn"
               onClick={() => addImportantPattern("command")}
-              disabled={busy || !newImportantCommand.trim()}
+              disabled={settingsMutationsDisabled || !newImportantCommand.trim()}
             >
               Add
             </button>
@@ -733,7 +817,7 @@ export default function SettingsPage({
               type="button"
               className="btn"
               onClick={() => addImportantPattern("directory")}
-              disabled={busy || !newImportantDirectory.trim()}
+              disabled={settingsMutationsDisabled || !newImportantDirectory.trim()}
             >
               Add
             </button>
@@ -817,12 +901,28 @@ export default function SettingsPage({
             <p className="field-hint">
               File: {backupPreviewPath} ({formatBytes(backupPreview.file_size_bytes)})
             </p>
+            {!backupPreview.schema_compatible && backupPreview.compatibility_note && (
+              <p className="error-box" style={{ marginTop: "8px" }}>
+                {backupPreview.compatibility_note} This backup cannot be restored by this
+                version of the app.
+              </p>
+            )}
+            {backupPreview.schema_compatible && !backupPreview.staged_database_ok && (
+              <p className="error-box" style={{ marginTop: "8px" }}>
+                This backup&apos;s database failed its integrity check. Restoring it will
+                be refused — pick a different backup.
+              </p>
+            )}
             <div className="btn-row">
               <button
                 type="button"
                 className="btn btn-danger"
                 onClick={confirmRestore}
-                disabled={backupBusy}
+                disabled={
+                  backupBusy ||
+                  !backupPreview.schema_compatible ||
+                  !backupPreview.staged_database_ok
+                }
               >
                 Restore this backup
               </button>
@@ -833,6 +933,34 @@ export default function SettingsPage({
                   setBackupPreview(null);
                   setBackupPreviewPath(null);
                 }}
+                disabled={backupBusy}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        {rawRecoveryOffer && (
+          <div className="error-box" style={{ marginTop: "8px" }}>
+            <p>
+              Your current data could not be backed up, so this restore was stopped and
+              your data is untouched. If your current database is damaged, you can restore
+              anyway: the app will first keep a raw, unvalidated copy of your current files
+              (not a valid backup file) and then replace your data with the backup.
+            </p>
+            <div className="btn-row">
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={confirmRawRecoveryRestore}
+                disabled={backupBusy}
+              >
+                Restore anyway — keep a raw copy first
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setRawRecoveryOffer(null)}
                 disabled={backupBusy}
               >
                 Cancel
@@ -864,10 +992,10 @@ export default function SettingsPage({
           </p>
         )}
         <div className="btn-row">
-          <button type="button" className="btn" onClick={drainNow} disabled={busy}>
+          <button type="button" className="btn" onClick={drainNow} disabled={settingsMutationsDisabled}>
             Drain now
           </button>
-          <button type="button" className="btn btn-danger" onClick={clearAll} disabled={busy}>
+          <button type="button" className="btn btn-danger" onClick={clearAll} disabled={settingsMutationsDisabled}>
             Delete all captured commands
           </button>
         </div>
