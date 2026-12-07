@@ -357,14 +357,49 @@ pub fn unlink_entry_from_session(
 }
 
 // -------------------------------------------------------------- attachments
+/// Bridge tauri-plugin-dialog's callback API into an awaitable future.
+///
+/// The dialog must run on the main thread (the plugin posts it there
+/// itself); this future only resolves when the dialog answers, and no
+/// thread ever blocks waiting for it. That is the whole point: the
+/// old `blocking_*` calls ran on the main thread — Tauri executes
+/// synchronous commands there — and blocked the event loop while
+/// waiting for a callback the event loop itself had to deliver, a
+/// deadlock that froze the entire UI (see docs/DECISIONS.md).
+/// `None` means the user cancelled (or dismissed) the dialog; a
+/// genuine dialog failure is indistinguishable from a cancel through
+/// this API, so it is treated the same way — a quiet no-op, never a
+/// silently chosen path. The `Err` arm only fires if the callback
+/// was dropped without ever answering, which the plugin does not do
+/// in normal operation.
+async fn await_dialog<F>(start: F) -> Result<Option<tauri_plugin_dialog::FilePath>, String>
+where
+    F: FnOnce(tokio::sync::oneshot::Sender<Option<tauri_plugin_dialog::FilePath>>),
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    start(tx);
+    rx.await.map_err(|_| {
+        "the file dialog closed without returning a choice — please try again".to_string()
+    })
+}
+
 /// Open the OS file picker and return the chosen file's path, or `None`
 /// when the user cancels. The path is handed to `add_attachment` — the
 /// file itself is only copied into `attachments/` by that command.
-/// Uses tauri-plugin-dialog (see docs/DECISIONS.md).
+/// Uses tauri-plugin-dialog (see docs/DECISIONS.md). Async: the
+/// dialog answers through a callback, so the UI stays responsive
+/// while it is open.
 #[tauri::command]
-pub fn pick_attachment_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_attachment_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let picked = app.dialog().file().blocking_pick_file();
+    let picked = await_dialog(|tx| {
+        app.dialog().file().pick_file(move |p| {
+            let _ = tx.send(p);
+        });
+    })
+    .await?;
     Ok(picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())))
 }
 
@@ -681,8 +716,12 @@ fn home_dir_or_err() -> Result<PathBuf, String> {
 /// name is date-stamped; the backend refuses to overwrite an
 /// existing file, so picking an existing name must be followed by
 /// choosing a new one (the native dialog may also ask first).
+/// Async: the dialog answers through a callback, so the UI stays
+/// responsive while it is open (see `await_dialog`).
 #[tauri::command]
-pub fn pick_backup_destination(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_backup_destination<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let date = crate::db::now_utc();
     let default_name = format!(
@@ -690,34 +729,45 @@ pub fn pick_backup_destination(app: tauri::AppHandle) -> Result<Option<String>, 
         &date[..10],
         crate::backup::BACKUP_FILE_EXTENSION
     );
-    let picked = app
-        .dialog()
-        .file()
-        .set_title("Create TechJournal backup")
-        .set_file_name(default_name)
-        .set_directory(paths::backups_dir())
-        .add_filter(
-            "TechJournal backup",
-            &[crate::backup::BACKUP_FILE_EXTENSION],
-        )
-        .blocking_save_file();
+    let picked = await_dialog(|tx| {
+        app.dialog()
+            .file()
+            .set_title("Create TechJournal backup")
+            .set_file_name(default_name)
+            .set_directory(paths::backups_dir())
+            .add_filter(
+                "TechJournal backup",
+                &[crate::backup::BACKUP_FILE_EXTENSION],
+            )
+            .save_file(move |p| {
+                let _ = tx.send(p);
+            });
+    })
+    .await?;
     Ok(picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())))
 }
 
 /// Open the OS file picker for an existing backup and return the
-/// chosen path, or `None` when the user cancels.
+/// chosen path, or `None` when the user cancels. Async: see
+/// `await_dialog` — the UI stays responsive while the dialog is open.
 #[tauri::command]
-pub fn pick_backup_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_backup_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let picked = app
-        .dialog()
-        .file()
-        .set_title("Restore TechJournal backup")
-        .add_filter(
-            "TechJournal backup",
-            &[crate::backup::BACKUP_FILE_EXTENSION],
-        )
-        .blocking_pick_file();
+    let picked = await_dialog(|tx| {
+        app.dialog()
+            .file()
+            .set_title("Restore TechJournal backup")
+            .add_filter(
+                "TechJournal backup",
+                &[crate::backup::BACKUP_FILE_EXTENSION],
+            )
+            .pick_file(move |p| {
+                let _ = tx.send(p);
+            });
+    })
+    .await?;
     Ok(picked.and_then(|p| p.as_path().map(|path| path.to_string_lossy().to_string())))
 }
 

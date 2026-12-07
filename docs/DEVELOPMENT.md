@@ -146,14 +146,64 @@ runtime libraries for the ones that exist under
 `libgdk-3.so -> libgdk-3.so.0`,
 `libgdk_pixbuf-2.0.so -> libgdk_pixbuf-2.0.so.0`,
 `libdbus-1.so -> libdbus-1.so.3`, `libatk-1.0.so -> libatk-1.0.so.0`.
-The WebKitGTK stack is **not installed at all** on this VM (no
-`libwebkit2gtk-4.1.so.0`, `libsoup-3.0.so.0`,
-`libjavascriptcoregtk-4.1.so.0`, or `libayatana-appindicator3.so.1`
-anywhere on disk), so those four are **empty stub shared objects**
-(`cc -shared -x c /dev/null -o lib<name>.so`) — the linker only needs
-the names, since `RUSTFLAGS` passes
-`-Wl,--unresolved-symbols=ignore-all` and no test code calls into
-them. In Milestone 2 the GUI was run
+The same holds for the rest of the stack: the runtime libraries
+`libjavascriptcoregtk-4.1.so.0`, `libsoup-3.0.so.0`, and
+`libayatana-appindicator3.so.1` are all installed under
+`/usr/lib/x86_64-linux-gnu/` (or `/lib/x86_64-linux-gnu/`), so
+those are symlinks to the real files too — only `libwebkit2gtk-4.1`
+itself is missing from the image. (An earlier version of this
+paragraph claimed the whole WebKitGTK stack was absent and those
+four were empty stubs; that was wrong — the stubs were only ever
+needed for `libwebkit2gtk-4.1`.)
+
+`libwebkit2gtk-4.1-0` cannot be installed with apt: the image pins
+mesa packages in a half-upgraded state (`libegl-mesa0` wants
+`libgbm1`/`mesa-libgallium` 25.2.8-0ubuntu0.24.04.2 while .5 is
+installed, so apt refuses). For a real app launch, extract the
+packages without installing them and point the loader at the
+extracted tree:
+
+```sh
+mkdir -p /tmp/webkit-root && cd /tmp
+for pkg in libwebkit2gtk-4.1-0 libgstreamer-gl1.0-0 libegl1 \
+  libegl-mesa0 mesa-libgallium=25.2.8-0ubuntu0.24.04.2 \
+  libgbm1=25.2.8-0ubuntu0.24.04.2; do
+  apt-get download "$pkg" && dpkg-deb -x ${pkg%%=*}_*.deb /tmp/webkit-root/
+done
+```
+
+The mesa libraries must be a consistent set: mixing the extracted
+`.2` `libgallium` with the installed `.5` `libgbm` breaks EGL
+initialisation (`Could not create default EGL display`), so the
+`.2` `libgbm1` is extracted too and the extracted tree takes
+precedence at runtime (`LD_LIBRARY_PATH=/tmp/webkit-root/usr/lib/x86_64-linux-gnu`).
+WebKit's helper processes live in the extracted tree as well, so
+either symlink them into place:
+
+```sh
+mkdir -p /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1
+for f in /tmp/webkit-root/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/*; do
+  ln -sf "$f" /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/
+done
+ln -sf /tmp/webkit-root/usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0 \
+  /usr/lib/x86_64-linux-gnu/libwebkit2gtk-4.1.so.0
+ln -sf /tmp/webkit-root/usr/lib/x86_64-linux-gnu/libgstgl-1.0.so.0 \
+  /usr/lib/x86_64-linux-gnu/libgstgl-1.0.so.0
+ldconfig
+```
+
+and run the app under Xvfb with software rendering (no GPU here):
+
+```sh
+Xvfb :99 -screen 0 1280x800x24 &
+DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+  TECHJOURNAL_DATA_DIR=/tmp/tj-dialog-test \
+  ./src-tauri/target/debug/tech-journal
+```
+
+(`WEBKIT_EXEC_PATH` does not redirect the helper lookup in this
+WebKitGTK build, so the symlinks above are the working route.)
+In Milestone 2 the GUI was run
 under Xvfb on this VM and 7 real screenshots were obtained in
 `docs/screenshots-m2/`; the built frontend was also verified by serving
 `dist/` with `vite preview` and fetching the HTML/JS with `curl`. macOS launch

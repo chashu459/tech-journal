@@ -26,6 +26,10 @@ thiserror = "2"
 dirs = "6"
 sha2 = "0.11.3"
 tauri-plugin-dialog = "2.9.0"
+# tokio is already in the tree via tauri; the direct dependency only
+# covers the `sync` feature used to bridge dialog callbacks (see
+# commands.rs `await_dialog`). No new crate in the build graph.
+tokio = { version = "1", features = ["sync"] }
 # tempfile was a dev-dependency until Backup & Restore: creating and
 # restoring backups stages files in temporary directories at runtime
 # (never in the live data directory), so it is a real dependency now.
@@ -33,6 +37,10 @@ tauri-plugin-dialog = "2.9.0"
 tempfile = "3"
 
 [dev-dependencies]
+# The dialog-command tests drive the real commands through a mock
+# Tauri app (tauri::test). The "test" feature only exposes the test
+# helpers; it adds no new crate to the build graph.
+tauri = { version = "2", features = ["test"] }
 
 [profile.release]
 lto = true

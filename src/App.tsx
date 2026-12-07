@@ -8,7 +8,7 @@ import PlaceholderPage from "./components/PlaceholderPage";
 import SessionDetail from "./components/SessionDetail";
 import SessionEditor from "./components/SessionEditor";
 import SessionsPage from "./components/SessionsPage";
-import SettingsPage from "./components/SettingsPage";
+import SettingsPage, { type BackupBusyPhase } from "./components/SettingsPage";
 import Sidebar, { SECTION_LABELS, type Section } from "./components/Sidebar";
 import Toast, { type ToastData } from "./components/Toast";
 import { api } from "./lib/api";
@@ -96,6 +96,16 @@ export default function App() {
    * cannot wander mid-restore and lose the result — and the
    * result notice below survives Settings unmounting. */
   const [backupBusy, setBackupBusy] = useState(false);
+  /** Which stage the backup/restore is in (dialog-hang fix): while
+   * the file dialog is open no data operation is running yet, so
+   * the overlay says so instead of claiming work is in progress. */
+  const [backupBusyPhase, setBackupBusyPhase] =
+    useState<BackupBusyPhase>("working");
+
+  function handleBackupBusyChange(busy: boolean, phase?: BackupBusyPhase) {
+    setBackupBusy(busy);
+    if (phase !== undefined) setBackupBusyPhase(phase);
+  }
   /** Bumped only when a restore finishes (success or failure):
    * the live database may have changed underneath an open detail
    * view, so details reload from it (M11). Kept separate from
@@ -506,10 +516,15 @@ export default function App() {
             className="card"
             style={{ padding: "24px", maxWidth: "420px", textAlign: "center" }}
           >
-            <strong>Backup or restore in progress — please wait.</strong>
+            <strong>
+              {backupBusyPhase === "picking"
+                ? "Choose a file in the dialog."
+                : "Backup or restore in progress — please wait."}
+            </strong>
             <p style={{ marginTop: "8px" }}>
-              Do not close the app until it finishes. Your data is being replaced or
-              verified.
+              {backupBusyPhase === "picking"
+                ? "The file dialog is open — pick a location to continue, or close it to cancel. Nothing has changed yet."
+                : "Do not close the app until it finishes. Your data is being replaced or verified."}
             </p>
           </div>
         </div>
@@ -736,7 +751,7 @@ export default function App() {
             queuedCount={queuedCount}
             loadError={collectionError}
             onSettingsChanged={refreshAll}
-            onBackupBusyChange={setBackupBusy}
+            onBackupBusyChange={handleBackupBusyChange}
             onRestoreFinished={handleRestoreFinished}
           />
         )}

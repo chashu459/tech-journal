@@ -1888,3 +1888,91 @@ After a session closes, its commands can be organized into groups (e.g. "Initial
 - **Change record** = an attempted modification + its result.
 
 Groups do not turn into entries, sessions do not imply success, and automatic association does not create narrative. The four stay separate in the schema, the backend, and the UI.
+
+## Decisions made in the Backup/Restore dialog-hang fix (2026-12-07)
+
+### Why the async dialog API: the blocking call deadlocked the main thread
+
+End-to-end validation (2026-12-06) found "Create Backup" reproducibly
+froze the whole UI in the headless VM: no dialog, no file, no error, UI
+dead until killed. Root cause, established from the tauri-plugin-dialog
+2.9.0 / rfd 0.18.0 / tauri 2.13.0 sources: Tauri 2 executes synchronous
+`#[tauri::command]` functions on the **main thread**, and the plugin's
+`blocking_fn!` macro calls the non-blocking dialog API (which posts the
+dialog work to the main thread) and then blocks the calling thread on
+`rx.recv()`. On the main thread that is a deadlock — the event loop is
+blocked waiting for a callback only the event loop can deliver.
+
+The fix replaces all `blocking_*` dialog calls with the plugin's
+callback API bridged into an awaitable future:
+
+- `await_dialog` (`src-tauri/src/commands.rs`) wraps a plugin call that
+  takes a callback (`save_file(f)` / `pick_file(f)`) in a
+  `tokio::sync::oneshot` channel and awaits it. The dialog runs on the
+  main thread; the future only resolves when it answers; no thread ever
+  blocks. `Err` only if the callback is dropped without answering.
+- All three dialog commands are now `async fn`: `pick_backup_destination`,
+  `pick_backup_file`, `pick_attachment_file`. No `blocking_*` dialog call
+  remains anywhere in the app (verified by grep). `tokio` (sync feature)
+  was added as a direct dependency; it was already in the lockfile via
+  tauri, so no new crate entered the build graph.
+- The three commands are generic over `R: tauri::Runtime` so the dialog
+  tests can drive the real commands through a mock app
+  (`src-tauri/tests/dialog_commands.rs`).
+
+### What happens on dialog failure, and what never happens
+
+- **Cancellation is a quiet no-op.** rfd returns `Option<FilePath>`,
+  and `None` conflates user cancellation with dialog failure — the
+  plugin exposes no way to distinguish them. The fix treats `None` as
+  cancellation: no error banner, busy state cleared, nothing chosen.
+  This is a documented limitation, not a bug we can fix at our layer.
+- **A genuine dialog failure** (the callback dropped without answering)
+  surfaces as an error naming the dialog ("Failed to open the save
+  dialog") and the operation can be retried — the UI never retries
+  silently and never falls back to a default path.
+- **Never silently choose a backup path.** No default destination is
+  ever invented; if the user closes the dialog without picking, no
+  backup is created and no restore is attempted.
+
+### Picking is not working: the busy overlay names the phase
+
+The file dialog is not an operation yet — no data is read or replaced
+while the user is still choosing a file — so the app-wide overlay now
+names the phase instead of claiming work is in progress
+(`BackupBusyPhase = "picking" | "working"` in `SettingsPage.tsx` /
+`App.tsx`). While picking, the Create Backup button reads "Waiting for
+dialog…" and the overlay says the file dialog is open and nothing has
+changed yet; once a path is chosen it switches to "Working…" /
+"Backup or restore in progress".
+
+### Overlapping operations cannot be launched
+
+`backupOpRef` (a ref set synchronously at handler entry, released in
+`finally`) guards all four backup/restore handlers
+(`createBackup`, `pickBackupToRestore`, `confirmRestore`,
+`confirmRawRecoveryRestore`), so at most one backup/restore operation
+can ever be in flight even if a second click lands before React
+re-renders and disables the buttons. The guard is synchronous (a ref,
+not state) precisely because state updates are not immediate.
+
+### Verification limits (honest statement)
+
+- The async commands are verified end-to-end through the real plugin
+  and the real GTK dialog in `src-tauri/tests/dialog_commands.rs`
+  (mock app + `xdotool` dismissal; environment-gated to an X display,
+  passes vacuously elsewhere). A probe also confirmed the GTK save
+  dialog opens and resolves on cancel in this environment.
+- The original freeze cannot be reproduced or re-verified in the real
+  app on this VM: its EGL stack is broken below the app
+  (`eglGetDisplay` fails with `EGL_BAD_PARAMETER` even for the
+  surfaceless platform, before any driver loads, with a consistent
+  mesa set), so the WebKit web process never starts and the app stays
+  blank. The dialog fix therefore still needs verification in the real
+  app on a normal desktop/macOS — the smoke tests (stubbed backend)
+  and the Rust suite are the verification so far. The dialog backend
+  itself is gtk3 (the plugin's default feature), not xdg-portal: the
+  portal is only used when the plugin's `xdg-portal` feature is
+  enabled, which it is not — so the validation's "portal failure"
+  premise was wrong, and the headless error path (dialog genuinely
+  failing) is not reproducible here either.

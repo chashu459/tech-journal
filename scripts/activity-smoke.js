@@ -506,9 +506,20 @@ async function main() {
             }
             case "clear_command_activity": { const n = tj.commands.length; tj.commands = []; return n; }
             // --- backup & restore (stubbed: no real files involved)
-            case "pick_backup_destination": return "/Users/chashu/backups/techjournal-backup-2026-12-06.tjbackup";
+            // slowNextPickMs holds the "dialog" open so the picking
+            // phase is observable; cancelNextPick makes the next
+            // pick return null once, like a user cancelling it.
+            case "pick_backup_destination": {
+              await slowNext("slowNextPickMs");
+              if (tj.cancelNextPick) { tj.cancelNextPick = false; return null; }
+              return "/Users/chashu/backups/techjournal-backup-2026-12-06.tjbackup";
+            }
             case "create_backup": return { path: args.destination, created_at: "2026-12-06T10:00:00Z", schema_version: 9, database_size_bytes: 123456, attachment_count: 2, attachment_bytes: 7890, queue_included: true, orphaned_attachment_files: 0, total_size_bytes: 131346 };
-            case "pick_backup_file": return "/Users/chashu/backups/techjournal-backup-2026-12-06.tjbackup";
+            case "pick_backup_file": {
+              await slowNext("slowNextPickMs");
+              if (tj.cancelNextPick) { tj.cancelNextPick = false; return null; }
+              return "/Users/chashu/backups/techjournal-backup-2026-12-06.tjbackup";
+            }
             case "inspect_backup": return { format_version: 1, app_version: "0.1.0", schema_version: 9, created_at: "2026-12-06T10:00:00Z", database_size_bytes: 123456, attachment_count: 2, attachment_bytes: 7890, queue_included: true, queue_size_bytes: 120, total_size_bytes: 131346, record_counts: { journal_entries: 4, experiment_sessions: 3, command_activity: 110 }, file_size_bytes: 132000, schema_compatible: true, compatibility_note: null, staged_database_ok: true };
             case "restore_backup": tj.restored = true; return { schema_version: 9, migrated_from: null, restored_from_created_at: "2026-12-06T10:00:00Z", attachment_count: 2, record_counts: { journal_entries: 4 }, pre_restore_backup_path: "/Users/chashu/Library/Application Support/TechJournal/backups/pre-restore-backup.tjbackup", warnings: [] };
             case "list_journal_entries_filtered": return tj.entries;
@@ -1568,12 +1579,47 @@ async function main() {
     const backupSection = page.locator(".settings-section", { hasText: "Backup and Restore" });
     check("backup section explains what is included", (await backupSection.textContent()).includes("journal entries and tags"));
     check("backup section warns backups are not encrypted", /not encrypted/.test(await backupSection.textContent()));
+    // Picking phase (dialog-hang fix): hold the stubbed dialog open
+    // and check the overlay names the phase instead of claiming
+    // work is in progress — then that one click opens one dialog.
+    await page.evaluate(() => { window.__tj.slowNextPickMs = 800; });
+    const picksBefore = await page.evaluate(() => window.__tj.calls.pick_backup_destination || 0);
     await backupSection.getByRole("button", { name: "Create Backup" }).click();
+    await page.waitForFunction(
+      () => document.body.textContent.includes("Choose a file in the dialog."),
+      null, { timeout: 5000 },
+    );
+    check("picking overlay names the dialog phase", true);
+    check("picking button says waiting for dialog", (await backupSection.getByRole("button", { name: "Waiting for dialog…" }).count()) === 1);
+    // A second click dispatched while the dialog is open must not
+    // open another dialog (the in-flight ref guard).
+    await page.evaluate(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) => b.textContent.includes("Waiting for dialog"));
+      if (btn) btn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
     await page.waitForFunction(
       () => document.querySelector("main").textContent.includes("Backup created and verified"),
       null, { timeout: 5000 },
     );
     check("create backup reports the verified file", true);
+    check(
+      "one click opens one backup dialog",
+      (await page.evaluate(() => window.__tj.calls.pick_backup_destination || 0)) === picksBefore + 1,
+      `picks ${await page.evaluate(() => window.__tj.calls.pick_backup_destination || 0)}`,
+    );
+    // Cancelling the dialog is a quiet no-op: no error, busy state
+    // cleared, button usable again.
+    await page.evaluate(() => { window.__tj.cancelNextPick = true; });
+    await backupSection.getByRole("button", { name: "Create Backup" }).click();
+    await page.waitForFunction(
+      () => !document.querySelector(".backup-busy-overlay"),
+      null, { timeout: 5000 },
+    );
+    check(
+      "cancelled backup dialog is a quiet no-op",
+      (await backupSection.locator(".error-box").count()) === 0 &&
+        await backupSection.getByRole("button", { name: "Create Backup" }).isEnabled(),
+    );
     await backupSection.getByRole("button", { name: "Restore Backup…" }).click();
     await page.waitForFunction(
       () => document.querySelector("main").textContent.includes("4 journal entries"),

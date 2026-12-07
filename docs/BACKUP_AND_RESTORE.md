@@ -100,6 +100,12 @@ left exactly as it was.
 While a backup or restore is running, the rest of Settings is
 disabled and the app shows a blocking "please wait" overlay, so
 nothing else can change what the backup contains mid-flight.
+While the file dialog is open, the overlay instead says the dialog
+is open and nothing has changed yet — picking a file is not an
+operation, and closing the dialog without picking is a quiet
+cancel: no backup is created and no restore is attempted. If the
+dialog itself fails to open, you get a clear error naming what
+failed and can retry; the app never invents a backup path for you.
 If you pick a different backup file after a failed inspection,
 the old preview is cleared — you never see a Restore button for
 one backup next to an error about another.

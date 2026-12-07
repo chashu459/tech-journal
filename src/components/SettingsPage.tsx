@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { api } from "../lib/api";
 import type {
   BackupInfo,
@@ -8,6 +8,12 @@ import type {
   RestoreReport,
   ShellIntegrationStatus,
 } from "../lib/types";
+
+/** Which stage a backup/restore operation is in. The file dialog is
+ * not an operation yet — no data is being read or replaced while the
+ * user is still choosing a file — so the app-wide overlay says so
+ * instead of claiming work is in progress (dialog-hang fix). */
+export type BackupBusyPhase = "picking" | "working";
 
 interface SettingsPageProps {
   settings: CollectionSettings | null;
@@ -21,7 +27,7 @@ interface SettingsPageProps {
    * app-wide and its result can survive this page unmounting
    * (M11). Both are optional: the page also shows its own local
    * message while it is mounted. */
-  onBackupBusyChange?: (busy: boolean) => void;
+  onBackupBusyChange?: (busy: boolean, phase?: BackupBusyPhase) => void;
   onRestoreFinished?: (message: string, kind: "success" | "error") => void;
 }
 
@@ -56,6 +62,13 @@ export default function SettingsPage({
   const [newIgnorePattern, setNewIgnorePattern] = useState("");
   const [drainInfo, setDrainInfo] = useState<QueueDrainReport | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
+  const [backupPhase, setBackupPhase] = useState<BackupBusyPhase>("working");
+  /** Synchronous in-flight guard (dialog-hang fix): the buttons are
+   * disabled while `backupBusy`, but React re-renders after the first
+   * click — a second click landing before that re-render could open
+   * a second dialog. This ref is set synchronously at handler entry,
+   * so at most one backup/restore operation can ever be in flight. */
+  const backupOpRef = useRef(false);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
   const [backupPreview, setBackupPreview] = useState<BackupInfo | null>(null);
   const [backupPreviewPath, setBackupPreviewPath] = useState<string | null>(null);
@@ -71,9 +84,19 @@ export default function SettingsPage({
    * inconsistent contents. */
   const settingsMutationsDisabled = busy || backupBusy;
 
-  function reportBackupBusy(next: boolean) {
+  function reportBackupBusy(next: boolean, phase: BackupBusyPhase = "working") {
+    setBackupPhase(phase);
     setBackupBusy(next);
-    onBackupBusyChange?.(next);
+    onBackupBusyChange?.(next, phase);
+  }
+
+  /** Claim the single backup/restore slot. Returns false when an
+   * operation is already in flight — the caller must return at once
+   * without touching any state. Released in the handler's `finally`. */
+  function beginBackupOp(): boolean {
+    if (backupOpRef.current) return false;
+    backupOpRef.current = true;
+    return true;
   }
 
   useEffect(() => {
@@ -318,12 +341,17 @@ export default function SettingsPage({
   }
 
   async function createBackup() {
-    reportBackupBusy(true);
+    if (!beginBackupOp()) return;
+    // The dialog is async now: the UI stays responsive while it is
+    // open, so the phase is "picking" until a path is chosen — no
+    // data operation is running yet.
+    reportBackupBusy(true, "picking");
     setBackupMessage(null);
     setError(null);
     try {
       const destination = await api.pickBackupDestination();
       if (!destination) return; // User cancelled the dialog.
+      reportBackupBusy(true, "working");
       const report: BackupReport = await api.createBackup(destination);
       setBackupMessage(
         `Backup created and verified: ${report.path} — ${report.attachment_count} ${report.attachment_count === 1 ? "attachment" : "attachments"}, ${formatBytes(report.total_size_bytes)} total${report.queue_included ? ", including commands still waiting in the queue" : ""}${report.orphaned_attachment_files > 0 ? `. Note: ${report.orphaned_attachment_files} unreferenced file(s) in the attachments folder were not included` : ""}. Store it somewhere safe — it is not encrypted.`,
@@ -331,11 +359,13 @@ export default function SettingsPage({
     } catch (e) {
       setError(String(e));
     } finally {
+      backupOpRef.current = false;
       reportBackupBusy(false);
     }
   }
 
   async function pickBackupToRestore() {
+    if (!beginBackupOp()) return;
     // A new pick replaces whatever was previewed before (M10):
     // a failed inspect must never leave a previous backup's
     // preview and Restore button on screen next to an error
@@ -343,12 +373,13 @@ export default function SettingsPage({
     setBackupPreview(null);
     setBackupPreviewPath(null);
     setRawRecoveryOffer(null);
-    reportBackupBusy(true);
+    reportBackupBusy(true, "picking");
     setBackupMessage(null);
     setError(null);
     try {
       const path = await api.pickBackupFile();
       if (!path) return; // User cancelled the dialog.
+      reportBackupBusy(true, "working");
       const info = await api.inspectBackup(path);
       setBackupPreview(info);
       setBackupPreviewPath(path);
@@ -358,6 +389,7 @@ export default function SettingsPage({
       setRawRecoveryOffer(null);
       setError(String(e));
     } finally {
+      backupOpRef.current = false;
       reportBackupBusy(false);
     }
   }
@@ -371,7 +403,8 @@ export default function SettingsPage({
     ) {
       return;
     }
-    reportBackupBusy(true);
+    if (!beginBackupOp()) return;
+    reportBackupBusy(true, "working");
     setBackupMessage(null);
     setError(null);
     try {
@@ -399,6 +432,7 @@ export default function SettingsPage({
         setRawRecoveryOffer(backupPreviewPath);
       }
     } finally {
+      backupOpRef.current = false;
       reportBackupBusy(false);
     }
   }
@@ -412,9 +446,10 @@ export default function SettingsPage({
     ) {
       return;
     }
+    if (!beginBackupOp()) return;
     const path = rawRecoveryOffer;
     setRawRecoveryOffer(null);
-    reportBackupBusy(true);
+    reportBackupBusy(true, "working");
     setBackupMessage(null);
     setError(null);
     try {
@@ -431,6 +466,7 @@ export default function SettingsPage({
       onRestoreFinished?.(message, "error");
       onSettingsChanged();
     } finally {
+      backupOpRef.current = false;
       reportBackupBusy(false);
     }
   }
@@ -884,7 +920,11 @@ export default function SettingsPage({
             onClick={createBackup}
             disabled={backupBusy}
           >
-            {backupBusy ? "Working…" : "Create Backup"}
+            {backupBusy
+              ? backupPhase === "picking"
+                ? "Waiting for dialog…"
+                : "Working…"
+              : "Create Backup"}
           </button>
           <button
             type="button"
