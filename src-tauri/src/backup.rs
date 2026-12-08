@@ -679,7 +679,10 @@ pub fn check_database_file(path: &Path) -> Result<(i64, BTreeMap<String, i64>), 
 }
 
 /// Expected tables and required columns for the current schema
-/// version, derived from migrations 0001–0010. FTS5 shadow tables
+/// version, derived from migrations 0001–0011. Migration 0011 only
+/// changes the session status CHECK (`in_progress`/`ended`) and maps
+/// old terminal statuses — the tables and columns are the same as
+/// v10, so this list is unchanged from it. FTS5 shadow tables
 /// are excluded (derived from the domain tables by triggers).
 /// `schema_migrations` itself is listed: a database that claims a
 /// schema version must have the table that records it.
@@ -690,7 +693,7 @@ pub fn check_database_file(path: &Path) -> Result<(i64, BTreeMap<String, i64>), 
 /// migration (M4): an older backup legitimately lacks the newest
 /// tables until the migration runner has created them, so checking
 /// before migration would reject every older backup.
-pub const EXPECTED_SCHEMA_V10: &[(&str, &[&str])] = &[
+pub const EXPECTED_SCHEMA_V11: &[(&str, &[&str])] = &[
     (
         "devices",
         &[
@@ -934,7 +937,7 @@ pub fn validate_schema_shape(path: &Path) -> Result<(), String> {
 pub fn validate_schema_shape_conn(conn: &rusqlite::Connection) -> Result<(), String> {
     let mut missing_tables: Vec<&str> = Vec::new();
     let mut missing_columns: Vec<String> = Vec::new();
-    for (table, columns) in EXPECTED_SCHEMA_V10 {
+    for (table, columns) in EXPECTED_SCHEMA_V11 {
         let mut stmt = conn
             .prepare("SELECT name FROM pragma_table_info(?1)")
             .map_err(|e| format!("could not inspect staged database schema: {e}"))?;

@@ -5,10 +5,27 @@
 // a display string; nothing here ever re-serialises to UTC except the
 // datetime-local converters used by the editor.
 
-/** Parse a stored UTC ISO string into a Date (local-time rendering). */
+/**
+ * Parse a stored UTC ISO string into a Date (local-time rendering).
+ *
+ * The backend always writes a trailing `Z`, but a legacy or
+ * hand-built row may lack any timezone designator — and `new
+ * Date("2026-12-04T20:00:00")` parses that as LOCAL time, which
+ * would display the instant shifted by the timezone offset (and
+ * could move it to the wrong calendar day). So a string with no
+ * `Z` or numeric offset is treated as UTC: a space separator is
+ * normalised to `T` and `Z` is appended. Strings that already
+ * carry a designator pass through untouched.
+ */
 export function parseStored(iso: string | null | undefined): Date | null {
   if (!iso) return null;
-  const d = new Date(iso);
+  const trimmed = iso.trim();
+  const noDesignator =
+    /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(trimmed);
+  const normalized = noDesignator
+    ? `${trimmed.replace(" ", "T")}Z`
+    : trimmed;
+  const d = new Date(normalized);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 

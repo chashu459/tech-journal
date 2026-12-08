@@ -107,7 +107,7 @@ pub fn seed_icloud_scenario(db: &Db) -> Result<SeedReport> {
                         .to_string(),
                 ),
                 description: Some("Investigated supported options, tried a manual move, then used a directory junction.".to_string()),
-                status: Some("successful".to_string()),
+                status: Some("ended".to_string()),
                 started_at: Some("2026-11-15T13:00:00Z".to_string()),
                 completed_at: Some("2026-11-15T15:00:00Z".to_string()),
                 outcome: Some("Junction created; iCloud Photos syncing from D:.".to_string()),

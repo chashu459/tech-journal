@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
-import { commandMatchesIgnore, firstCommandToken, matchesTokenPrefix } from "../lib/commandTokens";
-import { formatDate, formatTime, localDayKey } from "../lib/dates";
+import { commandMatchesIgnore } from "../lib/commandTokens";
+import { formatDate, localDayKey } from "../lib/dates";
 import {
   entryTypeLabel,
   sessionStatusLabel,
@@ -11,6 +11,7 @@ import {
   type QueueDrainReport,
 } from "../lib/types";
 import CommandDetail from "./CommandDetail";
+import CommandRow from "./CommandRow";
 import EmptyState from "./EmptyState";
 
 const PAGE_SIZE = 100;
@@ -161,16 +162,6 @@ export default function ActivityPage({
   // synchronously before the first await and released in finally.
   const createInFlightRef = useRef(false);
 
-  // Block / ignore panel for the current selection: which action
-  // the toolbar opened, the draft pattern, and the save state.
-  // The panel is the confirmation step — it names the exact
-  // pattern and shows what it would match before anything is
-  // persisted. Mutually exclusive with the link/create panels.
-  type ActionKind = "block-command" | "block-directory" | "ignore-command";
-  const [actionKind, setActionKind] = useState<ActionKind | null>(null);
-  const [actionDraft, setActionDraft] = useState("");
-  const [actionBusy, setActionBusy] = useState(false);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [starBusyId, setStarBusyId] = useState<string | null>(null);
 
   // Debounce the search box: the filter — and therefore the reload
@@ -408,7 +399,6 @@ export default function ActivityPage({
   async function openLinkPanel(kind: LinkKind) {
     const requestId = ++linkRequestRef.current;
     setCreateOpen(false);
-    setActionKind(null);
     setLinkKind(kind);
     setLinkSearch("");
     setLinkTargetId("");
@@ -445,25 +435,11 @@ export default function ActivityPage({
    * link panel closes — the two panels are mutually exclusive. */
   function openCreatePanel() {
     setLinkKind(null);
-    setActionKind(null);
     setCreateOpen(true);
     setCreateTitle("");
     setCreateDescription("");
     setLinkNotice(null);
-    setActionNotice(null);
     setError(null);
-  }
-
-  /** Directory-boundary match (M7), mirroring
-   * `matches_directory_pattern` in the Rust backend: an exact match
-   * or a descendant — a sibling sharing a prefix must not match. A
-   * trailing slash on the pattern is ignored; "/" matches every
-   * absolute path. Case-sensitive, like the hooks. */
-  function matchesDirectoryPattern(dir: string, pattern: string): boolean {
-    if (pattern === "") return false;
-    const pat = pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
-    if (pat === "") return dir.startsWith("/");
-    return dir === pat || dir.startsWith(`${pat}/`) || dir.startsWith(`${pat}\\`);
   }
 
   /** Star or unstar one command from its row. The toggle is a
@@ -482,127 +458,6 @@ export default function ActivityPage({
       setError(String(e));
     } finally {
       setStarBusyId(null);
-    }
-  }
-
-  /** The selected rows, and their common working directory.
-   * "Meaningful common working directory" means: every selected
-   * command has a working directory, and they are all the same
-   * non-empty value. Anything else — a missing directory, or two
-   * different ones — is not meaningful, and directory blocking is
-   * not offered for that selection. */
-  const selectedRows = useMemo(
-    () => rows.filter((r) => selectedIds.has(r.id)),
-    [rows, selectedIds],
-  );
-  const commonDirectory = useMemo(() => {
-    if (selectedRows.length === 0) return null;
-    const first = selectedRows[0].working_directory;
-    if (first === null || first === "") return null;
-    return selectedRows.every((r) => r.working_directory === first) ? first : null;
-  }, [selectedRows]);
-
-  /** Open the block / ignore panel for the current selection, with
-   * a prefill that matches the action. Block command prefills the
-   * full text for a single selection (substring matching makes it
-   * the precise pattern) and is blank for several — concatenating
-   * several commands into one pattern would be nonsense. Ignore
-   * prefills the first token (the executable), because under
-   * token-prefix matching the full text would hide only that exact
-   * invocation. Block directory prefills the common working
-   * directory. The link/create panels close. */
-  function openActionPanel(kind: ActionKind) {
-    setLinkKind(null);
-    setCreateOpen(false);
-    setActionKind(kind);
-    setActionNotice(null);
-    setError(null);
-    if (kind === "block-command") {
-      setActionDraft(
-        selectedRows.length === 1 ? selectedRows[0].command_text : "",
-      );
-    } else if (kind === "block-directory") {
-      setActionDraft(commonDirectory ?? "");
-    } else {
-      setActionDraft(
-        selectedRows.length === 1
-          ? firstCommandToken(selectedRows[0].command_text)
-          : "",
-      );
-    }
-  }
-
-  /** How many of the loaded commands this draft would affect,
-   * under the matching that action actually uses — substring for
-   * block command, directory-boundary for block directory,
-   * token-prefix for ignore. The current selection is counted too:
-   * it is the example the user is looking at. */
-  function actionPreview(kind: ActionKind, pattern: string) {
-    if (!pattern) return { count: 0, example: null as string | null };
-    const matched = rows.filter((c) =>
-      kind === "block-command"
-        ? c.command_text.includes(pattern)
-        : kind === "block-directory"
-          ? matchesDirectoryPattern(c.working_directory ?? "", pattern)
-          : matchesTokenPrefix(c.command_text, pattern),
-    );
-    const other = matched.find((c) => !selectedIds.has(c.id));
-    return { count: matched.length, example: other?.command_text ?? null };
-  }
-
-  /** Persist the block / ignore rule the panel drafts. Settings
-   * are re-read first, so a pattern added elsewhere is not
-   * overwritten and an already-listed pattern is reported instead
-   * of duplicated. The selection is kept — the rule affects
-   * future collection (block) or the list filter (ignore), not the
-   * selected rows themselves. */
-  async function confirmAction() {
-    if (!actionKind) return;
-    const value = actionDraft.trim();
-    if (!value) return;
-    setActionBusy(true);
-    setError(null);
-    try {
-      const settings = await api.getCollectionSettings();
-      if (actionKind === "block-command" || actionKind === "block-directory") {
-        const isCommand = actionKind === "block-command";
-        const existing = isCommand
-          ? settings.exclude_commands
-          : settings.exclude_directories;
-        if (existing.includes(value)) {
-          setActionNotice(`“${value}” is already in the blocklist.`);
-          setActionKind(null);
-          return;
-        }
-        await api.setCollectionExclusions(
-          isCommand ? [...settings.exclude_commands, value] : settings.exclude_commands,
-          isCommand ? settings.exclude_directories : [...settings.exclude_directories, value],
-        );
-        setActionNotice(
-          `Added to the blocklist — future commands ${
-            isCommand ? `containing “${value}”` : `under “${value}”`
-          } won't be collected. Commands already captured are unchanged.`,
-        );
-        onChanged();
-      } else {
-        if (settings.ignore_commands.includes(value)) {
-          setActionNotice(`“${value}” is already in the ignore list.`);
-          setActionKind(null);
-          return;
-        }
-        await api.setIgnorePatterns([...settings.ignore_commands, value]);
-        setActionNotice(
-          `Added to the ignore list — commands starting with “${value}” stay stored but are hidden from the normal Activity view. Use “Show ignored” in Activity to see them again.`,
-        );
-        await refreshIgnorePatterns();
-        await load(0, false);
-        onChanged();
-      }
-      setActionKind(null);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setActionBusy(false);
     }
   }
 
@@ -690,12 +545,19 @@ export default function ActivityPage({
       <CommandDetail
         commandId={selectedId}
         devicesById={devicesById}
+        previewRows={rows}
+        ignorePatterns={ignorePatterns}
         onBack={() => {
           setSelectedId(null);
         }}
         onDeleted={() => {
           setSelectedId(null);
           load(0, false);
+          onChanged();
+        }}
+        onChanged={() => {
+          void refreshIgnorePatterns();
+          void load(0, false);
           onChanged();
         }}
       />
@@ -771,7 +633,6 @@ export default function ActivityPage({
       })()}
 
       {linkNotice && <p className="status-line">{linkNotice}</p>}
-      {actionNotice && <p className="status-line">{actionNotice}</p>}
 
       <div className="filter-bar">
         <input
@@ -934,35 +795,10 @@ export default function ActivityPage({
                 >
                   Create session…
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => openActionPanel("block-command")}
-                  disabled={busy}
-                >
-                  Block command…
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => openActionPanel("block-directory")}
-                  disabled={busy || commonDirectory === null}
-                  title={
-                    commonDirectory === null
-                      ? "Directory blocking needs all selected commands to share one working directory"
-                      : undefined
-                  }
-                >
-                  Block directory…
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => openActionPanel("ignore-command")}
-                  disabled={busy}
-                >
-                  Ignore command…
-                </button>
+                <span className="field-hint">
+                  Block or ignore a command from its detail view — open a command to
+                  manage the rules that match it.
+                </span>
                 {hasMore && (
                   <span className="field-hint">
                     Only loaded commands are selected — Show more loads the rest.
@@ -1118,194 +954,26 @@ export default function ActivityPage({
             </section>
           )}
 
-          {actionKind && selectedCount > 0 && (
-            <section
-              className="lifecycle-panel"
-              aria-label={
-                actionKind === "ignore-command"
-                  ? "Ignore selected commands"
-                  : "Block selected commands"
-              }
-            >
-              <h3>
-                {actionKind === "block-command"
-                  ? `Block ${selectedCount} ${selectedCount === 1 ? "command" : "commands"} from future collection`
-                  : actionKind === "block-directory"
-                    ? `Block directory “${commonDirectory}” from future collection`
-                    : `Ignore ${selectedCount} ${selectedCount === 1 ? "command" : "commands"}`}
-              </h3>
-              <p className="field-hint">
-                {actionKind === "block-command"
-                  ? "Blocked commands are never recorded. Substring matching: the pattern blocks any future command containing it. This never deletes commands already captured."
-                  : actionKind === "block-directory"
-                    ? "Blocked directories are never recorded: any future command run under this directory (or a subdirectory) is skipped. This never deletes commands already captured."
-                    : "Ignored commands are still recorded, but hidden from the normal Activity view — use “Show ignored” to see them again. Token-prefix matching: “git fetch” hides “git fetch origin” but not “git pull” or “git fetch-all”."}
-              </p>
-              <div className="qe-field">
-                <label htmlFor="action-draft">
-                  {actionKind === "block-command"
-                    ? "Block future commands containing"
-                    : actionKind === "block-directory"
-                      ? "Block future commands run under"
-                      : "Ignore future commands starting with"}
-                </label>
-                <input
-                  id="action-draft"
-                  type="text"
-                  value={actionDraft}
-                  onChange={(e) => setActionDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void confirmAction();
-                    }
-                    if (e.key === "Escape") setActionKind(null);
-                  }}
-                />
-              </div>
-              {actionDraft.trim() && (
-                <>
-                  <p className="field-hint">
-                    Would{" "}
-                    {actionKind === "ignore-command" ? "hide" : "block"}{" "}
-                    {actionPreview(actionKind, actionDraft.trim()).count} of{" "}
-                    {rows.length} commands shown here
-                    {actionPreview(actionKind, actionDraft.trim()).example
-                      ? `, e.g. “${actionPreview(actionKind, actionDraft.trim()).example}”`
-                      : ""}
-                    {selectedCount > 1 &&
-                      actionKind !== "block-directory" &&
-                      " — the pattern applies to every command it matches, not just the selected ones."}
-                  </p>
-                  {actionPreview(actionKind, actionDraft.trim()).count >= 5 && (
-                    <p className="warning-line">
-                      Broad pattern — this would also{" "}
-                      {actionKind === "ignore-command" ? "hide" : "block"}{" "}
-                      {actionPreview(actionKind, actionDraft.trim()).count -
-                        selectedCount}{" "}
-                      other{" "}
-                      {actionPreview(actionKind, actionDraft.trim()).count -
-                            selectedCount ===
-                          1
-                        ? "command"
-                        : "commands"}{" "}
-                      shown here. Narrow it down if that is not what you want.
-                    </p>
-                  )}
-                </>
-              )}
-              {actionKind === "block-directory" &&
-                actionDraft.trim().split("/").filter(Boolean).length <= 2 && (
-                  <p className="warning-line">
-                    Broad directory — this excludes everything under “
-                    {actionDraft.trim()}”.
-                  </p>
-                )}
-              <div className="btn-row">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void confirmAction()}
-                  disabled={actionBusy || !actionDraft.trim()}
-                >
-                  {actionBusy
-                    ? "Saving…"
-                    : actionKind === "ignore-command"
-                      ? "Add to ignore list"
-                      : "Add to blocklist"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  onClick={() => setActionKind(null)}
-                  disabled={actionBusy}
-                >
-                  Cancel
-                </button>
-              </div>
-            </section>
-          )}
-
           {groups.map((group) => (
             <div key={group.key} className="activity-group">
               <h3>{group.label}</h3>
               <ul className="command-list">
-                {group.rows.map(({ command: c, index }) => {
-                  const selected = selectedIds.has(c.id);
-                  const statusText =
-                    c.status === "failed"
-                      ? `✕${c.exit_code !== null ? ` ${c.exit_code}` : ""}`
-                      : c.status === "success"
-                        ? "✓"
-                        : "?";
-                  return (
-                    <li
-                      key={c.id}
-                      className={`command-row${selected ? " is-selected" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="row-checkbox"
-                        role="checkbox"
-                        aria-checked={selected}
-                        aria-label={`Select command: ${c.command_text}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleSelect(index, e);
-                        }}
-                      >
-                        <span aria-hidden="true">{selected ? "✓" : ""}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="row-star"
-                        aria-pressed={c.important}
-                        aria-label={c.important ? "Unstar this command" : "Star this command"}
-                        title={
-                          c.important
-                            ? "Starred — click to unstar"
-                            : "Click to star this command"
-                        }
-                        disabled={starBusyId === c.id}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void toggleStar(c);
-                        }}
-                      >
-                        {c.important ? "★" : "☆"}
-                      </button>
-                      <button
-                        type="button"
-                        className="command-main"
-                        onClick={() => setSelectedId(c.id)}
-                        aria-label={`Show details for: ${c.command_text}`}
-                      >
-                        <span className="command-text">{c.command_text}</span>
-                        {filters.include_ignored &&
-                          commandMatchesIgnore(c.command_text, ignorePatterns) && (
-                            <span className="command-ignored" title="Hidden from the normal Activity view by an ignore pattern">
-                              Ignored
-                            </span>
-                          )}
-                        <span className="command-time">{formatTime(c.occurred_at)}</span>
-                        <span
-                          className={`command-status${
-                            c.status === "failed" ? " is-failed" : ""
-                          }`}
-                          title={
-                            c.status === "failed"
-                              ? `Failed${c.exit_code !== null ? ` (exit code ${c.exit_code})` : ""}`
-                              : c.status === "success"
-                                ? "Succeeded"
-                                : "Outcome unknown"
-                          }
-                        >
-                          {statusText}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
+                {group.rows.map(({ command: c, index }) => (
+                  <CommandRow
+                    key={c.id}
+                    command={c}
+                    selected={selectedIds.has(c.id)}
+                    onToggleSelect={(e) => toggleSelect(index, e)}
+                    star="toggle"
+                    onToggleStar={() => void toggleStar(c)}
+                    starDisabled={starBusyId === c.id}
+                    onOpen={() => setSelectedId(c.id)}
+                    showIgnoredBadge={
+                      !!filters.include_ignored &&
+                      commandMatchesIgnore(c.command_text, ignorePatterns)
+                    }
+                  />
+                ))}
               </ul>
             </div>
           ))}

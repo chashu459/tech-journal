@@ -1249,10 +1249,44 @@ pre {
 
 .command-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-height: 32px;
   border-bottom: 1px solid var(--border);
+}
+
+/* The session view's meta line (source chips, group picker,
+ * unlink) sits beneath the row, full width. Activity rows have no
+ * meta, so wrapping changes nothing there. */
+.command-row-meta {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 0 0 6px 30px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.command-row-meta .btn-small {
+  margin-left: auto;
+}
+
+/* In the session view the main area is a plain div, not a button:
+ * no pointer cursor. Likewise the static star is a span, not a
+ * toggle. */
+div.command-main {
+  cursor: default;
+}
+
+span.row-star {
+  cursor: default;
+}
+
+span.row-star:hover {
+  color: var(--muted);
 }
 
 .command-row:hover {

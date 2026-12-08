@@ -71,7 +71,16 @@ fn whitespace_only_title_is_rejected_and_inserts_nothing() {
 #[test]
 fn invalid_status_is_rejected_and_inserts_nothing() {
     let (_dir, db) = open_test_db();
-    for status in ["done", "archived", "IN_PROGRESS", ""] {
+    // The retired verdicts are invalid now (migration 0011).
+    for status in [
+        "done",
+        "archived",
+        "IN_PROGRESS",
+        "",
+        "successful",
+        "failed",
+        "abandoned",
+    ] {
         let err = db
             .create_experiment_session(&session("A session", Some(status)))
             .unwrap_err();
@@ -92,7 +101,10 @@ fn every_valid_session_status_is_accepted() {
             .unwrap();
         assert_eq!(created.status, status);
     }
-    assert_eq!(db.list_experiment_sessions().unwrap().len(), 4);
+    assert_eq!(
+        db.list_experiment_sessions().unwrap().len(),
+        SESSION_STATUSES.len()
+    );
 }
 
 #[test]

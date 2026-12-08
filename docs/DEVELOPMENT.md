@@ -222,10 +222,20 @@ from the repo root: `node scripts/activity-smoke.js`. Screenshots go
 to `docs/screenshots-activity-compact/`. The script lives in the repo
 (not `/tmp`) so a VM `/tmp` wipe doesn't lose it.
 
+## Date/time display tests
+
+`scripts/dates-test.mts` checks the frontend date helpers
+(`src/lib/dates.ts`) under several timezones: UTC-to-local
+conversion, the spring-forward and fall-back DST transitions, dates
+near local midnight, and timezone-less stored strings (treated as
+UTC). Node reads `TZ` at process start, so each case runs in a
+child process with `TZ` set. Run from the repo root:
+`node scripts/dates-test.mts` (Node 24 runs `.ts` natively).
+
 ## Adding a migration
 
 1. Add `src-tauri/migrations/000N_what_it_does.sql` (next number;
-   current version is 10).
+   current version is 11).
 2. In `src-tauri/src/db.rs`, add the `include_str!` constant and the
    `(N, MIGRATION_000N)` entry in `run_migrations`, and bump
    `CURRENT_SCHEMA_VERSION` to N.

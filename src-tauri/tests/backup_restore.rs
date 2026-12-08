@@ -142,18 +142,18 @@ fn build_rich_db(dir: &tempfile::TempDir, db: &Db) -> Fixture {
         relationship_type: "relates_to".to_string(),
     })
     .unwrap();
-    // Close the session with an outcome (the M1 lifecycle rule).
+    // End the session with a retrospective.
     let session = db
         .update_experiment_session(
             &session.id,
             &UpdateExperimentSession {
-                status: Some("successful".to_string()),
+                status: Some("ended".to_string()),
                 outcome: Some("Library moved, Photos opens.".to_string()),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(session.status, "successful");
+    assert_eq!(session.status, "ended");
     assert_eq!(
         session.outcome.as_deref(),
         Some("Library moved, Photos opens.")
@@ -324,7 +324,7 @@ fn assert_fixture_intact(dir: &tempfile::TempDir, db: &Db, fx: &Fixture) {
         .get_experiment_session(&fx.session_id)
         .unwrap()
         .expect("session survives");
-    assert_eq!(session.status, "successful");
+    assert_eq!(session.status, "ended");
     assert_eq!(
         session.outcome.as_deref(),
         Some("Library moved, Photos opens.")

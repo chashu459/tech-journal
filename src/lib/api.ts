@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppInfo,
+  StartSessionResult,
   Attachment,
   CollectionSettings,
   CommandActivity,
@@ -76,6 +77,14 @@ export const api = {
     invoke<ExperimentSession | null>("get_experiment_session", { id }),
   createSession: (input: NewExperimentSession) =>
     invoke<ExperimentSession>("create_experiment_session", { input }),
+  // Immediate start (migration 0011): no form, no required title.
+  // The backend returns the already-active session for the current
+  // device instead of creating a duplicate, so callers navigate to
+  // `result.session` either way and use `result.created` to say
+  // which happened. The title is a generated default — the user
+  // fills in a real one later as part of the retrospective.
+  startSession: (title: string) =>
+    invoke<StartSessionResult>("start_session", { title }),
   updateSession: (id: string, patch: UpdateExperimentSession) =>
     invoke<ExperimentSession>("update_experiment_session", { id, patch }),
   deleteSession: (id: string) => invoke<boolean>("delete_experiment_session", { id }),

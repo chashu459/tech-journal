@@ -121,10 +121,14 @@ export interface ExperimentSession {
   title: string;
   objective: string | null;
   description: string | null;
-  status: string; // "in_progress" | "successful" | "failed" | "abandoned"
+  /** "in_progress" | "ended" (migration 0011: a session is a
+   * period of work, not a task that succeeds or fails). */
+  status: string;
   started_at: string | null;
   completed_at: string | null;
-  /** Summary of the final result (migration 0004). Null while in progress. */
+  /** The session's retrospective text (migration 0004, repurposed
+   * by 0011): free-form notes about the work, editable any time —
+   * not a verdict, and never cleared by ending or reopening. */
   outcome: string | null;
   created_at: string;
   updated_at: string;
@@ -144,10 +148,10 @@ export interface NewExperimentSession {
 /**
  * Patch struct. `undefined` means "leave unchanged". Use
  * `clear_device_id` / `clear_outcome` to set those to null; an empty
- * outcome string also clears it. Closing/reopening side effects
- * (completed_at, outcome clearing) are computed by the backend from
+ * outcome string also clears it. Ending/reopening side effects
+ * (completed_at, active periods) are computed by the backend from
  * the session's current status — the frontend never sets
- * completed_at itself.
+ * completed_at itself, and ending never touches the retrospective.
  */
 export interface UpdateExperimentSession {
   device_id?: string | null;
@@ -405,12 +409,12 @@ export function commandStatusLabel(status: string): string {
   return COMMAND_STATUS_LABELS[status] ?? status;
 }
 
-/** The four session lifecycle statuses (stable ids; labels are frontend-only). */
+/** The two session lifecycle statuses (stable ids; labels are
+ * frontend-only). Migration 0011: a session is a period of work,
+ * not a task that succeeds or fails. */
 export const SESSION_STATUSES: { id: string; label: string }[] = [
   { id: "in_progress", label: "In progress" },
-  { id: "successful", label: "Successful" },
-  { id: "failed", label: "Failed" },
-  { id: "abandoned", label: "Abandoned" },
+  { id: "ended", label: "Ended" },
 ];
 
 export const SESSION_STATUS_LABELS: Record<string, string> = Object.fromEntries(
@@ -421,11 +425,19 @@ export function sessionStatusLabel(id: string): string {
   return SESSION_STATUS_LABELS[id] ?? id;
 }
 
-/** Terminal statuses — a session in one of these is closed. */
-export const SESSION_TERMINAL_STATUSES = ["successful", "failed", "abandoned"];
+/** Terminal statuses — a session in one of these is ended. */
+export const SESSION_TERMINAL_STATUSES = ["ended"];
 
 export function isSessionClosed(status: string): boolean {
   return status !== "in_progress";
+}
+
+/** Result of `start_session` (migration 0011): the session to
+ * open, and whether it was just created (`created`) or was already
+ * the active session for the current device (`created: false`). */
+export interface StartSessionResult {
+  session: ExperimentSession;
+  created: boolean;
 }
 
 /** Read-only preview of a backup file (from `inspect_backup`). */

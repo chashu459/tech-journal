@@ -6,12 +6,12 @@ import EntryEditor from "./components/EntryEditor";
 import JournalPage from "./components/JournalPage";
 import PlaceholderPage from "./components/PlaceholderPage";
 import SessionDetail from "./components/SessionDetail";
-import SessionEditor from "./components/SessionEditor";
 import SessionsPage from "./components/SessionsPage";
 import SettingsPage, { type BackupBusyPhase } from "./components/SettingsPage";
 import Sidebar, { SECTION_LABELS, type Section } from "./components/Sidebar";
 import Toast, { type ToastData } from "./components/Toast";
 import { api } from "./lib/api";
+import { formatDateTime } from "./lib/dates";
 import type {
   AppInfo,
   CollectionSettings,
@@ -32,11 +32,7 @@ type View =
   | { kind: "editor-new" }
   | { kind: "editor-edit"; id: string };
 
-type SessionView =
-  | { kind: "list" }
-  | { kind: "detail"; id: string }
-  | { kind: "editor-new" }
-  | { kind: "editor-edit"; id: string };
+type SessionView = { kind: "list" } | { kind: "detail"; id: string };
 
 /** Where the entry editor returns to after an explicit save / Cancel. */
 type EditorReturn = { kind: "journal" } | { kind: "session"; id: string };
@@ -64,7 +60,6 @@ export default function App() {
   const [counts, setCounts] = useState<Map<string, number>>(new Map());
   const [sessionCounts, setSessionCounts] = useState<Map<string, number>>(new Map());
   const [sessionView, setSessionView] = useState<SessionView>({ kind: "list" });
-  const [editingSession, setEditingSession] = useState<ExperimentSession | null>(null);
   const [presetSessionId, setPresetSessionId] = useState<string | null>(null);
   const [editorReturn, setEditorReturn] = useState<EditorReturn>({ kind: "journal" });
   /** Where the entry detail view returns to (Back / Esc / after
@@ -325,6 +320,36 @@ export default function App() {
     setSection(next);
     setView({ kind: "list" });
     if (next === "experiments") setSessionView({ kind: "list" });
+  }
+
+  /** Start a session immediately (migration 0011): no form, no
+   * required title — the session starts now, on the current
+   * registered device, with a generated timestamped title the user
+   * can change later as part of the retrospective. If an active
+   * session already exists for this device, the backend returns it
+   * instead of creating a duplicate, and we navigate to it with a
+   * toast saying so. With no registered device the session is
+   * created without one — starting never registers or invents a
+   * device — and the detail view says automatic capture needs one. */
+  async function startSession() {
+    if (!(await leaveEditor())) return;
+    setEditorDirty(false);
+    editorAutosaveRef.current = null;
+    const title = `Session — ${formatDateTime(new Date().toISOString())}`;
+    try {
+      const result = await api.startSession(title);
+      await refreshAll();
+      setSection("experiments");
+      setSessionView({ kind: "detail", id: result.session.id });
+      showToast(
+        result.created
+          ? "Session started."
+          : `Already an active session — opened “${result.session.title}” instead.`,
+        "success",
+      );
+    } catch (e) {
+      setLoadError(String(e));
+    }
   }
 
   /** Open a session's detail view (from the list, or back from an entry). */
@@ -674,14 +699,7 @@ export default function App() {
             devicesById={devicesById}
             counts={sessionCounts}
             onOpen={openSession}
-            onEdit={(s) => {
-              setEditingSession(s);
-              setSessionView({ kind: "editor-edit", id: s.id });
-            }}
-            onNew={() => {
-              setEditingSession(null);
-              setSessionView({ kind: "editor-new" });
-            }}
+            onNew={() => void startSession()}
             onChanged={refreshAll}
           />
         )}
@@ -692,10 +710,6 @@ export default function App() {
             sessions={sessions}
             refreshToken={restoreToken}
             onBack={() => setSessionView({ kind: "list" })}
-            onEdit={(s) => {
-              setEditingSession(s);
-              setSessionView({ kind: "editor-edit", id: s.id });
-            }}
             onNewEntry={newEntryInSession}
             onOpenEntry={(entry) =>
               openEntry(entry, sessionView.kind === "detail" ? sessionView.id : null)
@@ -704,30 +718,6 @@ export default function App() {
             onDeleted={() => setSessionView({ kind: "list" })}
           />
         )}
-        {section === "experiments" &&
-          (sessionView.kind === "editor-new" || sessionView.kind === "editor-edit") && (
-            <SessionEditor
-              initial={sessionView.kind === "editor-edit" ? editingSession : null}
-              devices={devices}
-              onSaved={(saved) => {
-                refreshAll();
-                setEditingSession(null);
-                setSessionView({ kind: "detail", id: saved.id });
-                showToast(
-                  sessionView.kind === "editor-edit" ? "Session updated." : "Session created.",
-                  "success",
-                );
-              }}
-              onCancel={() => {
-                setEditingSession(null);
-                setSessionView(
-                  sessionView.kind === "editor-edit"
-                    ? { kind: "detail", id: sessionView.id }
-                    : { kind: "list" },
-                );
-              }}
-            />
-          )}
         {section === "activity" && (
           <ActivityPage
             devices={devices}

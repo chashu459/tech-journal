@@ -354,6 +354,26 @@ UI). The migration backfills one open period for each pre-existing
 `in_progress` session, so those auto-associate too.
 `CURRENT_SCHEMA_VERSION` is 10.
 
+Migration 0011 (`0011_session_ended_lifecycle.sql`) simplifies the
+session lifecycle to In progress / Ended: a session is a period of
+work, not a task that succeeds or fails. The three old terminal
+statuses (`successful` / `failed` / `abandoned`) all map to `ended`;
+the retrospective (`outcome`) is preserved verbatim and is now
+content, not a verdict — ending only stamps `completed_at` and
+closes the open active period, reopening clears `completed_at` and
+opens a fresh period, and neither ever touches the retrospective.
+The old terminal→terminal outcome rule and the
+close-after-reopen blank-clears-outcome rule are both gone with the
+verdicts. SQLite cannot change a CHECK in place, so the migration
+recreates the table with the new CHECK and copies the rows across;
+that required the migration runner to disable FK enforcement for
+the duration of each migration transaction (restored afterwards,
+even on failure) — with FKs on, `DROP TABLE` would cascade-delete
+the session rows' relationships. No rows are added or removed, so
+backup row-count verification is unaffected; a v10 backup restored
+into this build migrates through 0011 on its staged copy.
+`CURRENT_SCHEMA_VERSION` is 11.
+
 ## Full-text search (FTS5)
 
 - `journal_entries_fts` (title, description, reason, procedure, outcome)

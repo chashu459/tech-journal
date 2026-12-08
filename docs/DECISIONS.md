@@ -1976,3 +1976,152 @@ not state) precisely because state updates are not immediate.
   enabled, which it is not — so the validation's "portal failure"
   premise was wrong, and the headless error path (dialog genuinely
   failing) is not reproducible here either.
+
+## Decisions made in the Session Workflow and Activity UX Refinement milestone (2026-12-07/08)
+
+### (a) The new lifecycle: In progress / Ended, and what died with the verdicts
+
+A session is a period of work, not a task that succeeds or fails, so
+the status model is exactly `in_progress` / `ended`. Migration 0011
+maps `successful` / `failed` / `abandoned` to `ended` and admits only
+the two statuses in the new CHECK. Two rules defined in terms of the
+old statuses are gone, not adapted:
+
+- The **terminal→terminal outcome rule** (changing between terminal
+  statuses required a new outcome in the same update) has nothing to
+  switch between anymore — there is one ended status. Retired
+  statuses are rejected as invalid on create and update, and a raw
+  insert of one fails at the CHECK.
+- The **close-after-reopen blank-clears-outcome rule** (M1) is gone
+  for the same reason: ending never clears the retrospective, so
+  there is no carried-over outcome to clear.
+
+Ending only stamps `completed_at` and closes the open active period;
+it requires no title, description, or retrospective. Ending an
+already-ended session is a no-op (no `completed_at` rewrite, no
+`updated_at` bump).
+
+### (b) The retrospective is content: `outcome` keeps its name, edited inline
+
+The `outcome` column keeps its name and content — it IS the
+retrospective text now. Renaming the column would churn every query,
+the backup shape list, and the tests for no benefit; its docs were
+rewritten to say so. Title, description, outcome, and primary device
+are edited inline in SessionDetail (draft state + Save/Discard when
+dirty, one patch with only changed fields; empty title rejected,
+empty description/outcome clears the field, clearing the device uses
+the explicit clear flag). The separate Edit and Edit Retrospective
+actions and the `SessionEditor` component are removed. No automatic
+summaries, labels, or AI-generated retrospective content.
+
+### (c) Reopening an ended session preserves everything
+
+Reopening (`ended` → `in_progress`) clears `completed_at`, opens a
+fresh active period, and **preserves** the retrospective — never
+silently discard existing retrospective content. Reopening with a
+supplied outcome sets it; reopening without one keeps the old text.
+A session ended with a retrospective written while in progress keeps
+that text through the end, too.
+
+### (d) One active session per device, and `session_active_periods`, are unchanged
+
+They key off `in_progress` vs not, so the new lifecycle needs no
+change there: ending closes the open period in the same transaction
+as the `completed_at` stamp, reopening opens a fresh one, and the
+one-active-session-per-device enforcement (backend + UI) still
+applies to `in_progress` sessions only. The drain-time
+auto-association rule is untouched.
+
+### Migration 0011 mechanics: why the runner disables FKs
+
+SQLite cannot change a CHECK constraint in place, so 0011 recreates
+`experiment_sessions` with the new CHECK, copies rows with the CASE
+mapping, drops the old table, renames, and recreates both indexes.
+With FK enforcement ON, `DROP TABLE` first deletes the session rows,
+cascading into `experiment_session_commands` / `command_groups` /
+`session_active_periods` and nulling `journal_entries.session_id`
+and `change_records.session_id` (verified empirically 2026-12-07);
+`PRAGMA legacy_alter_table=ON` did NOT prevent RENAME from updating
+child FK references on this SQLite version. So `run_migrations_conn`
+now disables FK enforcement for the duration of each migration
+transaction and restores it afterwards (restore in a `let` binding,
+not `?`, so FKs come back even when the migration fails).
+Migrations never rely on FK enforcement to fail, so this changes
+nothing for 0001–0010; restore still verifies foreign keys on the
+installed DB afterwards (`check_live_integrity`). No rows are
+added/removed, so `COUNTED_TABLES` verification is unaffected; v10
+backups migrate through 0011 on staged copies, v11 backups are
+newer-schema for older builds and rejected there.
+
+### Immediate session start (Part 2)
+
+`Db::start_session(device_id, title)` + the `start_session` Tauri
+command: no form, no required title; `started_at` is now; the
+device is the current registered device resolved by the existing
+`resolve_current_device` (hostname → registered device, `None` if
+unregistered — never registers or invents a device). If an active
+session already exists for that device, the existing session is
+returned (`created: false`) and the frontend navigates to it with a
+toast, instead of creating a duplicate. Lookup + insert run under
+the single Db mutex, so concurrent starts cannot duplicate. The
+device-less scope is one scope too: a start with no device returns
+the active device-less session instead of stacking up untitled
+duplicates. The default title is generated by the **frontend** from
+local time ("Session — Dec 7, 2026, 6:36 PM" via `formatDateTime`);
+the backend falls back to "Untitled session" for a blank title. The
+user fills in a real title later as part of the retrospective.
+No-device case: the session is created with `device_id = None` and
+never auto-associates until a device is set; the detail shows the
+existing "No primary device — automatic capture needs one" copy.
+The "Create session from selected commands" flow is unchanged
+(required title + optional description, device None, links
+commands): the two paths coexist — from-selection creation
+deliberately names a session; quick start generates a timestamped
+title and captures on the current device.
+
+### Command detail actions (Part 1)
+
+Block/ignore moved from the Activity toolbar back into
+`CommandDetail` ("Block commands like this", "Block this directory",
+"Manage ignore-list behavior"), where the target is unambiguous.
+Semantics unchanged (blocked = never recorded, substring for
+commands / directory-boundary for directories; ignored = recorded
+but hidden, token-prefix). The preview (count of matching loaded
+rows + example + broadness warning at ≥5) is computed in the detail
+against rows passed in as a prop from ActivityPage. The detail also
+names the ignore pattern currently hiding the command, if any, with
+a "Remove that pattern" action. `matchesDirectoryPattern` moved
+from ActivityPage into `src/lib/commandTokens.ts` as a shared
+export. Starring stays on the Activity row (★/☆ toggle).
+
+### Session command list (Part 3)
+
+New shared `src/components/CommandRow.tsx`, used by both
+ActivityPage and SessionDetail — same compact one-row presentation
+(command text scrolling horizontally, local time, exit status
+✓/✕/?, star). Activity: checkbox + star toggle button + main area
+is a button opening the detail + Ignored badge. Session: no
+checkbox, star as static indicator only (starring stays an
+Activity-list action), main area is a div, plus a slim meta line
+beneath each row with source chips (Direct link / Via entries),
+group picker, and "Unlink direct link" (direct only). Group
+sections (Ungrouped + groups) preserved. EntryDetail keeps its
+existing assoc-row presentation (out of scope).
+
+### Local date/time display (Part 5)
+
+All display formatting goes through `src/lib/dates.ts` helpers
+(`formatDateTime` / `formatDate` / `formatTime` / `localDayKey` /
+`dateGroupLabel`) using `new Date(iso)` + `toLocale*` — local
+timezone, DST-aware via Intl; no `toLocale*` calls outside
+`dates.ts`. Storage is unchanged (UTC instants); ordering stays on
+stored timestamps, never formatted strings; no fixed offset is ever
+applied. One hardening fix: `parseStored` treats timezone-less ISO
+strings as UTC (append `Z`, normalise space→`T`), so a legacy or
+hand-built row without `Z` can't display shifted (previously `new
+Date("2026-12-04T20:00:00")` parsed as local time). Tests:
+`scripts/dates-test.mts` (Node 24 native TS, child processes per
+TZ) covers UTC→local conversion, DST spring-forward 2026-03-08 /
+fall-back 2026-11-01, near-midnight dates, and timezone-less
+strings. The only direct `new Date(` outside dates.ts is
+ActivityPage's today/yesterday computation (local, correct).

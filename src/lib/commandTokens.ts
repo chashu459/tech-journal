@@ -69,3 +69,15 @@ export function commandMatchesIgnore(
 export function firstCommandToken(commandText: string): string {
   return tokenizeCommand(commandText)[0] ?? "";
 }
+
+/** Directory-boundary match (M7), mirroring
+ * `matches_directory_pattern` in the Rust backend: an exact match
+ * or a descendant — a sibling sharing a prefix must not match. A
+ * trailing slash on the pattern is ignored; "/" matches every
+ * absolute path. Case-sensitive, like the hooks. */
+export function matchesDirectoryPattern(dir: string, pattern: string): boolean {
+  if (pattern === "") return false;
+  const pat = pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
+  if (pat === "") return dir.startsWith("/");
+  return dir === pat || dir.startsWith(`${pat}/`) || dir.startsWith(`${pat}\\`);
+}

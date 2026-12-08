@@ -64,7 +64,7 @@ fn seed_builds_the_full_scenario_graph() {
         .get_experiment_session(&report.session_id)
         .unwrap()
         .expect("session");
-    assert_eq!(session.status, "successful");
+    assert_eq!(session.status, "ended");
     let changes = db.list_changes_for_session(&session.id).unwrap();
     assert_eq!(changes.len(), 3);
     assert_eq!(

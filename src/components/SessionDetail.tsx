@@ -2,8 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { formatDate, formatDateTime } from "../lib/dates";
 import {
-  SESSION_TERMINAL_STATUSES,
-  commandStatusLabel,
   isSessionClosed,
   sessionStatusLabel,
   type CommandGroup,
@@ -14,6 +12,7 @@ import {
   type SessionCommand,
   type UpdateExperimentSession,
 } from "../lib/types";
+import CommandRow from "./CommandRow";
 import EmptyState from "./EmptyState";
 import EntryCard from "./EntryCard";
 
@@ -23,7 +22,6 @@ interface SessionDetailProps {
   /** All sessions, so reassignment can name the entry's other session. */
   sessions: ExperimentSession[];
   onBack: () => void;
-  onEdit: (session: ExperimentSession) => void;
   onNewEntry: (sessionId: string) => void;
   onOpenEntry: (entry: JournalEntry) => void;
   /** Called after any mutation so the parent refreshes its lists. */
@@ -36,23 +34,22 @@ interface SessionDetailProps {
   refreshToken?: number;
 }
 
-type LifecyclePanel = { mode: "close" } | { mode: "reopen" } | { mode: "edit-outcome" } | null;
+type LifecyclePanel = { mode: "end" } | { mode: "reopen" } | null;
 
 /**
- * Session detail: title/status, description, primary device, start
- * and completion times, the final outcome (visually distinct from
- * the entries), the chronological timeline, and the lifecycle
- * actions. Closing picks a terminal status and records the outcome;
- * reopening returns to in-progress and clears the outcome unless a
- * revised one is given. Associating an entry that already belongs
- * to another session asks first, naming that session.
+ * Session detail (migration 0011): a session is a period of work,
+ * not a task that succeeds or fails, so it is either In progress or
+ * Ended. Ending only records the end time; reopening clears it and
+ * opens a fresh active period. The retrospective (title,
+ * description, outcome text) is content, not a verdict — it is
+ * edited inline here, with Save/Discard when dirty, and ending or
+ * reopening never touches it. There is no separate edit mode.
  */
 export default function SessionDetail({
   sessionId,
   devicesById,
   sessions,
   onBack,
-  onEdit,
   onNewEntry,
   onOpenEntry,
   onChanged,
@@ -66,12 +63,6 @@ export default function SessionDetail({
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [panel, setPanel] = useState<LifecyclePanel>(null);
-  const [closeStatus, setCloseStatus] = useState<string>("successful");
-  const [closeOutcome, setCloseOutcome] = useState("");
-  const [reopenOutcome, setReopenOutcome] = useState("");
-  /** Edit-outcome panel: pre-filled from the session when opened. */
-  const [editStatus, setEditStatus] = useState<string>("successful");
-  const [editOutcome, setEditOutcome] = useState("");
   const [associateId, setAssociateId] = useState("");
   /** Command groups: the new-group form and the group being renamed. */
   const [newGroupTitle, setNewGroupTitle] = useState("");
@@ -79,6 +70,16 @@ export default function SessionDetail({
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editGroupTitle, setEditGroupTitle] = useState("");
   const [editGroupDescription, setEditGroupDescription] = useState("");
+  /** Inline retrospective drafts: title, description, outcome
+   * text, and primary device. Reset from the loaded session
+   * whenever it changes (initial load, after a save, after a
+   * restore); typing never triggers a reset, so drafts survive
+   * while the user edits. */
+  const [draftTitle, setDraftTitle] = useState("");
+  const [draftDescription, setDraftDescription] = useState("");
+  const [draftOutcome, setDraftOutcome] = useState("");
+  const [draftDeviceId, setDraftDeviceId] = useState("");
+  const [draftsFor, setDraftsFor] = useState<string | null>(null);
 
   // Monotonic id for the latest load() call. Loads can race when
   // the user hops between sessions or a post-mutation refresh
@@ -115,6 +116,21 @@ export default function SessionDetail({
     load();
   }, [load]);
 
+  // Reset the inline drafts whenever a (new or reloaded) session
+  // arrives. Keyed on id + updated_at: a save bumps updated_at, so
+  // the drafts reset to the saved values; typing does not change
+  // either key, so drafts are untouched while editing.
+  useEffect(() => {
+    if (!detail) return;
+    const key = `${detail.session.id}@${detail.session.updated_at}`;
+    if (draftsFor === key) return;
+    setDraftsFor(key);
+    setDraftTitle(detail.session.title);
+    setDraftDescription(detail.session.description ?? "");
+    setDraftOutcome(detail.session.outcome ?? "");
+    setDraftDeviceId(detail.session.device_id ?? "");
+  }, [detail, draftsFor]);
+
   // Esc goes back to the sessions list.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -142,96 +158,25 @@ export default function SessionDetail({
     }
   }
 
-  async function confirmClose() {
+  /** End the session: only the end time is recorded. The
+   * retrospective stays exactly as it is — add or edit it above,
+   * any time. */
+  async function confirmEnd() {
     if (!detail) return;
-    const trimmed = closeOutcome.trim();
-    // M1: closing an in-progress session with a blank outcome clears
-    // any outcome carried over from a reopen, instead of silently
-    // attaching the reopen rationale to the new verdict. The user
-    // can still close with no outcome.
-    const patch: UpdateExperimentSession = { status: closeStatus };
-    if (trimmed !== "") {
-      patch.outcome = trimmed;
-    } else if (detail.session.outcome != null) {
-      patch.clear_outcome = true;
-    }
     const saved = await mutate(
-      () => api.updateSession(detail.session.id, patch),
-      `Session closed as ${sessionStatusLabel(closeStatus).toLowerCase()}.`,
+      () => api.updateSession(detail.session.id, { status: "ended" }),
+      "Session ended.",
     );
-    if (saved) {
-      setPanel(null);
-      setCloseOutcome("");
-    }
+    if (saved) setPanel(null);
   }
 
+  /** Reopen the session: clears the end time, opens a fresh active
+   * period, and keeps the retrospective. */
   async function confirmReopen() {
     if (!detail) return;
     const saved = await mutate(
-      () =>
-        api.updateSession(detail.session.id, {
-          status: "in_progress",
-          outcome: reopenOutcome.trim() === "" ? undefined : reopenOutcome.trim(),
-        }),
+      () => api.updateSession(detail.session.id, { status: "in_progress" }),
       "Session reopened.",
-    );
-    if (saved) {
-      setPanel(null);
-      setReopenOutcome("");
-    }
-  }
-
-  /** In-place fix for a closed session: change its terminal status
-   * and/or outcome WITHOUT reopening, so the backend's
-   * terminal→terminal rule applies and completed_at is preserved.
-   * Only fields that actually changed are sent; clearing the
-   * outcome text uses the explicit clear flag. */
-  function openEditOutcome() {
-    if (!detail) return;
-    if (panel?.mode === "edit-outcome") {
-      setPanel(null);
-      return;
-    }
-    setEditStatus(detail.session.status);
-    setEditOutcome(detail.session.outcome ?? "");
-    setPanel({ mode: "edit-outcome" });
-  }
-
-  async function confirmEditOutcome() {
-    if (!detail) return;
-    const trimmed = editOutcome.trim();
-    const stored = detail.session.outcome ?? "";
-    const statusChanged = editStatus !== detail.session.status;
-    // Changing between terminal statuses requires a new outcome in the
-    // same update (backend enforces this too): the old explanation
-    // must not silently carry over to a different final verdict.
-    // The outcome is sent explicitly in that case, even if the text
-    // is unchanged, so the backend sees it as supplied.
-    if (statusChanged && detail.session.status !== "in_progress") {
-      if (trimmed === "") {
-        setError(
-          "Changing the final status requires a new retrospective — please explain the new result.",
-        );
-        return;
-      }
-    }
-    const patch: UpdateExperimentSession = {};
-    if (statusChanged) patch.status = editStatus;
-    if (statusChanged && detail.session.status !== "in_progress") {
-      patch.outcome = trimmed;
-    } else if (trimmed !== stored) {
-      if (trimmed === "") patch.clear_outcome = true;
-      else patch.outcome = trimmed;
-    }
-    if (Object.keys(patch).length === 0) {
-      setPanel(null);
-      return;
-    }
-    const saved = await mutate(
-      () => api.updateSession(detail.session.id, patch),
-      statusChanged
-        ? `Session status changed to ${sessionStatusLabel(editStatus).toLowerCase()}.`
-        : "Retrospective updated.",
     );
     if (saved) setPanel(null);
   }
@@ -419,76 +364,121 @@ export default function SessionDetail({
   // function cannot rely on that narrowing.
   const groups = detail.groups;
 
-  /** One command row in the session's captured-commands list, with
-   * its sources, a group picker (move between groups or back to
-   * Ungrouped), and the direct-unlink action for directly linked
+  // --- inline retrospective editing (Part 4) ---
+  const draftsDirty =
+    draftTitle !== session.title ||
+    draftDescription !== (session.description ?? "") ||
+    draftOutcome !== (session.outcome ?? "") ||
+    draftDeviceId !== (session.device_id ?? "");
+
+  function discardDrafts() {
+    setDraftTitle(session.title);
+    setDraftDescription(session.description ?? "");
+    setDraftOutcome(session.outcome ?? "");
+    setDraftDeviceId(session.device_id ?? "");
+  }
+
+  /** Save only the fields that changed, in a single patch. An
+   * empty title is rejected (the backend requires one); empty
+   * description/outcome clear the field; clearing the device uses
+   * the explicit clear flag. */
+  async function saveDrafts() {
+    if (!detail) return;
+    const title = draftTitle.trim();
+    if (title === "") {
+      setError("Title is required.");
+      return;
+    }
+    const patch: UpdateExperimentSession = {};
+    if (title !== session.title) patch.title = title;
+    if (draftDescription !== (session.description ?? "")) {
+      patch.description = draftDescription.trim();
+    }
+    if (draftOutcome !== (session.outcome ?? "")) {
+      const trimmed = draftOutcome.trim();
+      if (trimmed === "") patch.clear_outcome = true;
+      else patch.outcome = trimmed;
+    }
+    if (draftDeviceId !== (session.device_id ?? "")) {
+      if (draftDeviceId === "") patch.clear_device_id = true;
+      else patch.device_id = draftDeviceId;
+    }
+    if (Object.keys(patch).length === 0) return;
+    await mutate(() => api.updateSession(session.id, patch), "Session updated.");
+  }
+
+  /** One command row in the session's captured-commands list: the
+   * shared compact row (command text, local time, exit status,
+   * static star) plus a meta line with its sources, a group
+   * picker, and the direct-unlink action for directly linked
    * commands. */
   function renderCommandRow(sc: SessionCommand) {
     const c = sc.command;
     return (
-      <li key={c.id} className="assoc-row">
-        <code className="assoc-text">{c.command_text}</code>
-        <span className="assoc-meta">
-          {formatDateTime(c.occurred_at)} · {c.shell}
-          {c.exit_code !== null ? ` · exit ${c.exit_code}` : ""} ·{" "}
-          {commandStatusLabel(c.status)}
-        </span>
-        <span className="assoc-source">
-          {sc.direct && <span className="chip chip-accent">Direct link</span>}
-          {sc.via_entries.length > 0 && (
-            <span>
-              Via {sc.via_entries.length === 1 ? "entry" : "entries"}:{" "}
-              {sc.via_entries.map((v, i) => {
-                const entry = entries.find((e) => e.id === v.entry_id);
-                return (
-                  <span key={v.entry_id}>
-                    {i > 0 && ", "}
-                    {entry ? (
-                      <button
-                        type="button"
-                        className="qe-add"
-                        onClick={() => onOpenEntry(entry)}
-                      >
-                        {v.title}
-                      </button>
-                    ) : (
-                      v.title
-                    )}
-                  </span>
-                );
-              })}
+      <CommandRow
+        key={c.id}
+        command={c}
+        star="static"
+        meta={
+          <>
+            <span className="assoc-source">
+              {sc.direct && <span className="chip chip-accent">Direct link</span>}
+              {sc.via_entries.length > 0 && (
+                <span>
+                  Via {sc.via_entries.length === 1 ? "entry" : "entries"}:{" "}
+                  {sc.via_entries.map((v, i) => {
+                    const entry = entries.find((e) => e.id === v.entry_id);
+                    return (
+                      <span key={v.entry_id}>
+                        {i > 0 && ", "}
+                        {entry ? (
+                          <button
+                            type="button"
+                            className="qe-add"
+                            onClick={() => onOpenEntry(entry)}
+                          >
+                            {v.title}
+                          </button>
+                        ) : (
+                          v.title
+                        )}
+                      </span>
+                    );
+                  })}
+                </span>
+              )}
             </span>
-          )}
-        </span>
-        <select
-          className="group-select"
-          value={sc.group_id ?? ""}
-          onChange={(e) =>
-            void moveCommand(sc, e.target.value === "" ? null : e.target.value)
-          }
-          disabled={busy}
-          aria-label={`Group for command: ${c.command_text}`}
-          title="Move this command to a group, or back to Ungrouped"
-        >
-          <option value="">Ungrouped</option>
-          {groups.map((g) => (
-            <option key={g.id} value={g.id}>
-              {g.title}
-            </option>
-          ))}
-        </select>
-        {sc.direct && (
-          <button
-            type="button"
-            className="btn btn-quiet btn-small"
-            onClick={() => unlinkDirectCommand(sc)}
-            disabled={busy}
-            title="Remove the direct link to this session (an entry link, if any, is kept)"
-          >
-            Unlink direct link
-          </button>
-        )}
-      </li>
+            <select
+              className="group-select"
+              value={sc.group_id ?? ""}
+              onChange={(e) =>
+                void moveCommand(sc, e.target.value === "" ? null : e.target.value)
+              }
+              disabled={busy}
+              aria-label={`Group for command: ${c.command_text}`}
+              title="Move this command to a group, or back to Ungrouped"
+            >
+              <option value="">Ungrouped</option>
+              {groups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.title}
+                </option>
+              ))}
+            </select>
+            {sc.direct && (
+              <button
+                type="button"
+                className="btn btn-quiet btn-small"
+                onClick={() => unlinkDirectCommand(sc)}
+                disabled={busy}
+                title="Remove the direct link to this session (an entry link, if any, is kept)"
+              >
+                Unlink direct link
+              </button>
+            )}
+          </>
+        }
+      />
     );
   }
 
@@ -512,7 +502,13 @@ export default function SessionDetail({
       )}
       <div className="page-header">
         <div>
-          <h2>{session.title}</h2>
+          <input
+            className="title-input"
+            value={draftTitle}
+            onChange={(e) => setDraftTitle(e.target.value)}
+            aria-label="Session title"
+            placeholder="Untitled session"
+          />
           <div className="meta-row">
             <span className={`chip${closed ? "" : " chip-accent"}`}>
               {sessionStatusLabel(session.status)}
@@ -531,7 +527,7 @@ export default function SessionDetail({
             )}
             <span className="dot-sep">Started {formatDateTime(session.started_at)}</span>
             {session.completed_at && (
-              <span className="dot-sep">Completed {formatDateTime(session.completed_at)}</span>
+              <span className="dot-sep">Ended {formatDateTime(session.completed_at)}</span>
             )}
             <span className="dot-sep">
               {entry_count} {entry_count === 1 ? "entry" : "entries"}
@@ -539,31 +535,23 @@ export default function SessionDetail({
           </div>
         </div>
         <div className="btn-row">
-          <button type="button" className="btn" onClick={() => onEdit(session)} disabled={busy}>
-            Edit
-          </button>
           {closed ? (
-            <>
-              <button type="button" className="btn" onClick={openEditOutcome} disabled={busy}>
-                Edit retrospective
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setPanel(panel?.mode === "reopen" ? null : { mode: "reopen" })}
-                disabled={busy}
-              >
-                Reopen
-              </button>
-            </>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setPanel(panel?.mode === "reopen" ? null : { mode: "reopen" })}
+              disabled={busy}
+            >
+              Reopen
+            </button>
           ) : (
             <button
               type="button"
               className="btn btn-primary"
-              onClick={() => setPanel(panel?.mode === "close" ? null : { mode: "close" })}
+              onClick={() => setPanel(panel?.mode === "end" ? null : { mode: "end" })}
               disabled={busy}
             >
-              Close session
+              End session
             </button>
           )}
           <button type="button" className="btn btn-danger" onClick={remove} disabled={busy}>
@@ -573,21 +561,69 @@ export default function SessionDetail({
       </div>
 
       {notice && <p className="status-line">{notice}</p>}
-      {error && (
-        <div className="error-box">
-          <p>{error}</p>
-          <button type="button" className="btn" onClick={() => setError(null)}>
-            Dismiss
-          </button>
-        </div>
-      )}
 
-      {session.description && (
-        <section>
-          <h3>What this session is about</h3>
-          <p>{session.description}</p>
-        </section>
-      )}
+      <section>
+        <h3>About this session</h3>
+        <div className="qe-field">
+          <label htmlFor="session-description">Description</label>
+          <textarea
+            id="session-description"
+            value={draftDescription}
+            onChange={(e) => setDraftDescription(e.target.value)}
+            placeholder="What are you trying to accomplish?"
+            rows={2}
+          />
+        </div>
+        <div className="qe-field">
+          <label htmlFor="session-device">Primary device</label>
+          <select
+            id="session-device"
+            value={draftDeviceId}
+            onChange={(e) => setDraftDeviceId(e.target.value)}
+          >
+            <option value="">No primary device</option>
+            {[...devicesById.values()].map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.nickname} ({d.platform})
+              </option>
+            ))}
+          </select>
+          <span className="field-hint">
+            The primary device is the main machine for this work — entries in the session can
+            still belong to other devices. Automatic command capture needs one.
+          </span>
+        </div>
+        <div className="qe-field">
+          <label htmlFor="session-outcome">Retrospective</label>
+          <textarea
+            id="session-outcome"
+            value={draftOutcome}
+            onChange={(e) => setDraftOutcome(e.target.value)}
+            placeholder="What happened and what was accomplished? Fill this in whenever — ending or reopening the session never clears it."
+            rows={3}
+          />
+          <span className="field-hint">
+            Free-form notes about the work — not a verdict. There is no summary or label
+            here; write what you want to remember.
+          </span>
+        </div>
+        {draftsDirty && (
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void saveDrafts()}
+              disabled={busy}
+            >
+              {busy ? "Saving…" : "Save changes"}
+            </button>
+            <button type="button" className="btn btn-quiet" onClick={discardDrafts} disabled={busy}>
+              Discard
+            </button>
+          </div>
+        )}
+      </section>
+
       {session.objective && session.objective !== session.description && (
         <section>
           <h3>Objective</h3>
@@ -595,118 +631,17 @@ export default function SessionDetail({
         </section>
       )}
 
-      {closed && session.outcome && (
-        <section className="outcome-box">
-          <h3>Retrospective — {sessionStatusLabel(session.status)}</h3>
-          <p>{session.outcome}</p>
-        </section>
-      )}
-      {closed && !session.outcome && (
-        <section className="outcome-box">
-          <h3>Retrospective — {sessionStatusLabel(session.status)}</h3>
-          <p className="field-hint">No retrospective was recorded when this session was closed.</p>
-        </section>
-      )}
-      {!closed && session.outcome && (
-        <section className="outcome-box">
-          <h3>Previous retrospective</h3>
-          <p>{session.outcome}</p>
-          <p className="field-hint">Recorded before this session was reopened.</p>
-        </section>
-      )}
-
-      {panel?.mode === "close" && (
+      {panel?.mode === "end" && (
         <section className="lifecycle-panel">
-          <h3>Close session</h3>
+          <h3>End session</h3>
           <p className="field-hint">
-            Closing records how the work ended — add a short retrospective blurb describing
-            what happened and what was accomplished. Entries keep their own status — closing
-            the session does not change them.
+            Ending records the end time and closes the open active period. The retrospective
+            above stays exactly as it is — add or edit it any time. Entries keep their own
+            status — ending the session does not change them.
           </p>
-          <div className="qe-field">
-            <label htmlFor="close-status">Final status</label>
-            <select
-              id="close-status"
-              value={closeStatus}
-              onChange={(e) => setCloseStatus(e.target.value)}
-            >
-              {SESSION_TERMINAL_STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  {sessionStatusLabel(s)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="qe-field">
-            <label htmlFor="close-outcome">Retrospective (optional)</label>
-            <textarea
-              id="close-outcome"
-              value={closeOutcome}
-              onChange={(e) => setCloseOutcome(e.target.value)}
-              placeholder="What happened and what was accomplished?"
-              rows={2}
-            />
-            <span className="field-hint">
-              Leaving the retrospective blank closes the session with none —
-              any outcome carried over from reopening is cleared.
-            </span>
-          </div>
           <div className="btn-row">
-            <button type="button" className="btn btn-primary" onClick={confirmClose} disabled={busy}>
-              {busy ? "Closing…" : "Close session"}
-            </button>
-            <button type="button" className="btn btn-quiet" onClick={() => setPanel(null)}>
-              Cancel
-            </button>
-          </div>
-        </section>
-      )}
-
-      {panel?.mode === "edit-outcome" && (
-        <section className="lifecycle-panel">
-          <h3>Edit retrospective</h3>
-          <p className="field-hint">
-            Fix the final status or the recorded retrospective without reopening the session — the
-            completion date stays as it is.
-          </p>
-          <div className="qe-field">
-            <label htmlFor="edit-status">Final status</label>
-            <select
-              id="edit-status"
-              value={editStatus}
-              onChange={(e) => setEditStatus(e.target.value)}
-            >
-              {SESSION_TERMINAL_STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  {sessionStatusLabel(s)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="qe-field">
-            <label htmlFor="edit-outcome">Retrospective</label>
-            <textarea
-              id="edit-outcome"
-              value={editOutcome}
-              onChange={(e) => setEditOutcome(e.target.value)}
-              placeholder="What happened and what was accomplished?"
-              rows={2}
-            />
-            {editStatus !== session.status && (
-              <span className="field-hint">
-                Changing the final status requires an updated retrospective — edit the text to explain
-                the new result.
-              </span>
-            )}
-          </div>
-          <div className="btn-row">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={confirmEditOutcome}
-              disabled={busy}
-            >
-              {busy ? "Saving…" : "Save changes"}
+            <button type="button" className="btn btn-primary" onClick={confirmEnd} disabled={busy}>
+              {busy ? "Ending…" : "End session"}
             </button>
             <button type="button" className="btn btn-quiet" onClick={() => setPanel(null)}>
               Cancel
@@ -719,19 +654,9 @@ export default function SessionDetail({
         <section className="lifecycle-panel">
           <h3>Reopen session</h3>
           <p className="field-hint">
-            Reopening returns the session to in progress and clears the completion date and the
-            recorded retrospective, unless you supply a revised one below.
+            Reopening clears the end time and opens a fresh active period, so new commands on
+            the primary device are captured again. The retrospective is kept.
           </p>
-          <div className="qe-field">
-            <label htmlFor="reopen-outcome">Revised retrospective (optional)</label>
-            <textarea
-              id="reopen-outcome"
-              value={reopenOutcome}
-              onChange={(e) => setReopenOutcome(e.target.value)}
-              placeholder="Leave blank to clear the previous retrospective."
-              rows={2}
-            />
-          </div>
           <div className="btn-row">
             <button type="button" className="btn btn-primary" onClick={confirmReopen} disabled={busy}>
               {busy ? "Reopening…" : "Reopen session"}

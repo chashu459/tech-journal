@@ -14,14 +14,16 @@ interface SessionsPageProps {
   devicesById: Map<string, Device>;
   counts: Map<string, number>;
   onOpen: (id: string) => void;
-  onEdit: (session: ExperimentSession) => void;
+  /** Immediate start (migration 0011): no creation form — the
+   * session starts now, on the current device, with a generated
+   * title the user can change later. */
   onNew: () => void;
   onChanged: () => void;
 }
 
 /**
  * Experiments list: in-progress sessions first (backend order),
- * closed sessions visually distinct. No search/filter in this
+ * ended sessions visually distinct. No search/filter in this
  * milestone, by design. Delete confirms first and never touches
  * the session's entries — the backend unlinks them via
  * `ON DELETE SET NULL`.
@@ -31,7 +33,6 @@ export default function SessionsPage({
   devicesById,
   counts,
   onOpen,
-  onEdit,
   onNew,
   onChanged,
 }: SessionsPageProps) {
@@ -64,11 +65,14 @@ export default function SessionsPage({
       <div className="page-header">
         <div>
           <h2>Experiments</h2>
-          <p>Group related work into sessions with an objective and an outcome.</p>
+          <p>
+            Group related work into sessions — start one when the work starts, write up what
+            happened afterwards.
+          </p>
         </div>
         <div className="btn-row">
           <button type="button" className="btn btn-primary" onClick={onNew}>
-            New Session
+            Start session
           </button>
         </div>
       </div>
@@ -85,11 +89,11 @@ export default function SessionsPage({
       {sessions.length === 0 ? (
         <EmptyState
           title="No sessions yet — create your first"
-          body="A session groups the journal entries for one piece of work — troubleshooting, a migration, setting up a new machine — and records how it ended."
+          body="A session groups the journal entries for one piece of work — troubleshooting, a migration, setting up a new machine. Starting one takes a single click; the title and retrospective can wait until the work is done."
         >
           <div className="btn-row" style={{ justifyContent: "center" }}>
             <button type="button" className="btn btn-primary" onClick={onNew}>
-              New Session
+              Start session
             </button>
           </div>
         </EmptyState>
@@ -115,7 +119,7 @@ export default function SessionsPage({
                     )}
                     <span className="dot-sep">Started {formatDate(s.started_at)}</span>
                     {s.completed_at && (
-                      <span className="dot-sep">Completed {formatDate(s.completed_at)}</span>
+                      <span className="dot-sep">Ended {formatDate(s.completed_at)}</span>
                     )}
                     <span className="dot-sep">
                       {count} {count === 1 ? "entry" : "entries"}
@@ -124,9 +128,6 @@ export default function SessionsPage({
                   {s.description && <span className="preview">{s.description}</span>}
                 </button>
                 <span className="btn-row session-actions">
-                  <button type="button" className="btn btn-quiet" onClick={() => onEdit(s)}>
-                    Edit
-                  </button>
                   <button
                     type="button"
                     className="btn btn-quiet btn-danger"

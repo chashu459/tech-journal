@@ -409,6 +409,21 @@ async function main() {
               for (const id of new Set(args.commandIds)) set.add(id);
               return s;
             }
+            // Immediate start (migration 0011): the stub has no
+            // registered current device, so starts are device-less
+            // — mirroring the real no-device path, including its
+            // dedup: a second start returns the active session
+            // this case created instead of duplicating it.
+            case "start_session": {
+              const existing = tj.sessions.find((s) => (tj.startedIds || []).includes(s.id) && s.status === "in_progress");
+              if (existing) return { session: { ...existing }, created: false };
+              const now = new Date().toISOString();
+              const title = (args.title || "").trim() || "Untitled session";
+              const s = { id: "session-started-" + (tj.sessions.length + 1), device_id: null, title, objective: null, description: null, status: "in_progress", started_at: now, completed_at: null, outcome: null, created_at: now, updated_at: now };
+              tj.sessions.push(s);
+              (tj.startedIds = tj.startedIds || []).push(s.id);
+              return { session: { ...s }, created: true };
+            }
             case "device_entry_counts": return [];
             case "session_entry_counts": return [];
             case "get_collection_settings": return { ...tj.settings };
@@ -655,7 +670,7 @@ async function main() {
     // --- selection is preserved across detail open/close
     await boxes.nth(1).click();
     await page.locator(".command-main", { hasText: "cargo test" }).first().click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     check("detail shows command text", (await page.locator(".command-text-block").textContent()).includes("cargo test"));
     check("detail shows exit code 1", (await page.locator(".meta-table").textContent()).includes("exit code 1"));
     check("detail shows bash version", (await page.locator(".meta-table").textContent()).includes("bash 5.2.21"));
@@ -670,7 +685,7 @@ async function main() {
     await page.getByRole("button", { name: "← Back to Activity" }).click();
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
     await page.locator(".command-main", { hasText: "nocapture" }).first().click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     await page.getByRole("button", { name: "Copy full command" }).click();
     await page.getByRole("button", { name: "Copied ✓" }).waitFor({ timeout: 5000 });
     const copiedLong = await page.evaluate(() => navigator.clipboard.readText());
@@ -772,68 +787,51 @@ async function main() {
     toolbar = await page.locator(".toolbar-count").textContent();
     check("bulk delete removes only selected", n === 10 && /10 commands/.test(toolbar), `rows ${n}, toolbar ${toolbar}`);
 
-    // --- toolbar block: single command, exact pattern + preview
+    // --- detail-view block (Part 1): the toolbar actions moved
+    // into the command detail, where the target is unambiguous.
     // At this point 10 commands remain (cmd-1/cmd-2 bulk-deleted).
-    await boxes.nth(0).click(); // npm run build
-    await page.locator(".list-toolbar").getByRole("button", { name: "Block command…" }).click();
-    const blockPanel = page.locator(".lifecycle-panel", { hasText: "Block 1 command" });
-    await blockPanel.waitFor({ timeout: 5000 });
-    const blockDraft = await page.locator("#action-draft").inputValue();
-    check("block panel prefilled with the command", blockDraft === "npm run build", JSON.stringify(blockDraft));
-    const blockPreview = await blockPanel.locator(".field-hint", { hasText: "Would block" }).textContent();
-    check("block preview shows exact match count", /Would block 1 of 10 commands/.test(blockPreview), blockPreview);
-    await blockPanel.getByRole("button", { name: "Add to blocklist" }).click();
+    // Open the npm row's detail: the block section is prefilled
+    // with the full command text.
+    await page.locator(".command-row", { hasText: "npm run build" }).locator(".command-main").click();
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
+    const blockDraft = await page.locator("#block-command-draft").inputValue();
+    check("detail block prefilled with the command", blockDraft === "npm run build", JSON.stringify(blockDraft));
+    const blockPreview = await page.locator("section", { hasText: "Block commands like this" }).locator(".field-hint", { hasText: "Would block" }).textContent();
+    check("detail block preview shows exact match count", /Would block 1 of 10 commands/.test(blockPreview), blockPreview);
+    await page.locator("section", { hasText: "Block commands like this" }).getByRole("button", { name: "Add to blocklist" }).click();
     await page.waitForFunction(
       () => document.querySelector(".status-line")?.textContent.includes("Added to the blocklist"),
       null, { timeout: 5000 },
     );
     const blockNote = await page.locator(".status-line").textContent();
-    check("block save confirms, future-only", /Added to the blocklist/.test(blockNote) && /already captured are unchanged/.test(blockNote), blockNote);
-    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+    check("detail block save confirms, future-only", /Added to the blocklist/.test(blockNote) && /already captured are unchanged/.test(blockNote), blockNote);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
 
-    // --- toolbar block: directory, only when the selection shares one
-    // Two commands under /Users/chashu/secret-project: the button is
-    // offered and prefilled with their common directory.
-    await boxes.nth(4).click(); // ls -la /private/tmp
-    await boxes.nth(8).click(); // vim notes.txt
-    const dirBtn = page.locator(".list-toolbar").getByRole("button", { name: "Block directory…" });
-    check("directory block offered when selection shares a directory", await dirBtn.isEnabled());
-    await dirBtn.click();
-    const dirPanel = page.locator(".lifecycle-panel", { hasText: "Block directory" });
-    await dirPanel.waitFor({ timeout: 5000 });
-    const dirDraft = await page.locator("#action-draft").inputValue();
-    check("directory panel prefilled with the common directory", dirDraft === "/Users/chashu/secret-project", JSON.stringify(dirDraft));
-    const dirPreview = await dirPanel.locator(".field-hint", { hasText: "Would block" }).textContent();
-    check("directory preview counts prefix matches", /Would block 2 of 10 commands/.test(dirPreview), dirPreview);
-    await dirPanel.getByRole("button", { name: "Add to blocklist" }).click();
+    // --- detail-view block: directory, prefilled from the command.
+    await page.locator(".command-row", { hasText: "ls -la /private/tmp" }).locator(".command-main").click();
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
+    const dirDraft = await page.locator("#block-directory-draft").inputValue();
+    check("detail directory prefilled with the command's directory", dirDraft === "/Users/chashu/secret-project", JSON.stringify(dirDraft));
+    const dirPreview = await page.locator("section", { hasText: "Block this directory" }).locator(".field-hint", { hasText: "Would block" }).textContent();
+    check("detail directory preview counts prefix matches", /Would block 2 of 10 commands/.test(dirPreview), dirPreview);
+    await page.locator("section", { hasText: "Block this directory" }).getByRole("button", { name: "Add to blocklist" }).click();
     await page.waitForFunction(
       () => document.querySelector(".status-line")?.textContent.includes("Added to the blocklist"),
       null, { timeout: 5000 },
     );
-    check("directory block confirms", true);
-    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
-    // Differing working directories: directory blocking is not offered.
-    await boxes.nth(0).click(); // npm run build — /Users/chashu/tech-journal
-    await boxes.nth(4).click(); // ls -la /private/tmp — /Users/chashu/secret-project
-    check(
-      "directory block disabled when directories differ",
-      await page.locator(".list-toolbar").getByRole("button", { name: "Block directory…" }).isDisabled(),
-    );
-    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+    check("detail directory block confirms", true);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
 
-    // --- toolbar block: multiple selections get a blank draft
-    // (concatenating several commands into one pattern would be nonsense).
-    await boxes.nth(0).click();
-    await boxes.nth(1).click();
-    await page.locator(".list-toolbar").getByRole("button", { name: "Block command…" }).click();
-    const multiBlockPanel = page.locator(".lifecycle-panel", { hasText: "Block 2 commands" });
-    await multiBlockPanel.waitFor({ timeout: 5000 });
-    check("multi-select block draft starts blank", (await page.locator("#action-draft").inputValue()) === "");
-    await page.locator("#action-draft").fill("zzzz-no-match");
-    const multiPreview = await multiBlockPanel.locator(".field-hint", { hasText: "Would block" }).textContent();
-    check("multi-select block preview explains the scope", /Would block 0 of 10 commands/.test(multiPreview) && /not just the selected ones/.test(multiPreview), multiPreview);
-    await multiBlockPanel.getByRole("button", { name: "Cancel" }).click();
-    await page.locator(".list-toolbar").getByRole("button", { name: "Clear", exact: true }).click();
+    // --- detail-view block: a custom pattern with no matches.
+    await page.locator(".command-row", { hasText: "npm run build" }).locator(".command-main").click();
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
+    await page.locator("#block-command-draft").fill("zzzz-no-match");
+    const noMatchPreview = await page.locator("section", { hasText: "Block commands like this" }).locator(".field-hint", { hasText: "Would block" }).textContent();
+    check("detail block preview with no matches", /Would block 0 of 10 commands/.test(noMatchPreview), noMatchPreview);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    await page.locator(".command-row").first().waitFor({ timeout: 5000 });
 
     // --- settings shows both new rules, removable
     await page.locator(".nav-item", { hasText: "Settings" }).click();
@@ -877,51 +875,55 @@ async function main() {
     await page.getByRole("button", { name: "Show ignored" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 9, null, { timeout: 5000 });
     check("hiding again removes the row", true);
-    // Toolbar ignore: prefill is the first token, preview counts
-    // token-prefix matches over the loaded rows.
-    await page.locator(".command-row", { hasText: "git pull" }).locator(".row-checkbox").click();
-    await page.locator(".list-toolbar").getByRole("button", { name: "Ignore command…" }).click();
-    const ignorePanel = page.locator(".lifecycle-panel", { hasText: "Ignore 1 command" });
-    await ignorePanel.waitFor({ timeout: 5000 });
-    const ignoreDraft = await page.locator("#action-draft").inputValue();
-    check("ignore panel prefilled with first token", ignoreDraft === "git", JSON.stringify(ignoreDraft));
-    const ignorePreview = await ignorePanel.locator(".field-hint", { hasText: "Would hide" }).textContent();
-    check("ignore preview counts token-prefix matches", /Would hide 2 of 9 commands/.test(ignorePreview), ignorePreview);
-    await ignorePanel.getByRole("button", { name: "Cancel" }).click();
-    // Multi-select: the draft starts blank (one pattern cannot be
-    // the prefill of two different commands).
-    await page.locator(".command-row", { hasText: "git log" }).locator(".row-checkbox").click();
-    await page.locator(".list-toolbar").getByRole("button", { name: "Ignore command…" }).click();
-    const multiIgnorePanel = page.locator(".lifecycle-panel", { hasText: "Ignore 2 commands" });
-    await multiIgnorePanel.waitFor({ timeout: 5000 });
-    check("multi-select ignore draft starts blank", (await page.locator("#action-draft").inputValue()) === "");
-    await page.locator("#action-draft").fill("git");
-    const multiIgnorePreview = await multiIgnorePanel.locator(".field-hint", { hasText: "Would hide" }).textContent();
-    check("multi-select ignore preview explains the scope", /Would hide 2 of 9 commands/.test(multiIgnorePreview) && /not just the selected ones/.test(multiIgnorePreview), multiIgnorePreview);
-    await multiIgnorePanel.getByRole("button", { name: "Add to ignore list" }).click();
+    // Detail-view ignore: prefill is the first token, preview
+    // counts token-prefix matches over the loaded rows.
+    await page.locator(".command-row", { hasText: "git pull" }).locator(".command-main").click();
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
+    const ignoreDraft = await page.locator("#ignore-draft").inputValue();
+    check("detail ignore prefilled with first token", ignoreDraft === "git", JSON.stringify(ignoreDraft));
+    const ignorePreview = await page.locator("section", { hasText: "Manage ignore-list behavior" }).locator(".field-hint", { hasText: "Would hide" }).textContent();
+    check("detail ignore preview counts token-prefix matches", /Would hide 2 of 9 commands/.test(ignorePreview), ignorePreview);
+    await page.locator("section", { hasText: "Manage ignore-list behavior" }).getByRole("button", { name: "Add to ignore list" }).click();
     await page.waitForFunction(
       () => document.querySelector(".status-line")?.textContent.includes("Added to the ignore list"),
       null, { timeout: 5000 },
     );
     const ignoreNote = await page.locator(".status-line").textContent();
-    check("ignore save confirms, stored-not-deleted", /Added to the ignore list/.test(ignoreNote) && /stay stored/.test(ignoreNote), ignoreNote);
+    check("detail ignore save confirms, stored-not-deleted", /Added to the ignore list/.test(ignoreNote) && /stay stored/.test(ignoreNote), ignoreNote);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
     await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 7, null, { timeout: 5000 });
-    check("git commands hidden after toolbar ignore", true);
+    check("git commands hidden after detail ignore", true);
     // Show ignored reveals them again, badged (ls + the two git rows).
     await page.getByRole("button", { name: "Show ignored" }).click();
     await page.locator(".command-row", { hasText: "git pull" }).first().waitFor({ timeout: 5000 });
     n = await page.locator(".command-row").count();
     check("show ignored reveals the rows", n === 10, `rows ${n}`);
     check("ignored rows carry badges", (await page.locator(".command-ignored").count()) === 3);
+    // The detail names the pattern hiding the command, and the
+    // detail can remove it.
+    await page.locator(".command-row", { hasText: "git pull" }).locator(".command-main").click();
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
+    const hidingText = await page.locator("section", { hasText: "Manage ignore-list behavior" }).textContent();
+    check("detail names the hiding pattern", hidingText.includes("hidden by the ignore pattern “git”"), hidingText.slice(0, 200));
+    await page.getByRole("button", { name: "Remove that pattern" }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".status-line")?.textContent.includes("Removed “git” from the ignore list"),
+      null, { timeout: 5000 },
+    );
+    check("detail removes the hiding pattern", true);
+    await page.getByRole("button", { name: "← Back to Activity" }).click();
+    // "Show ignored" is still on, so all 10 rows show; turning it
+    // off hides the ls row again (its pattern is still active).
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 10, null, { timeout: 5000 });
+    check("removing git pattern restores the git rows", true);
     await page.getByRole("button", { name: "Show ignored" }).click();
-    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 7, null, { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelectorAll(".command-row").length === 9, null, { timeout: 5000 });
     check("hiding again removes the rows", true);
-    // Clean up: remove both patterns in Settings; all 10 return.
+    // Clean up: remove the ls pattern in Settings (git was
+    // already removed from the command detail); all 10 return.
     await page.locator(".nav-item", { hasText: "Settings" }).click();
     await page.getByRole("button", { name: "Remove ignore pattern ls" }).click();
     await page.waitForFunction(() => !document.querySelector("main").textContent.includes("Remove ignore pattern ls"), null, { timeout: 5000 });
-    await page.getByRole("button", { name: "Remove ignore pattern git" }).click();
-    await page.waitForFunction(() => !document.querySelector("main").textContent.includes("Remove ignore pattern git"), null, { timeout: 5000 });
     await page.locator(".nav-item", { hasText: "Activity" }).click();
     await page.locator(".command-row").first().waitFor({ timeout: 5000 });
     n = await page.locator(".command-row").count();
@@ -1061,7 +1063,7 @@ async function main() {
     // --- entry detail shows linked commands and unlinks one
     await page.locator(".nav-item", { hasText: "Journal" }).click();
     await page.locator(".entry-card", { hasText: "Fix the iCloud junction" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     const entryAssoc = page.locator(".assoc-list");
     check(
       "entry detail lists linked commands",
@@ -1108,7 +1110,7 @@ async function main() {
     await page.getByRole("button", { name: "Edit", exact: true }).click();
     await page.locator(".nav-item", { hasText: "Journal" }).click();
     await page.locator(".entry-card", { hasText: "Investigate slow boot" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     await page.getByRole("button", { name: "Edit", exact: true }).click();
     await page.locator("#editor-title").waitFor({ timeout: 5000 });
     await page.waitForTimeout(900);
@@ -1134,11 +1136,47 @@ async function main() {
       null, { timeout: 5000 },
     );
 
+    // --- immediate start (Part 2): Start session creates and
+    // opens a session with a generated title; starting again while
+    // it is active returns to it instead of duplicating.
+    await page.locator(".nav-item", { hasText: "Experiments" }).click();
+    await page.getByRole("button", { name: "Start session" }).first().click();
+    await page.waitForFunction(
+      () => (document.querySelector(".detail input.title-input")?.value ?? "") !== "",
+      null, { timeout: 5000 },
+    );
+    const startedTitle = await page.locator(".detail input.title-input").inputValue();
+    check(
+      "start session opens a session with a generated title",
+      /^Session — /.test(startedTitle),
+      startedTitle,
+    );
+    check(
+      "started session is in progress",
+      (await page.locator(".detail").textContent()).includes("In progress"),
+      (await page.locator(".detail").textContent()).slice(0, 300),
+    );
+    await page.getByRole("button", { name: "← Back to Experiments" }).click();
+    await page.getByRole("button", { name: "Start session" }).first().click();
+    await page.waitForFunction(
+      () => (document.querySelector(".detail input.title-input")?.value ?? "") !== "",
+      null, { timeout: 5000 },
+    );
+    const returnedTitle = await page.locator(".detail input.title-input").inputValue();
+    check("starting again returns to the active session", returnedTitle === startedTitle, returnedTitle);
+    await page.getByRole("button", { name: "← Back to Experiments" }).click();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll(".session-main")].some((el) => el.textContent.includes("Session — ")),
+      null, { timeout: 5000 },
+    );
+    const startedCount = await page.evaluate((title) => [...document.querySelectorAll(".session-main")].filter((el) => el.textContent.includes(title)).length, startedTitle);
+    check("no duplicate started session", startedCount === 1, `got ${startedCount}`);
+
     // --- session detail shows direct + inherited, deduplicated
     await page.locator(".nav-item", { hasText: "Experiments" }).click();
     await page.locator(".session-main", { hasText: "Move iCloud Photos to D:" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
-    const npmRow = page.locator(".assoc-row", { hasText: "npm run build" });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
+    const npmRow = page.locator(".command-row", { hasText: "npm run build" });
     check("session lists the directly linked command once", (await npmRow.count()) === 1, `got ${await npmRow.count()}`);
     const npmText = await npmRow.textContent();
     check(
@@ -1146,7 +1184,7 @@ async function main() {
       npmText.includes("Direct link") && npmText.includes("Via entry:") && npmText.includes("Fix the iCloud junction"),
       npmText,
     );
-    const longRow = page.locator(".assoc-row", { hasText: "nocapture" });
+    const longRow = page.locator(".command-row", { hasText: "nocapture" });
     const longText = await longRow.textContent();
     check(
       "direct-only command shows no via-entry source",
@@ -1155,13 +1193,13 @@ async function main() {
     );
     check(
       "command unlinked from the entry is gone from the session",
-      (await page.locator(".assoc-row", { hasText: "Get-ChildItem" }).count()) === 0,
+      (await page.locator(".command-row", { hasText: "Get-ChildItem" }).count()) === 0,
     );
     // Unlinking the direct link leaves the inherited one.
     await npmRow.getByRole("button", { name: "Unlink direct link" }).click();
     await page.waitForFunction(
       () => {
-        const row = [...document.querySelectorAll(".assoc-row")].find((r) => r.textContent.includes("npm run build"));
+        const row = [...document.querySelectorAll(".command-row")].find((r) => r.textContent.includes("npm run build"));
         return row && !row.textContent.includes("Direct link") && row.textContent.includes("Via entry:");
       },
       null, { timeout: 5000 },
@@ -1192,7 +1230,7 @@ async function main() {
     const groupHeader = await page.locator(".command-group", { hasText: "Initial installation" }).locator(".command-group-header").textContent();
     check("group header counts members", /1 command/.test(groupHeader), groupHeader);
     // Move it back to Ungrouped with the same picker.
-    await page.locator(".command-group", { hasText: "Initial installation" }).locator(".assoc-row", { hasText: "npm run build" }).locator(".group-select").selectOption("");
+    await page.locator(".command-group", { hasText: "Initial installation" }).locator(".command-row", { hasText: "npm run build" }).locator(".group-select").selectOption("");
     await page.waitForFunction(
       () => {
         const g = [...document.querySelectorAll(".command-group")].find((el) => el.querySelector("h4")?.textContent === "Ungrouped");
@@ -1217,7 +1255,7 @@ async function main() {
     );
     check(
       "deleting the group keeps the command in the session",
-      (await page.locator(".assoc-row", { hasText: "npm run build" }).count()) === 1,
+      (await page.locator(".command-row", { hasText: "npm run build" }).count()) === 1,
     );
     // The via-entry title navigates to the entry, and Back returns
     // to this session.
@@ -1238,7 +1276,7 @@ async function main() {
     check("related entry opens from the entry detail", true);
     await page.getByRole("button", { name: "← Back to Journal" }).click();
     await page.waitForFunction(
-      () => document.querySelector(".detail h2")?.textContent === "Move iCloud Photos to D:",
+      () => document.querySelector(".detail input.title-input")?.value === "Move iCloud Photos to D:",
       null, { timeout: 5000 },
     );
     check("back from a related entry returns to the session", true);
@@ -1251,7 +1289,7 @@ async function main() {
     );
     await page.getByRole("button", { name: "← Back to Journal" }).click();
     await page.waitForFunction(
-      () => document.querySelector(".detail h2")?.textContent === "Move iCloud Photos to D:",
+      () => document.querySelector(".detail input.title-input")?.value === "Move iCloud Photos to D:",
       null, { timeout: 5000 },
     );
     check("back from the entry returns to the session", true);
@@ -1277,7 +1315,7 @@ async function main() {
     );
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.waitForFunction(
-      () => document.querySelector(".detail h2")?.textContent === "Move iCloud Photos to D:",
+      () => document.querySelector(".detail input.title-input")?.value === "Move iCloud Photos to D:",
       null, { timeout: 5000 },
     );
     check("cancel from a related draft returns to the session", true);
@@ -1322,7 +1360,7 @@ async function main() {
       await createPanel.getByRole("button", { name: "Cancel" }).isDisabled(),
     );
     await page.waitForFunction(
-      () => document.querySelector(".detail h2")?.textContent === "Guard session",
+      () => document.querySelector(".detail input.title-input")?.value === "Guard session",
       null, { timeout: 5000 },
     );
     const createsAfter = await page.evaluate(() => window.__tj.calls.create_session_with_commands || 0);
@@ -1356,7 +1394,7 @@ async function main() {
     );
     await createPanel.getByRole("button", { name: "Create session", exact: true }).click();
     await page.waitForFunction(
-      () => document.querySelector(".detail h2")?.textContent === "Smoke session",
+      () => document.querySelector(".detail input.title-input")?.value === "Smoke session",
       null, { timeout: 5000 },
     );
     const createdText = await page.locator(".detail").textContent();
@@ -1386,7 +1424,7 @@ async function main() {
     // confirm dialog, and the entry lands in session-1's timeline.
     await page.locator(".nav-item", { hasText: "Experiments" }).click();
     await page.locator(".session-main", { hasText: "Rebuild the NAS" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     await page.getByRole("button", { name: "New entry in this session" }).click();
     await page.locator("#editor-title").waitFor({ timeout: 5000 });
     await page.locator("#editor-session").selectOption("session-1");
@@ -1394,7 +1432,7 @@ async function main() {
     const dialogsBeforeM8a = dialogs.length;
     await page.getByRole("button", { name: "Save Draft", exact: true }).click();
     await page.waitForFunction(
-      () => document.querySelector(".detail h2")?.textContent === "Rebuild the NAS",
+      () => document.querySelector(".detail input.title-input")?.value === "Rebuild the NAS",
       null, { timeout: 5000 },
     );
     check(
@@ -1404,7 +1442,7 @@ async function main() {
     );
     await page.locator(".nav-item", { hasText: "Experiments" }).click();
     await page.locator(".session-main", { hasText: "Move iCloud Photos to D:" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     check(
       "new entry switched to the other session appears in its timeline",
       (await page.locator(".timeline").textContent()).includes("M8 moved entry"),
@@ -1418,7 +1456,7 @@ async function main() {
     // the move lands in session-2.
     await page.locator(".nav-item", { hasText: "Journal" }).click();
     await page.locator(".entry-card", { hasText: "Fix the iCloud junction" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     await page.getByRole("button", { name: "Edit", exact: true }).click();
     await page.locator("#editor-title").waitFor({ timeout: 5000 });
     await page.locator("#editor-session").selectOption("session-2");
@@ -1454,7 +1492,7 @@ async function main() {
     );
     await page.locator(".nav-item", { hasText: "Experiments" }).click();
     await page.locator(".session-main", { hasText: "Rebuild the NAS" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     check(
       "moved entry appears in the new session timeline",
       (await page.locator(".timeline").textContent()).includes("Fix the iCloud junction"),
@@ -1465,18 +1503,18 @@ async function main() {
     // keeps the detail on screen with an inline error + Retry.
     await page.locator(".nav-item", { hasText: "Experiments" }).click();
     await page.locator(".session-main", { hasText: "Move iCloud Photos to D:" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     await page.evaluate(() => { window.__tj.failNextSessionDetail = true; });
     await page.locator(".timeline-row", { hasText: "M8 moved entry" }).locator(".timeline-unlink").click();
     await page.waitForFunction(
       () => document.querySelector(".detail .error-box")?.textContent.includes("session detail failed"),
       null, { timeout: 5000 },
     );
-    check(
-      "failed refresh keeps the session detail on screen",
-      (await page.locator(".detail h2").textContent()) === "Move iCloud Photos to D:",
-      await page.locator(".detail h2").textContent(),
+    await page.waitForFunction(
+      () => document.querySelector(".detail input.title-input")?.value === "Move iCloud Photos to D:",
+      null, { timeout: 5000 },
     );
+    check("failed refresh keeps the session detail on screen", true);
     await page.locator(".detail .error-box").getByRole("button", { name: "Retry" }).click();
     await page.waitForFunction(
       () => ![...document.querySelectorAll(".timeline-row")].some((r) => r.textContent.includes("M8 moved entry")),
@@ -1488,7 +1526,7 @@ async function main() {
     // command — the detail stays, with an inline error + Retry.
     await page.locator(".nav-item", { hasText: "Journal" }).click();
     await page.locator(".entry-card", { hasText: "Fix the iCloud junction" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
+    await page.locator(".detail input.title-input, .detail h2").waitFor({ timeout: 5000 });
     await page.evaluate(() => { window.__tj.failNextEntryDetail = true; });
     await page.locator(".assoc-row", { hasText: "npm run build" }).getByRole("button", { name: "Unlink" }).click();
     await page.waitForFunction(
@@ -1507,32 +1545,50 @@ async function main() {
     );
     check("retry after failed refresh shows the unlinked command is gone", true);
 
-    // --- M1 (UI): closing a reopened session with a blank outcome
-    // clears the carried-over outcome instead of attaching the
-    // reopen rationale to the new verdict.
+    // --- M1 (UI, migration 0011): ending a reopened session
+    // keeps the retrospective — ending only records the end time,
+    // and there is no verdict to pick anymore. Reopening keeps it
+    // too.
     await page.locator(".nav-item", { hasText: "Experiments" }).click();
     await page.locator(".session-main", { hasText: "Reopened drive recovery" }).click();
-    await page.locator(".detail h2").waitFor({ timeout: 5000 });
-    check(
-      "reopened session shows its previous outcome",
-      (await page.locator(".detail").textContent()).includes("Retrying with a new drive"),
-      await page.locator(".detail").textContent(),
-    );
-    await page.getByRole("button", { name: "Close session", exact: true }).click();
-    const closePanel = page.locator(".lifecycle-panel", { hasText: "Close session" });
-    await closePanel.waitFor({ timeout: 5000 });
-    // Leave the outcome blank (the default) and close.
-    await closePanel.getByRole("button", { name: "Close session", exact: true }).click();
     await page.waitForFunction(
-      () => document.querySelector(".detail")?.textContent.includes("No retrospective was recorded when this session was closed"),
+      () => document.querySelector("#session-outcome")?.value === "Retrying with a new drive",
+      null, { timeout: 5000 },
+    );
+    check("reopened session shows its previous retrospective", true);
+    await page.getByRole("button", { name: "End session", exact: true }).click();
+    const endPanel = page.locator(".lifecycle-panel", { hasText: "End session" });
+    await endPanel.waitFor({ timeout: 5000 });
+    await endPanel.getByRole("button", { name: "End session", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail")?.textContent.includes("Ended"),
       null, { timeout: 5000 },
     );
     const lastPatch = await page.evaluate(() => window.__tj.lastSessionPatch);
     check(
-      "blank close of a reopened session clears the carried-over outcome",
-      lastPatch && lastPatch.status === "successful" && lastPatch.clear_outcome === true,
+      "ending sends only the ended status, no outcome clearing",
+      lastPatch && lastPatch.status === "ended" && lastPatch.clear_outcome !== true,
       JSON.stringify(lastPatch),
     );
+    await page.waitForFunction(
+      () => document.querySelector("#session-outcome")?.value === "Retrying with a new drive",
+      null, { timeout: 5000 },
+    );
+    check("ending keeps the retrospective", true);
+    // Reopening keeps it too.
+    await page.getByRole("button", { name: "Reopen", exact: true }).click();
+    const reopenPanel = page.locator(".lifecycle-panel", { hasText: "Reopen session" });
+    await reopenPanel.waitFor({ timeout: 5000 });
+    await reopenPanel.getByRole("button", { name: "Reopen session", exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".detail")?.textContent.includes("In progress"),
+      null, { timeout: 5000 },
+    );
+    await page.waitForFunction(
+      () => document.querySelector("#session-outcome")?.value === "Retrying with a new drive",
+      null, { timeout: 5000 },
+    );
+    check("reopening keeps the retrospective", true);
 
     // --- M3: concurrent Show More requests cannot append the same
     // page twice. Push 100 older stub commands, refresh to a full

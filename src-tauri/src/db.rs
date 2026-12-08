@@ -36,7 +36,7 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// Current schema version. Bump when a new migration file is added.
-pub const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 /// The single embedded migration, applied in order by [`Db::run_migrations`].
 const MIGRATION_0001: &str = include_str!("../migrations/0001_initial.sql");
@@ -49,6 +49,7 @@ const MIGRATION_0007: &str = include_str!("../migrations/0007_device_raw_identif
 const MIGRATION_0008: &str = include_str!("../migrations/0008_command_activity_seq.sql");
 const MIGRATION_0009: &str = include_str!("../migrations/0009_command_associations.sql");
 const MIGRATION_0010: &str = include_str!("../migrations/0010_work_sessions_and_groups.sql");
+const MIGRATION_0011: &str = include_str!("../migrations/0011_session_ended_lifecycle.sql");
 
 /// UTC timestamp in ISO-8601 form, e.g. `2026-12-04T20:00:00Z`.
 pub fn now_utc() -> String {
@@ -1200,18 +1201,40 @@ impl Db {
             (8, MIGRATION_0008),
             (9, MIGRATION_0009),
             (10, MIGRATION_0010),
+            (11, MIGRATION_0011),
         ];
         for (version, sql) in migrations {
             if applied.contains(version) {
                 continue;
             }
-            let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![version, now_utc()],
-            )?;
-            tx.commit()?;
+            // Foreign-key enforcement is disabled for the duration of
+            // each migration transaction and restored afterwards.
+            // SQLite cannot toggle it inside a transaction, and
+            // migration 0011 recreates `experiment_sessions`: with
+            // FKs on, DROP TABLE would first delete the session rows,
+            // cascading into the association/group/period tables and
+            // nulling entry and change links. Migrations never rely
+            // on FK enforcement to fail — they only add schema and
+            // backfill from existing rows — so disabling it here
+            // changes nothing for migrations 0001–0010, and the
+            // restore path still verifies foreign keys on the
+            // installed database afterwards (see
+            // `check_live_integrity`). The restore is in a `let`
+            // binding, not a `?` early-return, so FKs are turned
+            // back on even when the migration itself fails.
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let result = (|| -> Result<()> {
+                let tx = conn.transaction()?;
+                tx.execute_batch(sql)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![version, now_utc()],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            conn.pragma_update(None, "foreign_keys", "ON")?;
+            result?;
         }
         Ok(())
     }
@@ -1735,7 +1758,7 @@ impl Db {
     ) -> Result<ExperimentSession> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         // One active session per device (see DECISIONS.md). A
-        // session created with an explicit terminal status, or with
+        // session created with an explicit ended status, or with
         // no device, is never active, so it needs no check. The
         // mutex is held for the whole call, so the check and the
         // insert are atomic with respect to other Db calls.
@@ -1751,6 +1774,106 @@ impl Db {
     pub fn get_experiment_session(&self, id: &str) -> Result<Option<ExperimentSession>> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         Self::get_experiment_session_conn(&conn, id)
+    }
+
+    /// Start a session on a device, immediately: if that device
+    /// already has an active (`in_progress`) session, return it
+    /// (`created = false`) instead of creating a duplicate; otherwise
+    /// create a new `in_progress` session (`created = true`) with the
+    /// given title and `started_at` now. A blank title becomes
+    /// "Untitled session" — the user fills in a real title later as
+    /// part of the retrospective. `device_id` may be `None` (no
+    /// registered current device): the session is created without a
+    /// primary device and never auto-associates until one is set.
+    /// The lookup and the insert run under the single Db mutex, so
+    /// two concurrent starts cannot create duplicates. Device
+    /// resolution itself (hostname -> registered device) is the
+    /// caller's job — see `commands::resolve_current_device` — so
+    /// starting a session never registers or invents a device.
+    pub fn start_session(
+        &self,
+        device_id: Option<String>,
+        title: &str,
+    ) -> Result<StartSessionResult> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let existing = match &device_id {
+            Some(d) => Self::active_session_for_device_conn(&conn, d)?,
+            // No registered device: the device-less scope is one
+            // scope — return the active device-less session instead
+            // of stacking up untitled duplicates.
+            None => conn
+                .query_row(
+                    &format!(
+                        "SELECT {SESSION_COLUMNS} FROM experiment_sessions \
+                         WHERE device_id IS NULL AND status = 'in_progress' \
+                         ORDER BY started_at ASC LIMIT 1"
+                    ),
+                    [],
+                    row_session,
+                )
+                .optional()
+                .map_err(DbError::from)?,
+        };
+        if let Some(existing) = existing {
+            return Ok(StartSessionResult {
+                session: existing,
+                created: false,
+            });
+        }
+        let title = {
+            let t = title.trim();
+            if t.is_empty() {
+                "Untitled session".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let session = insert_session(
+            &conn,
+            &NewExperimentSession {
+                device_id,
+                title,
+                objective: None,
+                description: None,
+                status: Some("in_progress".to_string()),
+                started_at: None,
+                completed_at: None,
+                outcome: None,
+            },
+        )?;
+        Ok(StartSessionResult {
+            session,
+            created: true,
+        })
+    }
+
+    /// The active (`in_progress`) session for a device, if any.
+    /// Public wrapper around [`active_session_for_device_conn`] for
+    /// callers (and tests) that do not already hold the connection.
+    pub fn active_session_for_device(&self, device_id: &str) -> Result<Option<ExperimentSession>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        Self::active_session_for_device_conn(&conn, device_id)
+    }
+
+    /// The active (`in_progress`) session for a device, if any.
+    /// Oldest start wins if the data is somehow inconsistent —
+    /// there should never be two, since creation and updates
+    /// enforce one active session per device.
+    fn active_session_for_device_conn(
+        conn: &Connection,
+        device_id: &str,
+    ) -> Result<Option<ExperimentSession>> {
+        conn.query_row(
+            &format!(
+                "SELECT {SESSION_COLUMNS} FROM experiment_sessions \
+                 WHERE device_id = ?1 AND status = 'in_progress' \
+                 ORDER BY started_at ASC LIMIT 1"
+            ),
+            params![device_id],
+            row_session,
+        )
+        .optional()
+        .map_err(DbError::from)
     }
 
     /// Read one session on a caller-owned connection, so code already
@@ -1820,17 +1943,22 @@ impl Db {
     /// discarded by its clear flag is not validated.
     ///
     /// Lifecycle rules, applied from the session's *current* status
-    /// (not from whatever the caller assumes it is). Closing
-    /// (`in_progress` -> a terminal status) sets `completed_at` to
-    /// now, preserves `started_at`, and records a supplied outcome.
-    /// Reopening (terminal -> `in_progress`) clears `completed_at`
-    /// and the previous outcome, unless the patch supplies a revised
-    /// one. Moving between two terminal statuses keeps the existing
-    /// `completed_at` — the session was already closed, only its
-    /// verdict changed. With no status change, `completed_at` and
-    /// `started_at` are untouched. Entry statuses are never touched
-    /// here: a session's lifecycle and its entries' editorial states
-    /// are independent (see docs/DECISIONS.md).
+    /// (not from whatever the caller assumes it is). There are only
+    /// two statuses (migration 0011): `in_progress` and `ended`.
+    /// Ending (`in_progress` -> `ended`) only stamps `completed_at`
+    /// to now and closes the open active period — it requires no
+    /// title, description, or retrospective, and it never touches
+    /// the outcome: the retrospective is content, not a verdict,
+    /// so ending with no outcome supplied leaves whatever text is
+    /// already there. Reopening (`ended` -> `in_progress`) clears
+    /// `completed_at` and opens a fresh active period, and likewise
+    /// preserves the retrospective. There is no terminal-to-terminal
+    /// rule any more (there is only one ended status), and no
+    /// outcome is ever cleared implicitly. With no status change,
+    /// `completed_at` and `started_at` are untouched. Entry
+    /// statuses are never touched here: a session's lifecycle and
+    /// its entries' editorial states are independent (see
+    /// docs/DECISIONS.md).
     pub fn update_experiment_session(
         &self,
         id: &str,
@@ -1866,29 +1994,6 @@ impl Db {
                 .unwrap_or_else(|| current.status.clone());
             let closing = current.status == "in_progress" && new_status != "in_progress";
             let reopening = current.status != "in_progress" && new_status == "in_progress";
-            // Changing between terminal statuses requires a new outcome:
-            // the old explanation must not silently carry over to a
-            // different final verdict (e.g. successful/"Drive is dead").
-            // The patch must supply a non-empty outcome in the same
-            // update; clearing it or leaving it out is rejected, and
-            // nothing is written. This applies to every terminal pair,
-            // including Abandoned. Closing from in_progress keeps the
-            // outcome optional; reopening clears it by default unless a
-            // revised one is supplied (handled in the outcome block
-            // below).
-            if current.status != "in_progress"
-                && new_status != "in_progress"
-                && new_status != current.status
-            {
-                let supplied_new_outcome = !patch.clear_outcome
-                    && matches!(&patch.outcome, Some(s) if !s.trim().is_empty());
-                if !supplied_new_outcome {
-                    return Err(DbError::InvalidInput(format!(
-                        "changing a session from '{}' to '{}' requires a new outcome",
-                        current.status, new_status
-                    )));
-                }
-            }
             let completed_at = if closing {
                 Some(now.clone())
             } else if reopening {
@@ -1896,25 +2001,21 @@ impl Db {
             } else {
                 current.completed_at.clone()
             };
-            // Outcome: `clear_outcome` wins over a supplied value
-            // (the supplied value is discarded, not validated or
-            // stored); otherwise an explicitly supplied (non-empty)
-            // value wins, an empty string clears it, and with neither,
-            // reopening clears the previous outcome and any other
-            // update leaves it alone.
+            // Outcome (the retrospective text): `clear_outcome` wins
+            // over a supplied value (the supplied value is discarded,
+            // not validated or stored); otherwise an explicitly
+            // supplied (non-empty) value wins, an empty string
+            // clears it, and with neither the current text is kept.
+            // Nothing here clears it implicitly: ending a session
+            // does not require a retrospective and does not erase
+            // one, and reopening preserves it (migration 0011).
             let outcome = if patch.clear_outcome {
                 None
             } else {
                 match &patch.outcome {
                     Some(s) if !s.trim().is_empty() => Some(s.clone()),
                     Some(_) => None,
-                    None => {
-                        if reopening {
-                            None
-                        } else {
-                            current.outcome.clone()
-                        }
-                    }
+                    None => current.outcome.clone(),
                 }
             };
             let title = patch.title.clone().unwrap_or_else(|| current.title.clone());
@@ -1949,7 +2050,7 @@ impl Db {
             // One active session per device (see DECISIONS.md): a
             // session that ends up `in_progress` with a device must
             // not collide with another active session on that
-            // device. This covers reopening (terminal -> in_progress)
+            // device. This covers reopening (ended -> in_progress)
             // and moving an in_progress session to a device that
             // already has one. The session itself is excluded.
             if new_status == "in_progress" {
@@ -1962,8 +2063,8 @@ impl Db {
             // rewriting it or bumping `updated_at`. This covers the
             // empty patch, a status set to its current value, and
             // redundant clears (e.g. clearing an already-NULL device).
-            // A real change or transition (close / reopen / terminal
-            // switch) still rewrites the row below.
+            // A real change or transition (end / reopen) still
+            // rewrites the row below.
             if title == current.title
                 && objective == current.objective
                 && description == current.description
@@ -1992,12 +2093,12 @@ impl Db {
                 ],
             )?;
             // Active periods follow the lifecycle, in the same
-            // transaction as the status change: closing ends the open
+            // transaction as the status change: ending ends the open
             // period at the same instant `completed_at` is stamped
-            // (so a command captured just before close but drained
+            // (so a command captured just before the end but drained
             // after it still associates — its occurred_at is before
             // the period end), and reopening opens a fresh period
-            // (so commands captured during the closed gap, drained
+            // (so commands captured during the ended gap, drained
             // after the reopen, do not associate — their occurred_at
             // falls in no open period).
             if closing {
@@ -5122,9 +5223,9 @@ pub(crate) fn insert_session(
     )?;
     // An in_progress session is active from its start: open its
     // first active period, so commands captured on its device from
-    // now on are automatically associated. A session created with a
-    // terminal status gets no period — it never auto-associates.
-    // (The dev seed creates its one session as `successful`, so it
+    // now on are automatically associated. A session created ended
+    // gets no period — it never auto-associates.
+    // (The dev seed creates its one session as `ended`, so it
     // opens no period.)
     if status == "in_progress" {
         open_active_period(conn, &id, &started_at)?;

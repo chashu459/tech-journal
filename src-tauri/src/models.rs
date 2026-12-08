@@ -155,11 +155,11 @@ pub const ENTRY_TYPES: [&str; 6] = [
 
 pub const ENTRY_STATUSES: [&str; 3] = ["draft", "published", "archived"];
 
-/// Experiment session lifecycle statuses: in progress, or one of the
-/// three terminal results a closed session ends in (see
-/// docs/DECISIONS.md, "Experiment Session design decisions"). There is
-/// no separate "archived" session state.
-pub const SESSION_STATUSES: [&str; 4] = ["in_progress", "successful", "failed", "abandoned"];
+/// Experiment session lifecycle statuses: in progress, or ended.
+/// A session is a period of work, not a task that succeeds or
+/// fails (migration 0011) — there is no successful/failed/abandoned
+/// verdict any more. `ended` covers every way a session can stop.
+pub const SESSION_STATUSES: [&str; 2] = ["in_progress", "ended"];
 
 /// One related entry, as returned by the detail view: the other entry's
 /// id and title, the relationship type, and which direction it runs in
@@ -223,12 +223,24 @@ pub struct ExperimentSession {
     pub status: String,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
-    /// Summary of the final result (migration 0004). NULL while a
-    /// session is in progress; set when it closes, cleared on reopen
-    /// unless a revised outcome is supplied with the reopen.
+    /// The retrospective text (migration 0004 added the column as
+    /// "outcome", the summary of the final result; migration 0011
+    /// redefined it — it is now free-form notes about the work,
+    /// editable any time, and never a verdict). NULL while no
+    /// retrospective has been written.
     pub outcome: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Result of starting a session immediately: the session, and
+/// whether it was just created (`true`) or was already active for
+/// the device (`false` — the existing session is returned, never a
+/// duplicate).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartSessionResult {
+    pub session: ExperimentSession,
+    pub created: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,19 +253,20 @@ pub struct NewExperimentSession {
     pub status: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
-    /// Normally None on creation — a new session has no outcome yet.
+    /// Normally None on creation — a new session has no
+    /// retrospective yet.
     pub outcome: Option<String>,
 }
 
 /// All-`Option` patch struct for sessions: `None` means "leave this
 /// field unchanged", following the `UpdateJournalEntry` convention.
-/// Two exceptions, both lifecycle-driven and documented on
+/// Two exceptions, both documented on
 /// [`crate::db::Db::update_experiment_session`]: `clear_device_id`
 /// sets the primary device to NULL, and `clear_outcome` sets the
-/// outcome to NULL (sending an empty outcome string does the same).
-/// A clear flag wins over a supplied value for the same field, and a
-/// value discarded by its clear flag is not validated.
-/// `started_at` is deliberately NOT patchable: closing preserves it
+/// retrospective to NULL (sending an empty outcome string does the
+/// same). A clear flag wins over a supplied value for the same field,
+/// and a value discarded by its clear flag is not validated.
+/// `started_at` is deliberately NOT patchable: ending preserves it
 /// and reopening never touches it. `completed_at` is derived from
 /// the status transition, never set directly by the caller.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

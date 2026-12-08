@@ -97,7 +97,7 @@ fn close_with_outcome(db: &Db, id: &str, outcome: &str) -> tech_journal::models:
     db.update_experiment_session(
         id,
         &UpdateExperimentSession {
-            status: Some("successful".to_string()),
+            status: Some("ended".to_string()),
             outcome: Some(outcome.to_string()),
             ..Default::default()
         },
@@ -163,10 +163,10 @@ fn migration_0010_applies_to_a_0009_database_and_backfills_open_periods() {
         )
         .unwrap();
     }
-    // Opening through Db must migrate 9 -> 10.
+    // Opening through Db must migrate 9 -> 11.
     let db = Db::open(&path).unwrap();
     assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 10);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 11);
     // The new tables exist.
     let conn = Connection::open(&path).unwrap();
     let periods: i64 = conn
@@ -192,11 +192,18 @@ fn migration_0010_applies_to_a_0009_database_and_backfills_open_periods() {
         .query_row("SELECT COUNT(*) FROM command_groups", [], |r| r.get(0))
         .unwrap();
     assert_eq!(groups, 0);
-    // Old data is intact.
+    // Old data is intact, and the v9 'successful' session is now
+    // 'ended' with its retrospective preserved (migration 0011).
     assert_eq!(db.list_experiment_sessions().unwrap().len(), 2);
+    let already_closed = db
+        .get_experiment_session("00000000-0000-0000-0000-000000000003")
+        .unwrap()
+        .unwrap();
+    assert_eq!(already_closed.status, "ended");
+    assert_eq!(already_closed.outcome.as_deref(), Some("Done."));
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 10);
+    assert_eq!(db2.schema_version().unwrap(), 11);
 }
 
 // ------------------------------------------------- automatic association
@@ -341,7 +348,7 @@ fn closing_stops_association_but_drain_after_close_still_links_earlier_commands(
     assert_eq!(db.commands_for_session(&session.id).unwrap().len(), 1);
     // Close with a retrospective blurb.
     let closed = close_with_outcome(&db, &session.id, "NAS rebuilt; two drives replaced.");
-    assert_eq!(closed.status, "successful");
+    assert_eq!(closed.status, "ended");
     assert_eq!(
         closed.outcome.as_deref(),
         Some("NAS rebuilt; two drives replaced.")
@@ -413,7 +420,8 @@ fn commands_captured_in_the_closed_gap_do_not_associate_after_reopen() {
     // one second after the close is strictly between close and
     // reopen, not inside the new period.
     std::thread::sleep(std::time::Duration::from_secs(2));
-    // Reopen: the outcome clears by default (existing rule).
+    // Reopen: the retrospective is preserved (migration 0011 — it
+    // is content, not a verdict tied to the ended status).
     let reopened = db
         .update_experiment_session(
             &session.id,
@@ -424,7 +432,7 @@ fn commands_captured_in_the_closed_gap_do_not_associate_after_reopen() {
         )
         .unwrap();
     assert_eq!(reopened.status, "in_progress");
-    assert_eq!(reopened.outcome, None);
+    assert_eq!(reopened.outcome.as_deref(), Some("First attempt stalled."));
     // A command captured while the session was closed (between
     // close and reopen), drained after the reopen, does NOT
     // associate — its occurred_at falls in no open period.
@@ -463,7 +471,8 @@ fn retrospective_blurb_survives_reopen_and_reclose() {
         .unwrap();
     let closed = close_with_outcome(&db, &session.id, "First try worked.");
     assert_eq!(closed.outcome.as_deref(), Some("First try worked."));
-    // Reopen without a revised outcome clears it (existing rule).
+    // Reopen without a revised outcome keeps the retrospective
+    // (migration 0011 — reopening never discards content).
     let reopened = db
         .update_experiment_session(
             &session.id,
@@ -473,8 +482,8 @@ fn retrospective_blurb_survives_reopen_and_reclose() {
             },
         )
         .unwrap();
-    assert_eq!(reopened.outcome, None);
-    // Close again with a new blurb: it persists.
+    assert_eq!(reopened.outcome.as_deref(), Some("First try worked."));
+    // Close again with a new blurb: it replaces the old one.
     let closed2 = close_with_outcome(&db, &session.id, "Second try, properly this time.");
     assert_eq!(
         closed2.outcome.as_deref(),
@@ -542,7 +551,7 @@ fn only_one_active_session_per_device() {
             title: "D".to_string(),
             objective: None,
             description: None,
-            status: Some("successful".to_string()),
+            status: Some("ended".to_string()),
             started_at: Some("2026-12-05T09:00:00Z".to_string()),
             completed_at: Some("2026-12-05T09:30:00Z".to_string()),
             outcome: Some("Done.".to_string()),

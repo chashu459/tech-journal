@@ -3,12 +3,14 @@
 //! files — no mocks.
 //!
 //! The lifecycle rules under test are the ones in
-//! `Db::update_experiment_session`'s docs: closing an in-progress
-//! session stamps `completed_at` and preserves `started_at`;
-//! reopening clears `completed_at` and the outcome unless a revised
-//! outcome is supplied; entry statuses are never touched by session
-//! lifecycle changes; deleting a session preserves its entries via
-//! `ON DELETE SET NULL`.
+//! `Db::update_experiment_session`'s docs (migration 0011): ending
+//! an in-progress session stamps `completed_at` and preserves
+//! `started_at`; reopening clears `completed_at` and opens a fresh
+//! active period; the retrospective (`outcome`) is content, never a
+//! verdict — ending and reopening both preserve it, and ending
+//! requires no outcome at all; entry statuses are never touched by
+//! session lifecycle changes; deleting a session preserves its
+//! entries via `ON DELETE SET NULL`.
 
 mod common;
 
@@ -114,21 +116,21 @@ fn migration_0004_applies_to_a_0003_database_and_keeps_old_sessions() {
         )
         .unwrap();
     }
-    // Opening through Db must migrate 3 -> 5 (0004, then 0005), idempotently.
+    // Opening through Db must migrate 3 -> 11 (0004 through 0011), idempotently.
     let db = Db::open(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 10);
+    assert_eq!(db.schema_version().unwrap(), 11);
     let kept = db
         .get_experiment_session("00000000-0000-0000-0000-000000000001")
         .unwrap()
         .unwrap();
     assert_eq!(kept.title, "Old session");
     assert_eq!(kept.outcome, None);
-    // And the new column is usable: closing the old session records one.
+    // And the new column is usable: ending the old session records one.
     let closed = db
         .update_experiment_session(
             &kept.id,
             &UpdateExperimentSession {
-                status: Some("successful".to_string()),
+                status: Some("ended".to_string()),
                 outcome: Some("Done after the upgrade.".to_string()),
                 ..Default::default()
             },
@@ -137,13 +139,13 @@ fn migration_0004_applies_to_a_0003_database_and_keeps_old_sessions() {
     assert_eq!(closed.outcome.as_deref(), Some("Done after the upgrade."));
     drop(db);
     let db2 = Db::open(&path).unwrap();
-    assert_eq!(db2.schema_version().unwrap(), 10);
+    assert_eq!(db2.schema_version().unwrap(), 11);
 }
 
 #[test]
 fn create_retrieve_update_delete_session() {
     let (_dir, db) = open_test_db();
-    assert_eq!(db.schema_version().unwrap(), 10);
+    assert_eq!(db.schema_version().unwrap(), 11);
 
     let created = db
         .create_experiment_session(&session("Migrate app storage"))
@@ -195,7 +197,8 @@ fn update_rejects_empty_title_and_invalid_status() {
             .unwrap_err();
         assert!(is_validation_error(&err), "title {title:?}: got {err:?}");
     }
-    for status in ["done", "archived", ""] {
+    // The retired verdicts are invalid now (migration 0011).
+    for status in ["done", "archived", "", "successful", "failed", "abandoned"] {
         let err = db
             .update_experiment_session(
                 &created.id,
@@ -253,7 +256,7 @@ fn list_orders_in_progress_first_then_recently_updated() {
     db.update_experiment_session(
         &closed.id,
         &UpdateExperimentSession {
-            status: Some("successful".to_string()),
+            status: Some("ended".to_string()),
             outcome: Some("It worked.".to_string()),
             ..Default::default()
         },
@@ -286,7 +289,7 @@ fn list_orders_in_progress_first_then_recently_updated() {
 // ----------------------------------------------------------------- lifecycle
 
 #[test]
-fn closing_sets_completed_at_and_preserves_started_at() {
+fn ending_sets_completed_at_and_preserves_started_at() {
     let (_dir, db) = open_test_db();
     let created = db
         .create_experiment_session(&session("Fix the NAS"))
@@ -296,13 +299,13 @@ fn closing_sets_completed_at_and_preserves_started_at() {
         .update_experiment_session(
             &created.id,
             &UpdateExperimentSession {
-                status: Some("failed".to_string()),
+                status: Some("ended".to_string()),
                 outcome: Some("Drive is dead; ordered a replacement.".to_string()),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(closed.status, "failed");
+    assert_eq!(closed.status, "ended");
     assert_eq!(closed.started_at.as_deref(), Some(started_at.as_str()));
     let completed_at = closed.completed_at.clone().unwrap();
     assert!(completed_at >= started_at);
@@ -313,7 +316,63 @@ fn closing_sets_completed_at_and_preserves_started_at() {
 }
 
 #[test]
-fn reopening_clears_completed_at_and_outcome() {
+fn ending_requires_no_outcome_and_keeps_a_missing_retrospective_missing() {
+    let (_dir, db) = open_test_db();
+    let created = db
+        .create_experiment_session(&session("Fix the NAS"))
+        .unwrap();
+    // Ending with no outcome at all is fine — the retrospective is
+    // optional content, not a required verdict.
+    let closed = db
+        .update_experiment_session(
+            &created.id,
+            &UpdateExperimentSession {
+                status: Some("ended".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(closed.status, "ended");
+    assert!(closed.completed_at.is_some());
+    assert_eq!(closed.outcome, None);
+}
+
+#[test]
+fn ending_an_ended_session_is_a_noop() {
+    let (_dir, db) = open_test_db();
+    let created = db
+        .create_experiment_session(&session("Fix the NAS"))
+        .unwrap();
+    let closed = db
+        .update_experiment_session(
+            &created.id,
+            &UpdateExperimentSession {
+                status: Some("ended".to_string()),
+                outcome: Some("Done.".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let completed_at = closed.completed_at.clone().unwrap();
+    // Ending again changes nothing — same status, same completion
+    // time, same retrospective, no updated_at bump.
+    let again = db
+        .update_experiment_session(
+            &created.id,
+            &UpdateExperimentSession {
+                status: Some("ended".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(again.status, "ended");
+    assert_eq!(again.completed_at.as_deref(), Some(completed_at.as_str()));
+    assert_eq!(again.outcome.as_deref(), Some("Done."));
+    assert_eq!(again.updated_at, closed.updated_at);
+}
+
+#[test]
+fn reopening_clears_completed_at_but_preserves_the_retrospective() {
     let (_dir, db) = open_test_db();
     let created = db
         .create_experiment_session(&session("Fix the NAS"))
@@ -321,7 +380,7 @@ fn reopening_clears_completed_at_and_outcome() {
     db.update_experiment_session(
         &created.id,
         &UpdateExperimentSession {
-            status: Some("successful".to_string()),
+            status: Some("ended".to_string()),
             outcome: Some("Done.".to_string()),
             ..Default::default()
         },
@@ -338,12 +397,14 @@ fn reopening_clears_completed_at_and_outcome() {
         .unwrap();
     assert_eq!(reopened.status, "in_progress");
     assert_eq!(reopened.completed_at, None);
-    assert_eq!(reopened.outcome, None);
+    // The retrospective is content, not a verdict: reopening keeps
+    // it instead of clearing it (migration 0011).
+    assert_eq!(reopened.outcome.as_deref(), Some("Done."));
     assert_eq!(reopened.started_at, created.started_at);
 }
 
 #[test]
-fn reopening_with_a_revised_outcome_keeps_it() {
+fn reopening_with_a_supplied_outcome_sets_it() {
     let (_dir, db) = open_test_db();
     let created = db
         .create_experiment_session(&session("Fix the NAS"))
@@ -351,7 +412,7 @@ fn reopening_with_a_revised_outcome_keeps_it() {
     db.update_experiment_session(
         &created.id,
         &UpdateExperimentSession {
-            status: Some("failed".to_string()),
+            status: Some("ended".to_string()),
             outcome: Some("First attempt failed.".to_string()),
             ..Default::default()
         },
@@ -376,39 +437,35 @@ fn reopening_with_a_revised_outcome_keeps_it() {
 }
 
 #[test]
-fn terminal_to_terminal_keeps_completed_at() {
+fn ending_preserves_an_existing_retrospective() {
     let (_dir, db) = open_test_db();
     let created = db
         .create_experiment_session(&session("Fix the NAS"))
         .unwrap();
-    let closed = db
+    // Write the retrospective while the session is still in
+    // progress, then end it with no outcome in the patch: the text
+    // must survive — ending never requires or erases a retrospective.
+    db.update_experiment_session(
+        &created.id,
+        &UpdateExperimentSession {
+            outcome: Some("Drive replaced, sync verified.".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ended = db
         .update_experiment_session(
             &created.id,
             &UpdateExperimentSession {
-                status: Some("failed".to_string()),
+                status: Some("ended".to_string()),
                 ..Default::default()
             },
         )
         .unwrap();
-    let completed_at = closed.completed_at.clone().unwrap();
-    let reclosed = db
-        .update_experiment_session(
-            &created.id,
-            &UpdateExperimentSession {
-                status: Some("abandoned".to_string()),
-                outcome: Some("Gave up: the drive is not worth saving.".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(reclosed.status, "abandoned");
+    assert_eq!(ended.status, "ended");
     assert_eq!(
-        reclosed.completed_at.as_deref(),
-        Some(completed_at.as_str())
-    );
-    assert_eq!(
-        reclosed.outcome.as_deref(),
-        Some("Gave up: the drive is not worth saving.")
+        ended.outcome.as_deref(),
+        Some("Drive replaced, sync verified.")
     );
 }
 
@@ -428,7 +485,7 @@ fn session_lifecycle_leaves_entry_statuses_untouched() {
     db.update_experiment_session(
         &s.id,
         &UpdateExperimentSession {
-            status: Some("successful".to_string()),
+            status: Some("ended".to_string()),
             ..Default::default()
         },
     )

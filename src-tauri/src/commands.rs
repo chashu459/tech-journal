@@ -288,6 +288,24 @@ pub fn create_experiment_session(
         .map_err(|e| e.to_string())
 }
 
+/// Start a session immediately, on the current registered device:
+/// no form, no required title — the frontend passes a generated
+/// default title (local start time) and this command resolves the
+/// device, returns the already-active session for it instead of
+/// creating a duplicate, or creates a new `in_progress` session.
+/// The device is a pure lookup: if this machine is not registered,
+/// the session is created without a primary device (never
+/// auto-associating until one is set) — starting a session never
+/// registers or invents a device identity.
+#[tauri::command]
+pub fn start_session(db: State<'_, Db>, title: String) -> Result<StartSessionResult, String> {
+    let device_id = resolve_current_device(&db)
+        .map_err(|e| e.to_string())?
+        .map(|d| d.id);
+    db.start_session(device_id, &title)
+        .map_err(|e| e.to_string())
+}
+
 /// Update a session: title, description, primary device, status, and
 /// outcome. Validation and the close/reopen lifecycle rules live in
 /// `Db::update_experiment_session` — the frontend never computes

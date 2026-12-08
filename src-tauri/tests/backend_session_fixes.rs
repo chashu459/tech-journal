@@ -210,13 +210,13 @@ fn empty_session_patch_is_a_noop_but_a_real_transition_still_updates() {
         .update_experiment_session(
             &created.id,
             &UpdateExperimentSession {
-                status: Some("successful".to_string()),
+                status: Some("ended".to_string()),
                 outcome: Some("Done.".to_string()),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(closed.status, "successful");
+    assert_eq!(closed.status, "ended");
     assert!(closed.completed_at.is_some());
     assert!(closed.updated_at > created.updated_at);
 }
@@ -257,7 +257,7 @@ fn session_clear_outcome_wins_over_a_supplied_value() {
     db.update_experiment_session(
         &created.id,
         &UpdateExperimentSession {
-            status: Some("successful".to_string()),
+            status: Some("ended".to_string()),
             outcome: Some("It worked.".to_string()),
             ..Default::default()
         },
@@ -276,7 +276,7 @@ fn session_clear_outcome_wins_over_a_supplied_value() {
         )
         .unwrap();
     assert_eq!(cleared.outcome, None);
-    assert_eq!(cleared.status, "successful");
+    assert_eq!(cleared.status, "ended");
     assert!(cleared.completed_at.is_some());
 }
 
@@ -367,25 +367,66 @@ fn deleting_a_session_preserves_its_change_records() {
     assert_eq!(after.undo_instructions.as_deref(), Some("Unmount again."));
 }
 
-// ------------------------------------------- Terminal-switch outcome rule
+// ------------------------------------------- Retired terminal verdicts
 //
-// Decided 2026-12-05: changing between terminal statuses requires a new
-// outcome in the same update, so the final status and its explanation
-// stay consistent. Closing from in_progress keeps the outcome
-// optional; reopening clears it by default unless a revised one is
-// supplied; editing the outcome without changing status preserves
-// completed_at.
+// Decided 2026-12-05: changing between terminal statuses required a new
+// outcome in the same update. That rule died with the verdicts
+// themselves (migration 0011): there is only one ended status now, so
+// there is nothing to switch between, and the retrospective is content
+// that ending and reopening both preserve. These tests pin the new
+// behavior: old statuses are rejected outright, and editing the
+// retrospective never moves the completion time.
+
+#[test]
+fn retired_terminal_statuses_are_invalid_on_create_and_update() {
+    let (_dir, db) = open_test_db();
+    // Creation with a retired status is rejected.
+    for status in ["successful", "failed", "abandoned"] {
+        let err = db
+            .create_experiment_session(&NewExperimentSession {
+                device_id: None,
+                title: "Fix the NAS".to_string(),
+                objective: None,
+                description: None,
+                status: Some(status.to_string()),
+                started_at: None,
+                completed_at: None,
+                outcome: None,
+            })
+            .unwrap_err();
+        assert!(is_validation_error(&err), "create {status}: got {err:?}");
+    }
+    // So is updating an existing session to one.
+    let created = db
+        .create_experiment_session(&session("Fix the NAS"))
+        .unwrap();
+    for status in ["successful", "failed", "abandoned"] {
+        let err = db
+            .update_experiment_session(
+                &created.id,
+                &UpdateExperimentSession {
+                    status: Some(status.to_string()),
+                    outcome: Some("A new verdict.".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(is_validation_error(&err), "update {status}: got {err:?}");
+    }
+    let after = db.get_experiment_session(&created.id).unwrap().unwrap();
+    assert_eq!(after.status, "in_progress");
+    assert_eq!(after.outcome, None);
+}
 
 fn close_session(
     db: &tech_journal::db::Db,
     id: &str,
-    status: &str,
     outcome: Option<&str>,
 ) -> tech_journal::models::ExperimentSession {
     db.update_experiment_session(
         id,
         &UpdateExperimentSession {
-            status: Some(status.to_string()),
+            status: Some("ended".to_string()),
             outcome: outcome.map(str::to_string),
             ..Default::default()
         },
@@ -394,164 +435,12 @@ fn close_session(
 }
 
 #[test]
-fn terminal_switch_without_new_outcome_is_rejected_and_changes_nothing() {
-    let (_dir, db) = open_test_db();
-    let created = db
-        .create_experiment_session(&session("Fix the NAS"))
-        .unwrap();
-    let closed = close_session(
-        &db,
-        &created.id,
-        "successful",
-        Some("Pool rebuilt; scrub clean."),
-    );
-    let completed_at = closed.completed_at.clone().unwrap();
-
-    // Successful -> Failed with no outcome supplied.
-    let err = db
-        .update_experiment_session(
-            &created.id,
-            &UpdateExperimentSession {
-                status: Some("failed".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(is_validation_error(&err), "got {err:?}");
-    assert_eq!(
-        err.to_string(),
-        "invalid input: changing a session from 'successful' to 'failed' requires a new outcome"
-    );
-    let after = db.get_experiment_session(&created.id).unwrap().unwrap();
-    assert_eq!(after.status, "successful");
-    assert_eq!(after.outcome.as_deref(), Some("Pool rebuilt; scrub clean."));
-    assert_eq!(after.completed_at.as_deref(), Some(completed_at.as_str()));
-}
-
-#[test]
-fn terminal_switch_with_blank_or_cleared_outcome_is_rejected() {
-    let (_dir, db) = open_test_db();
-    let created = db
-        .create_experiment_session(&session("Fix the NAS"))
-        .unwrap();
-    close_session(&db, &created.id, "failed", Some("Drive is dead."));
-
-    // Whitespace-only outcome is not a new outcome.
-    let err = db
-        .update_experiment_session(
-            &created.id,
-            &UpdateExperimentSession {
-                status: Some("successful".to_string()),
-                outcome: Some("   ".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(is_validation_error(&err), "got {err:?}");
-
-    // Clearing the outcome is not supplying a new one either.
-    let err = db
-        .update_experiment_session(
-            &created.id,
-            &UpdateExperimentSession {
-                status: Some("successful".to_string()),
-                clear_outcome: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(is_validation_error(&err), "got {err:?}");
-
-    let after = db.get_experiment_session(&created.id).unwrap().unwrap();
-    assert_eq!(after.status, "failed");
-    assert_eq!(after.outcome.as_deref(), Some("Drive is dead."));
-}
-
-#[test]
-fn terminal_switch_with_new_outcome_succeeds_and_keeps_completed_at() {
-    let (_dir, db) = open_test_db();
-    let created = db
-        .create_experiment_session(&session("Fix the NAS"))
-        .unwrap();
-    let closed = close_session(
-        &db,
-        &created.id,
-        "successful",
-        Some("Pool rebuilt; scrub clean."),
-    );
-    let completed_at = closed.completed_at.clone().unwrap();
-
-    // Successful -> Failed.
-    let switched = db
-        .update_experiment_session(
-            &created.id,
-            &UpdateExperimentSession {
-                status: Some("failed".to_string()),
-                outcome: Some("Scrub found unrecoverable errors after all.".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(switched.status, "failed");
-    assert_eq!(
-        switched.outcome.as_deref(),
-        Some("Scrub found unrecoverable errors after all.")
-    );
-    assert_eq!(
-        switched.completed_at.as_deref(),
-        Some(completed_at.as_str())
-    );
-
-    // Failed -> Successful.
-    let switched_back = db
-        .update_experiment_session(
-            &created.id,
-            &UpdateExperimentSession {
-                status: Some("successful".to_string()),
-                outcome: Some("Replaced the drive; scrub clean.".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(switched_back.status, "successful");
-    assert_eq!(
-        switched_back.outcome.as_deref(),
-        Some("Replaced the drive; scrub clean.")
-    );
-    assert_eq!(
-        switched_back.completed_at.as_deref(),
-        Some(completed_at.as_str())
-    );
-
-    // Successful -> Abandoned also requires (and records) a new outcome.
-    let abandoned = db
-        .update_experiment_session(
-            &created.id,
-            &UpdateExperimentSession {
-                status: Some("abandoned".to_string()),
-                outcome: Some("Gave up: the NAS is being replaced.".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(abandoned.status, "abandoned");
-    assert_eq!(
-        abandoned.outcome.as_deref(),
-        Some("Gave up: the NAS is being replaced.")
-    );
-    assert_eq!(
-        abandoned.completed_at.as_deref(),
-        Some(completed_at.as_str())
-    );
-}
-
-#[test]
 fn edit_outcome_without_status_change_preserves_completed_at() {
     let (_dir, db) = open_test_db();
     let created = db
         .create_experiment_session(&session("Fix the NAS"))
         .unwrap();
-    let closed = close_session(&db, &created.id, "successful", Some("Pool rebuilt."));
+    let closed = close_session(&db, &created.id, Some("Pool rebuilt."));
     let completed_at = closed.completed_at.clone().unwrap();
 
     let edited = db
@@ -563,7 +452,7 @@ fn edit_outcome_without_status_change_preserves_completed_at() {
             },
         )
         .unwrap();
-    assert_eq!(edited.status, "successful");
+    assert_eq!(edited.status, "ended");
     assert_eq!(
         edited.outcome.as_deref(),
         Some("Pool rebuilt; verified with a scrub.")
@@ -572,33 +461,33 @@ fn edit_outcome_without_status_change_preserves_completed_at() {
 }
 
 #[test]
-fn closing_from_in_progress_keeps_outcome_optional() {
+fn ending_from_in_progress_keeps_outcome_optional() {
     let (_dir, db) = open_test_db();
     let created = db
         .create_experiment_session(&session("Fix the NAS"))
         .unwrap();
-    // No outcome supplied at close: still allowed, outcome stays None.
+    // No outcome supplied at end: still allowed, outcome stays None.
     let closed = db
         .update_experiment_session(
             &created.id,
             &UpdateExperimentSession {
-                status: Some("abandoned".to_string()),
+                status: Some("ended".to_string()),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(closed.status, "abandoned");
+    assert_eq!(closed.status, "ended");
     assert_eq!(closed.outcome, None);
     assert!(closed.completed_at.is_some());
 }
 
-/// M1 (sessions audit): a session reopened with a revised outcome
-/// carries that outcome while in progress. Closing it again with a
-/// blank outcome must NOT attach the reopen rationale to the new
-/// verdict — the close path sends `clear_outcome: true` in that
-/// case, and the backend clears it.
+/// The old M1 rule (a reopened session's carried-over outcome was
+/// cleared when it was closed again with a blank outcome) is gone
+/// with the verdicts: the retrospective is content, and ending a
+/// session never erases it — with or without a clear flag in the
+/// patch, the text survives unless explicitly cleared.
 #[test]
-fn closing_a_reopened_session_with_blank_outcome_clears_the_carried_over_outcome() {
+fn reopening_preserves_the_retrospective_and_ending_keeps_it() {
     let (_dir, db) = open_test_db();
     let created = db
         .create_experiment_session(&session("Fix the NAS"))
@@ -607,7 +496,7 @@ fn closing_a_reopened_session_with_blank_outcome_clears_the_carried_over_outcome
         .update_experiment_session(
             &created.id,
             &UpdateExperimentSession {
-                status: Some("failed".to_string()),
+                status: Some("ended".to_string()),
                 outcome: Some("Drive is dead".to_string()),
                 ..Default::default()
             },
@@ -630,19 +519,21 @@ fn closing_a_reopened_session_with_blank_outcome_clears_the_carried_over_outcome
         Some("Retrying with a new drive")
     );
     assert!(reopened.completed_at.is_none());
-    // Close again, blank outcome (the close panel's patch when the
-    // field is left empty and an outcome is carried over).
-    let closed_again = db
+    // End again with no outcome in the patch: the retrospective
+    // stays — ending never clears it.
+    let ended_again = db
         .update_experiment_session(
             &created.id,
             &UpdateExperimentSession {
-                status: Some("successful".to_string()),
-                clear_outcome: true,
+                status: Some("ended".to_string()),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(closed_again.status, "successful");
-    assert_eq!(closed_again.outcome, None);
-    assert!(closed_again.completed_at.is_some());
+    assert_eq!(ended_again.status, "ended");
+    assert_eq!(
+        ended_again.outcome.as_deref(),
+        Some("Retrying with a new drive")
+    );
+    assert!(ended_again.completed_at.is_some());
 }
